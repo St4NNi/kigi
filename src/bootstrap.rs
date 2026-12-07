@@ -30,7 +30,7 @@ use crate::net::{HttpClientFactory, NetGuard};
 use crate::providers::ProviderFactory;
 use crate::quota::budget::QuotaService;
 use crate::router::catalog::RouterCatalog;
-use crate::state::{AppState, ModelCatalog, SecretStore};
+use crate::state::{AppState, ModelCatalog, SecretPurpose, SecretStore};
 use crate::telemetry::SENSITIVE_HEADERS;
 use crate::web::SecurityHeaders;
 
@@ -247,17 +247,7 @@ async fn sync_static_backends(
                 tracing::warn!(backend = %name, "a non-config backend has this name; skipped");
                 continue;
             }
-            Some(row) => {
-                let mut record = row.clone();
-                apply_static(&mut record, spec);
-                if let Some(key) = api_key {
-                    let current = record.api_key_secret_id.as_ref();
-                    record.api_key_secret_id =
-                        Some(backends::store_api_key(secrets, current, key).await?);
-                }
-                backends::update(db, &record, now).await?;
-                record
-            }
+            Some(row) => resync_static(db, secrets, row, spec, api_key, now).await?,
             None => {
                 let base_url = spec.base_url.as_str();
                 let mut record =
@@ -282,6 +272,50 @@ async fn sync_static_backends(
         }
     }
     Ok(())
+}
+
+/// Applies the config to an existing config backend. A stored key never
+/// follows the backend to another origin or kind: without a key from the
+/// environment it is removed. A key gets a new secret ID, and the previous
+/// secret is deleted once the row no longer uses it.
+async fn resync_static(
+    db: &Db,
+    secrets: &dyn SecretStore,
+    row: &BackendRecord,
+    spec: &StaticBackendConfig,
+    api_key: Option<SecretString>,
+    now: i64,
+) -> Result<BackendRecord, AppError> {
+    let mut record = row.clone();
+    apply_static(&mut record, spec);
+    let moved = record.kind != row.kind
+        || !url::Url::parse(&row.base_url).is_ok_and(|old| old.origin() == spec.base_url.origin());
+    let previous = row.api_key_secret_id.clone();
+    match api_key {
+        Some(key) => {
+            let id = secrets.put(SecretPurpose::BackendApiKey, key).await?;
+            record.api_key_secret_id = Some(id);
+        }
+        None if moved => record.api_key_secret_id = None,
+        None => {}
+    }
+    let replaced = record.api_key_secret_id != previous;
+    if let Err(err) = backends::update(db, &record, now).await {
+        if replaced
+            && let Some(created) = &record.api_key_secret_id
+            && let Err(cleanup) = secrets.delete(created).await
+        {
+            tracing::warn!(error = %cleanup, "could not remove an unused backend secret");
+        }
+        return Err(err);
+    }
+    if replaced
+        && let Some(old) = &previous
+        && let Err(err) = secrets.delete(old).await
+    {
+        tracing::warn!(backend = %record.name, error = %err, "could not remove a replaced backend secret");
+    }
+    Ok(record)
 }
 
 fn apply_static(record: &mut BackendRecord, spec: &StaticBackendConfig) {
@@ -588,5 +622,89 @@ mod tests {
             "{body}"
         );
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn static_backends_drop_keys_when_the_destination_moves() {
+        use crate::config::{CryptoConfig, ProviderKind};
+        use crate::ids::SecretId;
+        use crate::net::NetworkScope;
+
+        async fn value(secrets: &DbSecretStore, id: &SecretId) -> Result<String, AppError> {
+            use secrecy::ExposeSecret as _;
+            Ok(secrets.get(id).await?.expose_secret().to_owned())
+        }
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let ring = MasterKey::from_bytes([7u8; 32]).key_ring().expect("ring");
+        let clock: Arc<dyn Clock> = Arc::new(crate::clock::FixedClock::at_default());
+        let secrets = DbSecretStore::open(db.clone(), &ring, &CryptoConfig::default(), clock)
+            .await
+            .expect("secrets");
+        let spec = |url: &str| StaticBackendConfig {
+            kind: ProviderKind::OpenaiCompat,
+            preset: None,
+            base_url: url.parse().expect("url"),
+            network_scope: NetworkScope::Public,
+            api_key_env: None,
+            enabled: true,
+            priority: 0,
+            weight: 1,
+            models: Vec::new(),
+        };
+        let key = |value: &str| Some(SecretString::from(value.to_owned()));
+        let mut row = BackendRecord::new(
+            "upstream",
+            ProviderKind::OpenaiCompat,
+            "https://a.example/v1",
+            NetworkScope::Public,
+            0,
+        );
+        row.source = BackendSource::Config;
+        backends::insert_with_key(&db, &secrets, &mut row, key("key-a"))
+            .await
+            .expect("insert");
+        let first = row.api_key_secret_id.clone().expect("secret");
+
+        let same = resync_static(&db, &secrets, &row, &spec("https://a.example/v2"), None, 1)
+            .await
+            .expect("same origin");
+        assert_eq!(same.api_key_secret_id.as_ref(), Some(&first));
+
+        let moved = resync_static(&db, &secrets, &same, &spec("https://b.example/v1"), None, 2)
+            .await
+            .expect("new origin");
+        let stored = backends::get(&db, &row.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert!(moved.api_key_secret_id.is_none() && stored.api_key_secret_id.is_none());
+        assert!(matches!(
+            value(&secrets, &first).await,
+            Err(AppError::NotFound(_))
+        ));
+
+        let spec_c = spec("https://c.example/v1");
+        let keyed = resync_static(&db, &secrets, &stored, &spec_c, key("key-c"), 3)
+            .await
+            .expect("new key");
+        let second = keyed.api_key_secret_id.clone().expect("secret");
+        let rekeyed = resync_static(&db, &secrets, &keyed, &spec_c, key("key-c2"), 4)
+            .await
+            .expect("replaced key");
+        let third = rekeyed.api_key_secret_id.clone().expect("secret");
+        assert_ne!(second, third, "a replacement key gets a new secret ID");
+        assert!(matches!(
+            value(&secrets, &second).await,
+            Err(AppError::NotFound(_))
+        ));
+        assert_eq!(
+            value(&secrets, &third).await.expect("stored").as_str(),
+            "key-c2"
+        );
+        let stored = backends::get(&db, &row.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(stored.api_key_secret_id, Some(third));
     }
 }
