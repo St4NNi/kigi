@@ -1,10 +1,342 @@
-//! `/api/admin/oidc`.
-//! Owned by the identity and auth workstream.
+//! `GET/PUT /api/admin/oidc` and `POST /api/admin/oidc/test`. The client
+//! secret is write-only: responses carry `has_client_secret` only.
 
-use axum::Router;
+use axum::extract::State;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use secrecy::ExposeSecret;
+use serde_json::json;
+use url::Url;
 
-use crate::state::AppState;
+use crate::api::authn::{ApiJson, audit_event, record_audit};
+use crate::api::dto::identity::{OidcSettingsDto, UpdateOidcRequest};
+use crate::api::errors::ApiError;
+use crate::api::extract::{RequestContext, RequireAdmin};
+use crate::auth::oidc::{self, ConnectionReport, OidcSettings};
+use crate::db::users;
+use crate::error::AppError;
+use crate::net::NetworkScope;
+use crate::state::{AppState, AuditOutcome, SecretPurpose};
+
+const MAX_FIELD_CHARS: usize = 512;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/admin/oidc", get(read).put(write))
+        .route("/api/admin/oidc/test", post(test))
+}
+
+fn clean(value: &str, what: &str, required: bool) -> Result<String, AppError> {
+    let value = value.trim();
+    if (required && value.is_empty())
+        || value.chars().count() > MAX_FIELD_CHARS
+        || value.chars().any(char::is_control)
+    {
+        return Err(AppError::bad_request(format!("invalid {what}")));
+    }
+    Ok(value.to_owned())
+}
+
+fn clean_list(values: &[String], what: &str) -> Result<Vec<String>, AppError> {
+    let mut out: Vec<String> = Vec::new();
+    for value in values {
+        let value = clean(value, what, true)?;
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    Ok(out)
+}
+
+/// Checks the issuer URL syntax and its target against the network scope.
+async fn check_issuer(state: &AppState, issuer: &str, scope: NetworkScope) -> Result<(), AppError> {
+    let url = Url::parse(issuer).map_err(|_| AppError::bad_request("invalid issuer_url"))?;
+    if scope == NetworkScope::Public && url.scheme() != "https" {
+        return Err(AppError::bad_request("a public issuer_url must use https"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(AppError::bad_request(
+            "issuer_url must not have a query or fragment",
+        ));
+    }
+    state.http.guard().check_url(&url, scope).await?;
+    Ok(())
+}
+
+async fn read(
+    State(state): State<AppState>,
+    RequireAdmin(_): RequireAdmin,
+) -> Result<Json<OidcSettingsDto>, ApiError> {
+    let settings = oidc::load_settings(&state).await?;
+    Ok(Json(OidcSettingsDto::from(&settings)))
+}
+
+async fn write(
+    State(state): State<AppState>,
+    RequireAdmin(admin): RequireAdmin,
+    ctx: RequestContext,
+    ApiJson(request): ApiJson<UpdateOidcRequest>,
+) -> Result<Json<OidcSettingsDto>, ApiError> {
+    let current = oidc::load_settings(&state).await?;
+    let issuer_url = clean(&request.issuer_url, "issuer_url", request.enabled)?;
+    let client_id = clean(&request.client_id, "client_id", request.enabled)?;
+    if !issuer_url.is_empty() {
+        check_issuer(&state, &issuer_url, request.network_scope).await?;
+    }
+    let mut scopes = clean_list(&request.scopes, "scope")?;
+    if scopes
+        .iter()
+        .any(|scope| scope.contains(char::is_whitespace))
+    {
+        return Err(AppError::bad_request("scopes must not contain spaces").into());
+    }
+    if !scopes.iter().any(|scope| scope == "openid") {
+        scopes.insert(0, "openid".to_owned());
+    }
+    for policy in request.group_policies.values() {
+        if !users::policy_exists(&state.db, policy).await? {
+            return Err(AppError::bad_request(format!("unknown policy {policy}")).into());
+        }
+    }
+    let mut secret_id = current.client_secret_id.clone();
+    let secret_change = match &request.client_secret {
+        None => "kept",
+        Some(secret) if secret.expose_secret().is_empty() => {
+            if let Some(id) = secret_id.take() {
+                state.secrets.delete(&id).await?;
+            }
+            "cleared"
+        }
+        Some(secret) => {
+            match &secret_id {
+                Some(id) => state.secrets.replace(id, secret.clone()).await?,
+                None => {
+                    let id = state
+                        .secrets
+                        .put(SecretPurpose::OidcClientSecret, secret.clone())
+                        .await?;
+                    secret_id = Some(id);
+                }
+            }
+            "set"
+        }
+    };
+    let settings = OidcSettings {
+        enabled: request.enabled,
+        display_name: clean(&request.display_name, "display_name", true)?,
+        issuer_url,
+        client_id,
+        client_secret_id: secret_id,
+        client_secret_env: if secret_change == "cleared" {
+            None
+        } else {
+            current.client_secret_env.clone()
+        },
+        network_scope: request.network_scope,
+        scopes,
+        groups_claim: clean(&request.groups_claim, "groups_claim", true)?,
+        admin_groups: clean_list(&request.admin_groups, "admin group")?,
+        group_policies: request.group_policies,
+        allowed_groups: current.allowed_groups.clone(),
+        auto_provision: request.auto_provision,
+    };
+    oidc::save_settings(&state, &settings).await?;
+    let event = audit_event(&admin, &ctx, "oidc.update", AuditOutcome::Success)
+        .target("settings", oidc::SETTINGS_KEY)
+        .details(json!({
+            "enabled": settings.enabled,
+            "issuer_url": settings.issuer_url,
+            "client_id": settings.client_id,
+            "client_auth": secret_change,
+        }));
+    record_audit(&state, event).await;
+    Ok(Json(OidcSettingsDto::from(&settings)))
+}
+
+async fn test(
+    State(state): State<AppState>,
+    RequireAdmin(admin): RequireAdmin,
+    ctx: RequestContext,
+) -> Result<Json<ConnectionReport>, ApiError> {
+    let settings = oidc::load_settings(&state).await?;
+    let report = oidc::test_connection(&state, &settings).await;
+    let outcome = if report.ok {
+        AuditOutcome::Success
+    } else {
+        AuditOutcome::Failure
+    };
+    let event = audit_event(&admin, &ctx, "oidc.test", outcome)
+        .target("settings", oidc::SETTINGS_KEY)
+        .details(json!({ "error": report.error }));
+    record_audit(&state, event).await;
+    Ok(Json(report))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use serde_json::{Value, json};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::api::authn::http_testing::{call, sign_in};
+    use crate::auth::principal::UserRole;
+    use crate::auth::session::testing;
+
+    fn body(issuer: &str, scope: &str) -> Value {
+        json!({
+            "enabled": true,
+            "display_name": "Company SSO",
+            "issuer_url": issuer,
+            "client_id": "kigi",
+            "network_scope": scope,
+            "scopes": ["profile", "email"],
+            "groups_claim": "groups",
+            "admin_groups": ["admins"],
+            "group_policies": { "staff": "policy_default" },
+            "auto_provision": true,
+            "has_client_secret": false,
+        })
+    }
+
+    #[tokio::test]
+    async fn the_client_secret_is_write_only() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let admin = testing::user(state, "root", UserRole::Admin).await;
+        let browser = sign_in(state, &admin).await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": server.uri(),
+                "authorization_endpoint": format!("{}/authorize", server.uri()),
+                "jwks_uri": format!("{}/jwks", server.uri()),
+                "response_types_supported": ["code"],
+                "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["RS256"],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "keys": [] })))
+            .mount(&server)
+            .await;
+
+        let initial = call(state, Method::GET, "/api/admin/oidc", Some(&browser), None).await;
+        assert_eq!(initial.status, 200);
+        assert_eq!(initial.json["enabled"], false);
+        assert_eq!(initial.json["has_client_secret"], false);
+
+        let mut update = body(&server.uri(), "loopback");
+        update["client_secret"] = json!("very-secret-value");
+        let saved = call(
+            state,
+            Method::PUT,
+            "/api/admin/oidc",
+            Some(&browser),
+            Some(update),
+        )
+        .await;
+        assert_eq!(saved.status, 200, "{:?}", saved.json);
+        assert_eq!(saved.json["has_client_secret"], true);
+        assert_eq!(saved.json["scopes"], json!(["openid", "profile", "email"]));
+        assert!(!saved.json.to_string().contains("very-secret-value"));
+        let read = call(state, Method::GET, "/api/admin/oidc", Some(&browser), None).await;
+        assert!(read.json.get("client_secret").is_none());
+        assert_eq!(read.json["group_policies"]["staff"], "policy_default");
+        let settings = oidc::load_settings(state).await.expect("load");
+        let stored = oidc::client_secret(state, &settings).await.expect("secret");
+        assert_eq!(
+            stored.map(|s| s.expose_secret().to_owned()).as_deref(),
+            Some("very-secret-value")
+        );
+
+        let kept = call(
+            state,
+            Method::PUT,
+            "/api/admin/oidc",
+            Some(&browser),
+            Some(body(&server.uri(), "loopback")),
+        )
+        .await;
+        assert_eq!(
+            kept.json["has_client_secret"], true,
+            "omitted secret is kept"
+        );
+        let status = call(state, Method::GET, "/auth/status", None, None).await;
+        assert_eq!(status.json["oidc_enabled"], true);
+        assert_eq!(status.json["oidc_display_name"], "Company SSO");
+
+        let tested = call(
+            state,
+            Method::POST,
+            "/api/admin/oidc/test",
+            Some(&browser),
+            None,
+        )
+        .await;
+        assert_eq!(tested.status, 200);
+        assert_eq!(tested.json["ok"], true, "{:?}", tested.json);
+        assert_eq!(tested.json["issuer"], server.uri());
+
+        let mut clear = body(&server.uri(), "loopback");
+        clear["client_secret"] = json!("");
+        let cleared = call(
+            state,
+            Method::PUT,
+            "/api/admin/oidc",
+            Some(&browser),
+            Some(clear),
+        )
+        .await;
+        assert_eq!(cleared.json["has_client_secret"], false);
+    }
+
+    #[tokio::test]
+    async fn issuer_and_policies_are_validated() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let admin = testing::user(state, "root", UserRole::Admin).await;
+        let browser = sign_in(state, &admin).await;
+        let cases = [
+            body("http://idp.example.org", "public"),
+            body("https://127.0.0.1:9", "public"),
+            body("http://169.254.169.254", "private"),
+            body("not a url", "loopback"),
+        ];
+        for case in cases {
+            let reply = call(
+                state,
+                Method::PUT,
+                "/api/admin/oidc",
+                Some(&browser),
+                Some(case.clone()),
+            )
+            .await;
+            assert!(
+                reply.status.is_client_error() || reply.status == 502,
+                "{case} -> {:?}",
+                reply.json
+            );
+        }
+        let mut unknown = body("http://127.0.0.1:9", "loopback");
+        unknown["group_policies"] = json!({ "staff": "p-missing" });
+        let reply = call(
+            state,
+            Method::PUT,
+            "/api/admin/oidc",
+            Some(&browser),
+            Some(unknown),
+        )
+        .await;
+        assert_eq!(reply.status, 400);
+        let read = call(state, Method::GET, "/api/admin/oidc", Some(&browser), None).await;
+        assert_eq!(
+            read.json["enabled"], false,
+            "rejected updates change nothing"
+        );
+    }
 }
