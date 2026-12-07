@@ -84,13 +84,26 @@ pub struct ConversationEnvelope {
 #[derive(Debug, Clone, Serialize)]
 pub struct ConversationDetail {
     pub conversation: ConversationSummary,
+    /// The newest messages before `before_seq`, oldest first.
     pub messages: Vec<ChatMessageDto>,
+    pub has_more: bool,
+    /// `before_seq` for the next older page (set when `has_more`).
+    pub next_before_seq: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ListConversationsQuery {
     #[serde(default)]
     pub archived: bool,
+}
+
+/// `GET /api/portal/conversations/{id}`: `limit` defaults to 100, at most 200.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ConversationQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub before_seq: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

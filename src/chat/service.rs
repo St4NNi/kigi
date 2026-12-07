@@ -39,6 +39,9 @@ pub const TITLE_MAX_CHARS: usize = 80;
 const USER_TITLE_MAX_CHARS: usize = 200;
 /// Events buffered for a slow client before the turn waits.
 const EVENT_BUFFER: usize = 64;
+/// Messages per transcript page by default, and at most.
+const PAGE_DEFAULT: usize = 100;
+const PAGE_MAX: usize = 200;
 /// Most stored messages sent to the model in one call.
 const HISTORY_MAX_MESSAGES: usize = 100;
 /// Content and tool call bytes sent to the model in one call, beyond the
@@ -194,14 +197,22 @@ impl ChatService {
         self.repo.create(&principal.user_id, new, self.now()).await
     }
 
+    /// The conversation and a page of its newest messages before `seq`
+    /// `before`, plus whether older messages exist.
     pub async fn get(
         &self,
         principal: &Principal,
         id: &ConversationId,
-    ) -> Result<(Conversation, Vec<StoredMessage>), AppError> {
+        before: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<(Conversation, Vec<StoredMessage>, bool), AppError> {
+        let limit = limit.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_MAX);
         let conversation = self.repo.get(&principal.user_id, id).await?;
-        let messages = self.repo.messages(&principal.user_id, id).await?;
-        Ok((conversation, messages))
+        let (messages, more) = self
+            .repo
+            .messages_page(&principal.user_id, id, before, limit)
+            .await?;
+        Ok((conversation, messages, more))
     }
 
     pub async fn update(
