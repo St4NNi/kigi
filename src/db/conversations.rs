@@ -572,3 +572,216 @@ impl ConversationRepo {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inference::service::testkit::{T0, insert_user};
+
+    async fn repo() -> ConversationRepo {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        insert_user(&db, "alice").await;
+        insert_user(&db, "bob").await;
+        ConversationRepo::new(db)
+    }
+
+    fn new_conversation() -> NewConversation {
+        NewConversation {
+            model_name: "m".into(),
+            title: String::new(),
+            system_prompt: Some("be brief".into()),
+            mcp_enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn other_users_cannot_see_or_change_a_conversation() {
+        let repo = repo().await;
+        let (alice, bob) = (UserId::from("alice"), UserId::from("bob"));
+        let chat = repo
+            .create(&alice, new_conversation(), T0)
+            .await
+            .expect("create");
+        let message = repo
+            .append(&alice, &chat.id, NewMessage::user("secret"), T0)
+            .await
+            .expect("append");
+
+        assert_eq!(repo.list(&alice, false).await.expect("list").len(), 1);
+        assert!(repo.list(&bob, false).await.expect("list").is_empty());
+        let not_found = |result: Result<(), AppError>| {
+            assert_eq!(result.expect_err("foreign").status_code(), 404);
+        };
+        not_found(repo.get(&bob, &chat.id).await.map(drop));
+        not_found(repo.messages(&bob, &chat.id).await.map(drop));
+        not_found(repo.message(&bob, &chat.id, &message.id).await.map(drop));
+        not_found(
+            repo.update(&bob, &chat.id, ConversationPatch::default(), T0)
+                .await
+                .map(drop),
+        );
+        not_found(
+            repo.append(&bob, &chat.id, NewMessage::user("x"), T0)
+                .await
+                .map(drop),
+        );
+        let update = MessageUpdate {
+            content: Vec::new(),
+            tool_calls: Vec::new(),
+            status: MessageStatus::Error,
+            input_tokens: None,
+            output_tokens: None,
+            error: None,
+        };
+        not_found(
+            repo.finish_message(&bob, &chat.id, &message.id, update)
+                .await,
+        );
+        let moved = repo
+            .transition(
+                &bob,
+                &chat.id,
+                &message.id,
+                MessageStatus::Complete,
+                MessageStatus::Denied,
+            )
+            .await
+            .expect("transition");
+        assert!(!moved);
+        assert!(
+            !repo
+                .set_title_if_empty(&bob, &chat.id, "x")
+                .await
+                .expect("title")
+        );
+        not_found(repo.delete(&bob, &chat.id).await);
+        assert_eq!(
+            repo.messages(&alice, &chat.id)
+                .await
+                .expect("messages")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn messages_keep_order_content_and_status() {
+        let repo = repo().await;
+        let alice = UserId::from("alice");
+        let chat = repo
+            .create(&alice, new_conversation(), T0)
+            .await
+            .expect("create");
+        repo.append(&alice, &chat.id, NewMessage::user("hi"), T0)
+            .await
+            .expect("user");
+        let assistant = repo
+            .append(&alice, &chat.id, NewMessage::assistant("m"), T0 + 1)
+            .await
+            .expect("assistant");
+        let content = vec![
+            ContentPart::Thinking {
+                text: "plan".into(),
+                signature: Some("sig".into()),
+            },
+            ContentPart::RedactedThinking {
+                data: "opaque".into(),
+            },
+            ContentPart::text("answer"),
+        ];
+        let calls = vec![ToolCall {
+            id: "c1".into(),
+            name: "srv__t".into(),
+            arguments: "{}".into(),
+        }];
+        let update = MessageUpdate {
+            content: content.clone(),
+            tool_calls: calls.clone(),
+            status: MessageStatus::PendingApproval,
+            input_tokens: Some(12),
+            output_tokens: Some(3),
+            error: None,
+        };
+        repo.finish_message(&alice, &chat.id, &assistant.id, update)
+            .await
+            .expect("finish");
+        repo.append(
+            &alice,
+            &chat.id,
+            NewMessage::tool_result("c1", "boom", true),
+            T0 + 2,
+        )
+        .await
+        .expect("tool");
+
+        let messages = repo.messages(&alice, &chat.id).await.expect("messages");
+        let seqs: Vec<i64> = messages.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, [1, 2, 3]);
+        assert_eq!(messages[1].content, content);
+        assert_eq!(messages[1].tool_calls, calls);
+        assert_eq!(messages[1].status, MessageStatus::PendingApproval);
+        assert_eq!(messages[1].input_tokens, Some(12));
+        assert!(messages[2].to_message().is_error);
+        assert_eq!(
+            repo.get(&alice, &chat.id).await.expect("get").updated_at,
+            T0 + 2
+        );
+
+        let approve = |from, to| repo.transition(&alice, &chat.id, &assistant.id, from, to);
+        assert!(
+            approve(MessageStatus::PendingApproval, MessageStatus::Complete)
+                .await
+                .expect("move")
+        );
+        assert!(
+            !approve(MessageStatus::PendingApproval, MessageStatus::Denied)
+                .await
+                .expect("again")
+        );
+    }
+
+    #[tokio::test]
+    async fn titles_patches_and_deletes() {
+        let repo = repo().await;
+        let alice = UserId::from("alice");
+        let chat = repo
+            .create(&alice, new_conversation(), T0)
+            .await
+            .expect("create");
+        assert!(
+            repo.set_title_if_empty(&alice, &chat.id, "First")
+                .await
+                .expect("set")
+        );
+        assert!(
+            !repo
+                .set_title_if_empty(&alice, &chat.id, "Second")
+                .await
+                .expect("kept")
+        );
+        let patch = ConversationPatch {
+            system_prompt: Some(None),
+            archived: Some(true),
+            ..ConversationPatch::default()
+        };
+        let updated = repo
+            .update(&alice, &chat.id, patch, T0 + 5)
+            .await
+            .expect("update");
+        assert_eq!(updated.title, "First");
+        assert_eq!(updated.system_prompt, None);
+        assert!(updated.archived && updated.mcp_enabled);
+        assert!(repo.list(&alice, false).await.expect("active").is_empty());
+        assert_eq!(repo.list(&alice, true).await.expect("archived").len(), 1);
+        repo.append(&alice, &chat.id, NewMessage::user("x"), T0)
+            .await
+            .expect("append");
+        repo.delete(&alice, &chat.id).await.expect("delete");
+        assert_eq!(
+            repo.get(&alice, &chat.id)
+                .await
+                .expect_err("gone")
+                .status_code(),
+            404
+        );
+    }
+}
