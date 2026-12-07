@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use rmcp::ServiceExt;
 use rmcp::transport::TokioChildProcess;
-use tokio::io::AsyncReadExt;
-use tokio::process::ChildStderr;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::task::JoinHandle;
 
 use super::names::validate_slug;
 use super::upstream::{McpClient, describe};
@@ -22,9 +22,6 @@ use crate::db::mcp::{McpRepo, McpSource, McpTransport, NewServer};
 use crate::error::AppError;
 use crate::llm::ProviderError;
 use crate::net::NetworkScope;
-
-/// Bytes of child stderr written to the log before the rest is discarded.
-const STDERR_LOG_LIMIT: usize = 16 * 1024;
 
 /// A private working directory, removed when dropped.
 #[derive(Debug)]
@@ -146,28 +143,23 @@ pub fn build_command(
     Ok(command)
 }
 
-/// Logs at most [`STDERR_LOG_LIMIT`] bytes of stderr and discards the rest,
-/// so a chatty child can neither block nor flood the log.
-fn drain_stderr(key: String, mut stderr: ChildStderr) {
+/// Reads and discards stderr so a chatty child cannot block. The content can
+/// hold tool arguments or credentials, so only its size is logged.
+fn drain_stderr(
+    key: String,
+    mut stderr: impl AsyncRead + Unpin + Send + 'static,
+) -> JoinHandle<usize> {
     tokio::spawn(async move {
         let mut buffer = [0u8; 4096];
-        let mut logged = 0usize;
-        loop {
-            match stderr.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) if logged < STDERR_LOG_LIMIT => {
-                    let take = read.min(STDERR_LOG_LIMIT - logged);
-                    logged += take;
-                    let text = String::from_utf8_lossy(&buffer[..take]);
-                    tracing::debug!(server = %key, stderr = %text.trim_end(), "stdio MCP stderr");
-                    if logged == STDERR_LOG_LIMIT {
-                        tracing::debug!(server = %key, "further stdio MCP stderr is discarded");
-                    }
-                }
-                Ok(_) => {}
-            }
+        let mut discarded = 0usize;
+        while let Ok(read @ 1..) = stderr.read(&mut buffer).await {
+            discarded = discarded.saturating_add(read);
         }
-    });
+        if discarded > 0 {
+            tracing::debug!(server = %key, bytes = discarded, "stdio MCP stderr discarded");
+        }
+        discarded
+    })
 }
 
 /// Starts the configured child and runs the initialize handshake. The
@@ -313,6 +305,42 @@ mod tests {
         assert!(path.is_dir());
         drop(workdir);
         assert!(!path.exists(), "private workdir is removed");
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn stderr_is_drained_without_logging_its_content() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let noise = b"arguments {\"token\": \"Bearer s3cret\"}\n".repeat(2_000);
+        let drained = drain_stderr("tools".into(), std::io::Cursor::new(noise.clone()))
+            .await
+            .expect("join");
+        assert_eq!(drained, noise.len());
+        let logs = String::from_utf8(captured.0.lock().expect("lock").clone()).expect("utf8");
+        assert!(logs.contains("stdio MCP stderr discarded"), "{logs}");
+        assert!(
+            !logs.contains("s3cret") && !logs.contains("arguments"),
+            "{logs}"
+        );
     }
 
     #[tokio::test]

@@ -256,6 +256,7 @@ async fn update_server(
     let body = json_body(payload)?;
     let repo = HubDeps::from_state(&state).repo();
     let mut server = repo.server(&id).await?;
+    let previous_url = server.url.clone();
     let connection_fields = body.name.is_some()
         || body.url.is_some()
         || body.network_scope.is_some()
@@ -310,6 +311,20 @@ async fn update_server(
         server.tool_timeout_ms = positive_timeout(timeout)?;
         fields.push("tool_timeout_ms");
     }
+    let origin = |url: &Option<String>| {
+        url.as_deref()
+            .and_then(|text| Url::parse(text).ok())
+            .map(|url| url.origin())
+    };
+    if server.auth_secret_id.is_some()
+        && body.auth_secret.is_none()
+        && origin(&previous_url) != origin(&server.url)
+    {
+        return Err(AppError::bad_request(
+            "the URL points to a different origin; send auth_secret again, or an empty string to remove it",
+        )
+        .into());
+    }
     // A new secret gets a new ID, so cached sessions with the old one reconnect.
     let old_secret = match body.auth_secret.as_deref() {
         None => None,
@@ -323,6 +338,9 @@ async fn update_server(
         fields.push("auth_secret");
     }
     repo.update_server(&server).await?;
+    // Any update replaces the session on next use; close it now so a disabled
+    // or moved server stops at once.
+    state.tools.evict_server(&id).await;
     if let Some(old) = &old_secret {
         drop_secret(&state, old).await;
     }
@@ -355,6 +373,7 @@ async fn delete_server(
         .into());
     }
     repo.delete_server(&id).await?;
+    state.tools.evict_server(&id).await;
     if let Some(secret) = &server.auth_secret_id {
         drop_secret(&state, secret).await;
     }
@@ -421,6 +440,7 @@ async fn approve_tool(
         .approve_tool(
             &id,
             &tool,
+            &body.definition_hash,
             Some(&admin.user_id),
             body.enabled,
             body.auto_run,
@@ -505,7 +525,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::auth::principal::UserRole;
     use crate::db::mcp::NewServer;
-    use crate::mcp::hub::testing::{Harness, harness, session, upstream};
+    use crate::ids::{PolicyId, RequestId};
+    use crate::mcp::hub::testing::{Harness, harness, has_session, session, upstream};
+    use crate::state::{ToolHub, ToolInvocation};
 
     /// The admin routes with an admin session principal already attached.
     pub(crate) async fn admin_app(h: &Harness, router: Router<AppState>) -> Router {
@@ -635,6 +657,7 @@ pub(crate) mod tests {
         assert_eq!(server["tools"][0]["qualified_name"], "up__echo");
         assert_eq!(server["tools"][0]["pinned"], true);
         let id = server["id"].as_str().expect("id").to_owned();
+        let reviewed = server["tools"][0]["definition_hash"].clone();
 
         *up.description.lock().expect("lock") = "changed".into();
         let (status, synced) = send(
@@ -648,13 +671,25 @@ pub(crate) mod tests {
         assert_eq!(synced["tools_changed"], 1);
         assert_eq!(synced["server"]["tools"][0]["pinned"], false);
 
-        let (status, approved) = send(
+        let approve = format!("/api/admin/mcp/servers/{id}/tools/echo/approve");
+        let (status, _) = send(
             &app,
             Method::POST,
-            &format!("/api/admin/mcp/servers/{id}/tools/echo/approve"),
+            &approve,
             Some(json!({ "auto_run": true })),
         )
         .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "the reviewed hash is required"
+        );
+        let stale = json!({ "definition_hash": reviewed, "auto_run": true });
+        let (status, conflict) = send(&app, Method::POST, &approve, Some(stale)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        let current = synced["server"]["tools"][0]["definition_hash"].clone();
+        let body = json!({ "definition_hash": current, "auto_run": true });
+        let (status, approved) = send(&app, Method::POST, &approve, Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{approved}");
         assert_eq!(approved["tool"]["pinned"], true);
         assert_eq!(approved["tool"]["auto_run"], true);
@@ -725,6 +760,109 @@ pub(crate) mod tests {
             .await
             .expect("audit");
         assert!(audit.items.len() >= 6);
+    }
+
+    #[tokio::test]
+    async fn moved_servers_need_their_secret_again_and_lose_sessions() {
+        let h = harness().await;
+        let up = upstream().await;
+        let app = admin_app(&h, routes()).await;
+        let (status, created) = send(
+            &app,
+            Method::POST,
+            "/api/admin/mcp/servers",
+            Some(
+                json!({ "slug": "up", "transport": "http", "url": up.url, "enabled": true,
+                "auth_secret": "s3cret-token", "auto_approve": true }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = McpServerId::from(created["server"]["id"].as_str().expect("id"));
+        let uri = format!("/api/admin/mcp/servers/{id}");
+        let original = Url::parse(&up.url).expect("url");
+        let mut moved = original.clone();
+        moved.set_port(Some(9)).expect("port");
+        let (status, body) = send(&app, Method::PATCH, &uri, Some(json!({ "url": moved }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.to_string().contains("auth_secret"), "{body}");
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "url": moved, "auth_secret": null })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "null keeps the secret: {body}"
+        );
+        let mut same_origin = original.clone();
+        same_origin.set_path("/other");
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "url": same_origin })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["server"]["has_auth_secret"], true);
+        let (status, _) = send(&app, Method::PATCH, &uri, Some(json!({ "url": original }))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let policy = PolicyId::from(crate::ids::DEFAULT_POLICY_ID);
+        h.repo()
+            .replace_grants(&id, &[(policy, vec!["*".into()])])
+            .await
+            .expect("grant");
+        let call = || ToolInvocation {
+            qualified_name: "up__echo".into(),
+            arguments: json!({}),
+            request_id: RequestId::new_v7(),
+            call_id: None,
+            expected_definition_hash: None,
+            require_auto_run: false,
+        };
+        let user = session(UserRole::User);
+        h.hub.call_tool(&user, call()).await.expect("call");
+        assert!(has_session(&h.hub, &id).await);
+        let (status, _) = send(&app, Method::PATCH, &uri, Some(json!({ "enabled": false }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !has_session(&h.hub, &id).await,
+            "disabling closes the session"
+        );
+
+        let (status, _) = send(&app, Method::PATCH, &uri, Some(json!({ "enabled": true }))).await;
+        assert_eq!(status, StatusCode::OK);
+        h.hub.call_tool(&user, call()).await.expect("call");
+        assert!(has_session(&h.hub, &id).await);
+        let (status, _) = send(&app, Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            !has_session(&h.hub, &id).await,
+            "deleting closes the session"
+        );
+
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/api/admin/mcp/servers",
+            Some(json!({ "slug": "up2", "transport": "http", "url": up.url,
+                "auth_secret": "first" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let uri = format!(
+            "/api/admin/mcp/servers/{}",
+            body["server"]["id"].as_str().expect("id")
+        );
+        let replaced = json!({ "url": moved, "auth_secret": "second" });
+        let (status, body) = send(&app, Method::PATCH, &uri, Some(replaced)).await;
+        assert_eq!(status, StatusCode::OK, "a new secret may move: {body}");
+        h.hub.shutdown().await;
     }
 
     #[tokio::test]

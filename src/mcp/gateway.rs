@@ -6,7 +6,7 @@
 //! request; this module requires the `mcp` scope and serves rmcp in stateless
 //! JSON mode, delegating to `state.tools` with quota admission.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use axum::Router;
@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 
 use crate::api::extract::{ClientIp, RequireMcpScope};
 use crate::auth::principal::{KeyScope, Principal};
+use crate::config::Config;
 use crate::error::AppError;
 use crate::ids::RequestId;
 use crate::state::{
@@ -133,7 +134,8 @@ impl ServerHandler for GatewayHandler {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let (principal, ..) = caller(&context)?;
+        let (principal, _, ip) = caller(&context)?;
+        let _permit = self.quota.admit(&principal, ip).await.map_err(mcp_error)?;
         let tools = self.tools.list_tools(&principal).await.map_err(mcp_error)?;
         Ok(ListToolsResult::with_all_items(
             tools.iter().map(to_tool).collect(),
@@ -152,6 +154,9 @@ impl ServerHandler for GatewayHandler {
             arguments: Value::Object(request.arguments.unwrap_or_default()),
             request_id,
             call_id: None,
+            // The API key holder calls the tool directly; no chat approval applies.
+            expected_definition_hash: None,
+            require_auto_run: false,
         };
         let output = self
             .tools
@@ -160,6 +165,62 @@ impl ServerHandler for GatewayHandler {
             .map_err(mcp_error)?;
         Ok(to_result(output).into())
     }
+}
+
+/// Hosts the listener answers for: loopback names on a loopback or wildcard
+/// bind, otherwise the bound address. A wildcard bind adds no other names.
+fn listen_hosts(config: &Config) -> Vec<String> {
+    let ip = config.server.listen.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        let loopback = [
+            "localhost".to_owned(),
+            Ipv4Addr::LOCALHOST.to_string(),
+            Ipv6Addr::LOCALHOST.to_string(),
+        ];
+        return loopback.into();
+    }
+    vec![ip.to_string()]
+}
+
+/// `Host` values the gateway accepts: the public URL's host and the listener
+/// hosts. Empty, which disables the check, on a wildcard bind without a
+/// public URL, where the names clients use are unknown.
+fn allowed_hosts(config: &Config) -> Vec<String> {
+    let public = config
+        .server
+        .public_url
+        .as_ref()
+        .and_then(|url| url.host_str());
+    if public.is_none() && config.server.listen.ip().is_unspecified() {
+        return Vec::new();
+    }
+    let mut hosts = listen_hosts(config);
+    hosts.extend(public.map(str::to_owned));
+    hosts
+}
+
+/// Browser origins allowed to call the gateway: Kigi's own. Requests without
+/// an `Origin` header (API clients) are not affected.
+fn allowed_origins(config: &Config) -> Vec<String> {
+    let scheme = if config.tls.inbound_enabled() {
+        "https"
+    } else {
+        "http"
+    };
+    let port = config.server.listen.port();
+    let mut origins: Vec<String> = listen_hosts(config)
+        .iter()
+        .map(|host| match host.parse::<Ipv6Addr>() {
+            Ok(ip) => format!("{scheme}://[{ip}]:{port}"),
+            Err(_) => format!("{scheme}://{host}:{port}"),
+        })
+        .collect();
+    if let Some(url) = &config.server.public_url
+        && let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default())
+    {
+        origins.push(format!("{}://{host}:{port}", url.scheme()));
+    }
+    origins
 }
 
 /// Rejects keys without the `mcp` scope with a plain 403 before rmcp runs.
@@ -173,14 +234,16 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         tools: state.tools.clone(),
         quota: state.quota.clone(),
     };
-    // Host checks guard unauthenticated local servers against DNS rebinding.
-    // Every request here carries an API key header, which a rebinding page lacks.
+    // Host and Origin checks add DNS rebinding and cross-origin protection on
+    // top of the API key every request needs.
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_sse_keep_alive(None)
         .with_max_request_body_bytes(MAX_REQUEST_BYTES)
-        .disable_allowed_hosts();
+        .with_allowed_hosts(allowed_hosts(&state.config))
+        .with_allowed_origins(allowed_origins(&state.config))
+        .enforce_origin_validation();
     let service = StreamableHttpService::new(
         move || Ok(handler.clone()),
         Arc::new(NeverSessionManager::default()),
@@ -202,24 +265,41 @@ mod tests {
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
-    use super::routes;
+    use super::{allowed_hosts, routes};
     use crate::auth::principal::{KeyScope, Principal};
+    use crate::config::Config;
     use crate::mcp::hub::testing::{Harness, add_upstream, api_key, harness, upstream};
 
+    /// The gateway of a deployment at `https://kigi.example:8443`.
     fn app(h: &Harness, principal: std::sync::Arc<Principal>) -> Router {
+        let mut state = h.state.clone();
+        let mut config = Config::clone(&state.config);
+        config.server.public_url = Some("https://kigi.example:8443".parse().expect("url"));
+        state.config = std::sync::Arc::new(config);
         Router::new()
-            .merge(routes(&h.state))
+            .merge(routes(&state))
             .layer(Extension(principal))
-            .with_state(h.state.clone())
+            .with_state(state)
     }
 
     async fn post(app: &Router, body: Value) -> (StatusCode, Value) {
-        let request = Request::post("/mcp")
-            .header("host", "kigi.example:8443")
+        send(app, "kigi.example:8443", None, body).await
+    }
+
+    async fn send(
+        app: &Router,
+        host: &str,
+        origin: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::post("/mcp")
+            .header("host", host)
             .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .body(Body::from(body.to_string()))
-            .expect("request");
+            .header("accept", "application/json, text/event-stream");
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let request = request.body(Body::from(body.to_string())).expect("request");
         let response = app.clone().oneshot(request).await.expect("response");
         let status = response.status();
         let bytes = response
@@ -260,6 +340,11 @@ mod tests {
         let tools = list["result"]["tools"].as_array().expect("tools");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "up__echo");
+        assert_eq!(
+            h.quota.admitted.load(Ordering::SeqCst),
+            1,
+            "listing is admitted"
+        );
 
         let (status, call) = post(
             &app,
@@ -270,7 +355,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{call}");
         assert_eq!(call["result"]["content"][0]["text"], "echo: via gateway");
         assert_eq!(call["result"]["isError"], false);
-        assert_eq!(h.quota.admitted.load(Ordering::SeqCst), 1);
+        assert_eq!(h.quota.admitted.load(Ordering::SeqCst), 2);
 
         let (_, denied) = post(
             &app,
@@ -293,5 +378,30 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["error"]["code"], "forbidden");
+    }
+
+    #[tokio::test]
+    async fn foreign_origins_and_hosts_are_rejected() {
+        let h = harness().await;
+        let app = app(&h, api_key(&[KeyScope::Mcp], &[]));
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let host = "kigi.example:8443";
+        let (status, body) = send(&app, host, Some("https://evil.example"), list.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = send(&app, "evil.example", None, list.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) =
+            send(&app, host, Some("https://kigi.example:8443"), list.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = send(&app, host, None, list.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = send(&app, "127.0.0.1:8080", None, list).await;
+        assert_eq!(status, StatusCode::OK, "loopback listener: {body}");
+
+        let loopback = allowed_hosts(&Config::default());
+        assert_eq!(loopback, ["localhost", "127.0.0.1", "::1"]);
+        let mut wildcard = Config::default();
+        wildcard.server.listen = "0.0.0.0:8080".parse().expect("addr");
+        assert!(allowed_hosts(&wildcard).is_empty(), "names are unknown");
     }
 }
