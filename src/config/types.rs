@@ -291,3 +291,217 @@ impl Default for OidcConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetricsConfig {
+    pub enabled: bool,
+    /// Separate Prometheus listener. Must be a loopback address.
+    pub listen: SocketAddr,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9464)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoggingConfig {
+    pub format: LogFormat,
+    /// `tracing_subscriber::EnvFilter` directive; `RUST_LOG` wins when set.
+    pub filter: String,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            format: LogFormat::Text,
+            filter: "info".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InferenceConfig {
+    /// Maximum server-side MCP tool loop iterations per request.
+    pub max_tool_iterations: u32,
+    /// Maximum size of one upstream SSE event or NDJSON line.
+    pub max_frame_bytes: usize,
+    /// Maximum total upstream response size.
+    pub max_response_bytes: usize,
+    /// Abort an upstream stream that is silent for this long.
+    pub stream_idle_timeout_secs: u64,
+    /// Output token cap applied when the client sets none.
+    pub default_max_output_tokens: Option<u32>,
+}
+
+impl Default for InferenceConfig {
+    fn default() -> Self {
+        Self {
+            max_tool_iterations: 8,
+            max_frame_bytes: 2 * 1024 * 1024,
+            max_response_bytes: 64 * 1024 * 1024,
+            stream_idle_timeout_secs: 120,
+            default_max_output_tokens: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QuotaConfig {
+    /// Unauthenticated per-IP request limit (`None` disables it).
+    pub ip_requests_per_minute: Option<u32>,
+    /// Pending reservations older than this are settled as orphaned.
+    pub reservation_timeout_secs: u64,
+    pub sweep_interval_secs: u64,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            ip_requests_per_minute: Some(600),
+            reservation_timeout_secs: 900,
+            sweep_interval_secs: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    /// Allow the static stdio servers below to start. Off by default.
+    pub enable_stdio: bool,
+    pub stdio: BTreeMap<String, StdioServerConfig>,
+    pub tool_timeout_secs: u64,
+    pub max_tool_output_bytes: usize,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enable_stdio: false,
+            stdio: BTreeMap::new(),
+            tool_timeout_secs: 60,
+            max_tool_output_bytes: 256 * 1024,
+        }
+    }
+}
+
+/// A stdio MCP server. Only definable here, never through the Admin UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StdioServerConfig {
+    /// Absolute path to the executable.
+    pub command: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Environment for the child. The parent environment is never inherited.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+/// Backend adapter family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    OpenaiCompat,
+    Ollama,
+    Anthropic,
+}
+
+impl ProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenaiCompat => "openai_compat",
+            Self::Ollama => "ollama",
+            Self::Anthropic => "anthropic",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "openai_compat" => Some(Self::OpenaiCompat),
+            "ollama" => Some(Self::Ollama),
+            "anthropic" => Some(Self::Anthropic),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackendsConfig {
+    /// Probe well-known local ports (Ollama, llama.cpp, vLLM, LM Studio).
+    pub discover_local: bool,
+    pub probe_timeout_ms: u64,
+    /// Backends defined in this file, keyed by unique name.
+    #[serde(rename = "static")]
+    pub static_backends: BTreeMap<String, StaticBackendConfig>,
+}
+
+impl Default for BackendsConfig {
+    fn default() -> Self {
+        Self {
+            discover_local: true,
+            probe_timeout_ms: 800,
+            static_backends: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticBackendConfig {
+    pub kind: ProviderKind,
+    #[serde(default)]
+    pub preset: Option<String>,
+    pub base_url: Url,
+    #[serde(default = "default_backend_scope")]
+    pub network_scope: NetworkScope,
+    /// Name of the environment variable holding the API key (never inline).
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+    /// Upstream models to expose. Empty means discover them.
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+fn default_backend_scope() -> NetworkScope {
+    NetworkScope::Loopback
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_priority() -> i64 {
+    100
+}
+
+fn default_weight() -> u32 {
+    1
+}
