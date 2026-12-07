@@ -491,16 +491,20 @@ impl InferenceService {
             passthrough: routed.passthrough,
         })
     }
-}
 
-#[async_trait]
-impl Inference for InferenceService {
-    async fn chat(
+    /// One chat call; `local_only` keeps every attempt on local backends.
+    async fn run_chat(
         &self,
         ctx: InferenceContext,
         mut request: ChatRequest,
+        local_only: bool,
     ) -> Result<InferenceStream, AppError> {
         let principal = &ctx.principal;
+        if local_only && ctx.mcp == McpMode::Auto {
+            return Err(AppError::bad_request(
+                "server-side MCP tools are not available for local-only calls",
+            ));
+        }
         if ctx.mcp == McpMode::Auto
             && (!principal.policy.mcp_enabled || !principal.has_scope(KeyScope::Mcp))
         {
@@ -528,12 +532,35 @@ impl Inference for InferenceService {
             .admit_and_reserve(&ctx, &model, estimated, limit)
             .await?;
         let started = Instant::now();
-        let opened = self
-            .catalog
-            .open_chat(&model, request, &Self::call_context(&ctx, true))
-            .await;
+        let call = Self::call_context(&ctx, true);
+        let opened = if local_only {
+            self.catalog
+                .open_chat_local_only(&model, request, &call)
+                .await
+        } else {
+            self.catalog.open_chat(&model, request, &call).await
+        };
         self.finish_open(model, estimated, reserved, started, opened)
             .await
+    }
+}
+
+#[async_trait]
+impl Inference for InferenceService {
+    async fn chat(
+        &self,
+        ctx: InferenceContext,
+        request: ChatRequest,
+    ) -> Result<InferenceStream, AppError> {
+        self.run_chat(ctx, request, false).await
+    }
+
+    async fn chat_local_only(
+        &self,
+        ctx: InferenceContext,
+        request: ChatRequest,
+    ) -> Result<InferenceStream, AppError> {
+        self.run_chat(ctx, request, true).await
     }
 
     async fn complete(

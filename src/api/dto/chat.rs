@@ -14,6 +14,7 @@ pub struct ConversationSummary {
     pub model_name: String,
     pub system_prompt: Option<String>,
     pub mcp_enabled: bool,
+    pub local_only: bool,
     pub archived: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -27,6 +28,7 @@ impl From<Conversation> for ConversationSummary {
             model_name: conversation.model_name,
             system_prompt: conversation.system_prompt,
             mcp_enabled: conversation.mcp_enabled,
+            local_only: conversation.local_only,
             archived: conversation.archived,
             created_at: conversation.created_at,
             updated_at: conversation.updated_at,
@@ -115,6 +117,8 @@ pub struct CreateConversationRequest {
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub mcp_enabled: Option<bool>,
+    #[serde(default)]
+    pub local_only: Option<bool>,
 }
 
 impl From<CreateConversationRequest> for CreateConversation {
@@ -124,6 +128,7 @@ impl From<CreateConversationRequest> for CreateConversation {
             title: request.title,
             system_prompt: request.system_prompt,
             mcp_enabled: request.mcp_enabled.unwrap_or(false),
+            local_only: request.local_only.unwrap_or(false),
         }
     }
 }
@@ -167,6 +172,8 @@ pub struct SendMessageRequest {
     #[serde(default)]
     pub mcp_enabled: Option<bool>,
     #[serde(default)]
+    pub local_only: Option<bool>,
+    #[serde(default)]
     pub temperature: Option<f64>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
@@ -180,6 +187,7 @@ impl From<SendMessageRequest> for SendMessage {
             content: request.content,
             model_name: request.model_name,
             mcp_enabled: request.mcp_enabled,
+            local_only: request.local_only,
             options: TurnOptions {
                 temperature: request.temperature,
                 max_tokens: request.max_tokens,

@@ -55,6 +55,8 @@ pub struct Conversation {
     pub model_name: String,
     pub system_prompt: Option<String>,
     pub mcp_enabled: bool,
+    /// Every turn uses local backends only; set at creation.
+    pub local_only: bool,
     pub archived: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -66,6 +68,7 @@ pub struct NewConversation {
     pub title: String,
     pub system_prompt: Option<String>,
     pub mcp_enabled: bool,
+    pub local_only: bool,
 }
 
 /// Fields to change; `None` keeps the current value.
@@ -178,6 +181,7 @@ struct ConversationRow {
     model_name: String,
     system_prompt: Option<String>,
     mcp_enabled: i64,
+    local_only: i64,
     archived: i64,
     created_at: i64,
     updated_at: i64,
@@ -192,6 +196,7 @@ impl From<ConversationRow> for Conversation {
             model_name: row.model_name,
             system_prompt: row.system_prompt,
             mcp_enabled: int_to_bool(row.mcp_enabled),
+            local_only: int_to_bool(row.local_only),
             archived: int_to_bool(row.archived),
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -258,7 +263,7 @@ impl TryFrom<MessageRow> for StoredMessage {
 }
 
 const CONVERSATION_COLUMNS: &str = "SELECT id, user_id, title, model_name, system_prompt, \
-     mcp_enabled, archived, created_at, updated_at FROM conversations";
+     mcp_enabled, local_only, archived, created_at, updated_at FROM conversations";
 
 fn not_found() -> AppError {
     AppError::not_found("conversation")
@@ -312,13 +317,15 @@ impl ConversationRepo {
             model_name: new.model_name,
             system_prompt: new.system_prompt,
             mcp_enabled: new.mcp_enabled,
+            local_only: new.local_only,
             archived: false,
             created_at: now,
             updated_at: now,
         };
         sqlx::query(
             "INSERT INTO conversations (id, user_id, title, model_name, system_prompt, \
-             mcp_enabled, archived, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
+             mcp_enabled, local_only, archived, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
         )
         .bind(conversation.id.as_str())
         .bind(user.as_str())
@@ -326,6 +333,7 @@ impl ConversationRepo {
         .bind(&conversation.model_name)
         .bind(&conversation.system_prompt)
         .bind(bool_to_int(conversation.mcp_enabled))
+        .bind(bool_to_int(conversation.local_only))
         .bind(now)
         .bind(now)
         .execute(&self.db.write)
@@ -722,6 +730,7 @@ mod tests {
             title: String::new(),
             system_prompt: Some("be brief".into()),
             mcp_enabled: true,
+            local_only: false,
         }
     }
 

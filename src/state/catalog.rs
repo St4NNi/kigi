@@ -7,7 +7,7 @@ use crate::error::AppError;
 use crate::ids::{BackendId, ModelId, RequestId, RouteId};
 use crate::llm::{
     ChatRequest, ChatStream, CompleteRequest, Dialect, EmbedRequest, EmbedResponse,
-    ModelCapability, ModelKind,
+    ModelCapability, ModelKind, ProviderError,
 };
 
 /// One price tier. Prices are integer micro-USD per one million tokens; the
@@ -146,6 +146,21 @@ pub trait ModelCatalog: Send + Sync {
         request: ChatRequest,
         ctx: &CallContext,
     ) -> Result<RoutedStream, AppError>;
+
+    /// Like [`Self::open_chat`], but every attempt uses a local backend, also
+    /// when the model has gained cloud routes since it was resolved.
+    async fn open_chat_local_only(
+        &self,
+        model: &CatalogModel,
+        request: ChatRequest,
+        ctx: &CallContext,
+    ) -> Result<RoutedStream, AppError> {
+        if !model.is_local {
+            let reason = format!("no local backend for model {}", model.name);
+            return Err(AppError::Upstream(ProviderError::NoRoute(reason)));
+        }
+        self.open_chat(model, request, ctx).await
+    }
 
     async fn open_complete(
         &self,
