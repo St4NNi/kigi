@@ -21,7 +21,9 @@ pub struct ToolDescriptor {
     pub input_schema: Value,
     /// Runs without a chat approval card.
     pub auto_run: bool,
-    /// Hex BLAKE3 hash of the approved definition.
+    /// Hex BLAKE3 hash of the approved definition bound to the server's
+    /// endpoint configuration (`mcp::names::endpoint_bound_hash`), so it
+    /// changes when the tool schema or the server endpoint changes.
     pub definition_hash: String,
 }
 
