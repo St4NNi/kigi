@@ -757,6 +757,12 @@ impl AuditSink for DbAuditSink {
     async fn record(&self, event: AuditEvent) -> Result<i64, AppError> {
         let details = redact(event.details).to_string();
         let ts = self.clock.now_unix();
+        // Held across the checkpoint write and the commit, so verification
+        // never sees one without the other.
+        let mut checkpointed = match &self.head {
+            Some(head) => Some((head, head.written.lock().await)),
+            None => None,
+        };
         let mut tx = self.db.begin_immediate().await?;
         let prev: Option<(Option<Vec<u8>>,)> =
             sqlx::query_as("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
@@ -821,8 +827,32 @@ impl AuditSink for DbAuditSink {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
-        self.advance_head(id, entry_hash).await;
+        let Some((head, known)) = &mut checkpointed else {
+            tx.commit().await?;
+            return Ok(id);
+        };
+        let previous = match **known {
+            Some((last_id, last_hash)) if last_hash == prev_hash => {
+                head.checkpoint(last_id, last_hash)
+            }
+            stale => {
+                if stale.is_some() {
+                    tracing::error!(id, "the audit chain changed outside this process");
+                }
+                // The entry is kept, but the checkpoint stays as evidence.
+                **known = None;
+                tx.commit().await?;
+                return Err(AppError::Internal(format!(
+                    "audit entry {id} is not covered by the head checkpoint"
+                )));
+            }
+        };
+        save_head(&head.path, &head.mac_key, head.checkpoint(id, entry_hash)).await?;
+        if let Err(err) = tx.commit().await {
+            restore_head(&head.path, &head.mac_key, Some(previous)).await;
+            return Err(err.into());
+        }
+        **known = Some((id, entry_hash));
         Ok(id)
     }
 
@@ -862,31 +892,36 @@ impl AuditSink for DbAuditSink {
     }
 
     async fn verify_chain(&self) -> Result<AuditVerificationReport, AppError> {
-        let mut report = AuditVerificationReport {
-            valid: true,
-            entries_checked: 0,
-            signatures_verified: 0,
-            unsigned_entries: 0,
-            first_invalid_id: None,
-            failure: None,
-            head_hash: None,
-            verified_at: self.clock.now_unix(),
-        };
+        let mut report = empty_report(self.clock.now_unix());
         let trust = match &self.trust {
             Ok(trust) => trust,
             Err(reason) => return Ok(failed(report, None, reason.clone())),
         };
-        let checkpoint = match self.load_head().await {
-            Ok(checkpoint) => checkpoint,
-            Err(reason) => return Ok(failed(report, None, reason)),
+        // Records hold this lock across their checkpoint write and commit,
+        // so the checkpoint and the newest entry are read as one state.
+        let (checkpoint, end) = match &self.head {
+            None => (None, i64::MAX),
+            Some(head) => {
+                let _records = head.written.lock().await;
+                let checkpoint = match self.load_head().await {
+                    Ok(checkpoint) => checkpoint,
+                    Err(reason) => return Ok(failed(report, None, reason)),
+                };
+                let mut conn = self.db.read.acquire().await?;
+                match newest_entry(&mut conn).await? {
+                    Ok((end, _)) => (checkpoint, end),
+                    Err(reason) => return Ok(failed(report, None, reason)),
+                }
+            }
         };
-        let mut checkpoint_seen = false;
+        let mut first_uncovered = None;
         let mut expected_prev = GENESIS;
         let mut after_id = 0i64;
-        let sql = format!("{SELECT_COLUMNS} WHERE id > ? ORDER BY id ASC LIMIT ?");
+        let sql = format!("{SELECT_COLUMNS} WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?");
         loop {
             let rows: Vec<AuditRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.clone()))
                 .bind(after_id)
+                .bind(end)
                 .bind(VERIFY_PAGE)
                 .fetch_all(&self.db.read)
                 .await?;
@@ -906,35 +941,54 @@ impl AuditSink for DbAuditSink {
                 {
                     expected_prev = hash;
                 }
-                if let Some((last_id, head)) = checkpoint
-                    && last_id == row.id
-                {
-                    if head != expected_prev {
-                        let reason = "entry does not match the audit head checkpoint".to_owned();
-                        return Ok(failed(report, Some(row.id), reason));
-                    }
-                    checkpoint_seen = true;
+                let Some(checkpoint) = checkpoint else {
+                    continue;
+                };
+                if checkpoint.last_id == row.id && checkpoint.head != expected_prev {
+                    return Ok(failed(report, Some(row.id), HEAD_MISMATCH.into()));
+                }
+                if row.id > checkpoint.last_id {
+                    first_uncovered.get_or_insert(row.id);
                 }
             }
         }
-        match checkpoint {
-            Some((last_id, _)) if last_id > 0 && !checkpoint_seen => {
-                let reason = format!(
-                    "truncated audit log: the head checkpoint expects entry {last_id}, \
-                     the chain ends at entry {after_id}"
-                );
-                return Ok(failed(report, None, reason));
+        // The chain must end exactly at the checkpoint, under the same policy.
+        if let Some(head) = &self.head {
+            let failure = match checkpoint {
+                None if report.entries_checked > 0 => {
+                    Some((None, "the audit head checkpoint is missing".to_owned()))
+                }
+                None => None,
+                Some(cp) if after_id < cp.last_id => Some((None, truncated(cp.last_id, after_id))),
+                Some(cp) if after_id > cp.last_id => Some((first_uncovered, uncovered(cp.last_id))),
+                Some(cp)
+                    if (cp.policy, cp.signing_required) != (head.policy, head.signing_required) =>
+                {
+                    Some((None, POLICY_MISMATCH.to_owned()))
+                }
+                Some(_) => None,
+            };
+            if let Some((id, reason)) = failure {
+                return Ok(failed(report, id, reason));
             }
-            None if self.head.is_some() && report.entries_checked > 0 => {
-                let reason = "the audit head checkpoint is missing".to_owned();
-                return Ok(failed(report, None, reason));
-            }
-            _ => {}
         }
         if report.entries_checked > 0 {
             report.head_hash = Some(hex::encode(expected_prev));
         }
         Ok(report)
+    }
+}
+
+fn empty_report(verified_at: i64) -> AuditVerificationReport {
+    AuditVerificationReport {
+        valid: true,
+        entries_checked: 0,
+        signatures_verified: 0,
+        unsigned_entries: 0,
+        first_invalid_id: None,
+        failure: None,
+        head_hash: None,
+        verified_at,
     }
 }
 
@@ -1275,6 +1329,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_uncheckpointed_tail_is_detected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = file_db(&dir).await;
+        let writer = sink(&db, false).await;
+        for action in ["a", "b"] {
+            writer.record(event(action)).await.expect("record");
+        }
+        let head = dir.path().join("kigi.db.audit-head");
+        let older = std::fs::read(&head).expect("read");
+        writer.record(event("c")).await.expect("record");
+        assert!(writer.verify_chain().await.expect("verify").valid);
+
+        // An older checkpoint is still authentic, but entry 3 is not covered.
+        std::fs::write(&head, &older).expect("replay");
+        let report = writer.verify_chain().await.expect("verify");
+        assert!(!report.valid);
+        assert_eq!(report.first_invalid_id, Some(3), "{report:?}");
+        assert!(failure(&report).contains("not covered"), "{report:?}");
+        drop(writer);
+        let reopened = sink(&db, false).await;
+        let report = reopened.verify_chain().await.expect("verify");
+        assert!(failure(&report).contains("not covered"), "{report:?}");
+        assert!(reopened.record(event("d")).await.is_err());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_checkpoint_write_fails_the_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = file_db(&dir).await;
+        let writer = sink(&db, false).await;
+        writer.record(event("a")).await.expect("record");
+        let blocker = dir.path().join("kigi.db.audit-head.tmp");
+        std::fs::create_dir(&blocker).expect("block the checkpoint write");
+        let err = writer
+            .record(event("b"))
+            .await
+            .expect_err("not checkpointed");
+        assert!(matches!(err, AppError::Internal(_)), "{err:?}");
+        let status = writer.status().await.expect("status");
+        assert_eq!(status.entries_total, 1, "the entry is rolled back");
+        std::fs::remove_dir(&blocker).expect("unblock");
+        writer.record(event("c")).await.expect("record");
+        assert!(writer.verify_chain().await.expect("verify").valid);
+        db.close().await;
+    }
+
+    #[tokio::test]
     async fn head_checkpoint_detects_truncation() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = crate::config::DatabaseConfig {
@@ -1318,7 +1420,7 @@ mod tests {
         // A new entry must not move the checkpoint past the missing one.
         sink.record(event("backend.create.4"))
             .await
-            .expect("record");
+            .expect_err("not checkpointed");
         let report = sink.verify_chain().await.expect("verify");
         assert!(!report.valid, "{report:?}");
 
