@@ -222,3 +222,399 @@ impl StreamDecoder {
         }
     }
 }
+
+fn usage_json(usage: &Usage) -> Value {
+    json!({
+        "input_tokens": usage.input_tokens,
+        "cache_creation_input_tokens": usage.cache_creation_input_tokens,
+        "cache_read_input_tokens": usage.cache_read_input_tokens,
+        "output_tokens": usage.output_tokens,
+    })
+}
+
+fn message_id(id: Option<String>) -> String {
+    id.filter(|id| !id.is_empty())
+        .unwrap_or_else(|| format!("msg_{}", uuid::Uuid::now_v7().simple()))
+}
+
+/// The content block the encoder has open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenBlock {
+    Text,
+    Thinking { signed: bool },
+    ToolUse { tool_index: u32 },
+}
+
+/// Turns [`StreamFrame`]s into Anthropic SSE bytes for a client. Raw
+/// Anthropic frames (same-dialect passthrough) are forwarded verbatim.
+#[derive(Debug)]
+pub struct StreamEncoder {
+    model: String,
+    id: Option<String>,
+    started: bool,
+    open: Option<(u32, OpenBlock)>,
+    next_block: u32,
+    usage: Usage,
+    finish: Option<FinishReason>,
+    forwarded_raw: bool,
+    done: bool,
+}
+
+impl StreamEncoder {
+    /// `model` is the client-visible model name.
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            id: None,
+            started: false,
+            open: None,
+            next_block: 0,
+            usage: Usage::default(),
+            finish: None,
+            forwarded_raw: false,
+            done: false,
+        }
+    }
+
+    pub fn encode(&mut self, frame: &StreamFrame) -> Vec<Bytes> {
+        if let Some(raw) = frame
+            .raw
+            .as_ref()
+            .filter(|raw| raw.dialect == Dialect::Anthropic)
+        {
+            self.forwarded_raw = true;
+            return vec![encode_event(&SseEvent {
+                event: raw.event.clone(),
+                data: String::from_utf8_lossy(&raw.data).into_owned(),
+                ..SseEvent::default()
+            })];
+        }
+        for event in &frame.events {
+            if let ChatEvent::Usage(usage) = event {
+                self.usage.merge_cumulative(usage);
+            }
+        }
+        let mut out = Vec::new();
+        for event in &frame.events {
+            self.encode_event(event, &mut out);
+        }
+        out
+    }
+
+    /// Closing frames after the upstream stream ended cleanly. Nothing when
+    /// raw frames were forwarded (they carry their own `message_stop`).
+    pub fn finish(&mut self) -> Vec<Bytes> {
+        if self.forwarded_raw || self.done {
+            return Vec::new();
+        }
+        self.done = true;
+        let mut out = Vec::new();
+        self.start(&mut out);
+        self.close(&mut out);
+        let reason = self.finish.as_ref().map_or("end_turn", stop_reason);
+        out.push(encode_json(
+            Some("message_delta"),
+            &json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": reason, "stop_sequence": null},
+                "usage": usage_json(&self.usage),
+            }),
+        ));
+        out.push(encode_json(
+            Some("message_stop"),
+            &json!({"type": "message_stop"}),
+        ));
+        out
+    }
+
+    fn encode_event(&mut self, event: &ChatEvent, out: &mut Vec<Bytes>) {
+        match event {
+            ChatEvent::Start { id, .. } => {
+                if self.id.is_none() {
+                    self.id = Some(id.clone());
+                }
+                self.start(out);
+            }
+            ChatEvent::TextDelta { text } if !text.is_empty() => {
+                let index = self.ensure(OpenBlock::Text, out);
+                self.delta(index, json!({"type": "text_delta", "text": text}), out);
+            }
+            ChatEvent::ReasoningDelta { text } if !text.is_empty() => {
+                let index = self.ensure(OpenBlock::Thinking { signed: false }, out);
+                self.delta(
+                    index,
+                    json!({"type": "thinking_delta", "thinking": text}),
+                    out,
+                );
+            }
+            ChatEvent::ReasoningSignature { signature } => {
+                let index = self.ensure(OpenBlock::Thinking { signed: false }, out);
+                self.delta(
+                    index,
+                    json!({"type": "signature_delta", "signature": signature}),
+                    out,
+                );
+                self.open = Some((index, OpenBlock::Thinking { signed: true }));
+            }
+            ChatEvent::RedactedReasoning { data } => {
+                self.start(out);
+                self.close(out);
+                let index = self.next_block;
+                self.next_block += 1;
+                out.push(block_start(
+                    index,
+                    json!({"type": "redacted_thinking", "data": data}),
+                ));
+                out.push(block_stop(index));
+            }
+            ChatEvent::ToolCallStart { index, id, name } => {
+                self.start(out);
+                self.close(out);
+                let block = self.next_block;
+                self.next_block += 1;
+                out.push(block_start(
+                    block,
+                    json!({"type": "tool_use", "id": id, "name": name, "input": {}}),
+                ));
+                self.open = Some((block, OpenBlock::ToolUse { tool_index: *index }));
+            }
+            ChatEvent::ToolCallDelta { index, arguments } => match self.open {
+                Some((block, OpenBlock::ToolUse { tool_index })) if tool_index == *index => {
+                    self.delta(
+                        block,
+                        json!({"type": "input_json_delta", "partial_json": arguments}),
+                        out,
+                    );
+                }
+                _ => tracing::warn!(
+                    index,
+                    "dropping arguments for a tool call block already closed"
+                ),
+            },
+            ChatEvent::Finish { reason } => {
+                self.start(out);
+                self.close(out);
+                self.finish = Some(reason.clone());
+            }
+            ChatEvent::TextDelta { .. }
+            | ChatEvent::ReasoningDelta { .. }
+            | ChatEvent::Usage(_) => {}
+        }
+    }
+
+    fn start(&mut self, out: &mut Vec<Bytes>) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let id = message_id(self.id.clone());
+        self.id = Some(id.clone());
+        out.push(encode_json(
+            Some("message_start"),
+            &json!({
+                "type": "message_start",
+                "message": {
+                    "id": id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": self.model,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": usage_json(&self.usage),
+                },
+            }),
+        ));
+    }
+
+    /// Opens a block of `kind` unless one is open already; returns its index.
+    /// A signed thinking block is complete, so new reasoning opens another.
+    fn ensure(&mut self, kind: OpenBlock, out: &mut Vec<Bytes>) -> u32 {
+        self.start(out);
+        if let Some((index, open)) = self.open
+            && open == kind
+        {
+            return index;
+        }
+        self.close(out);
+        let index = self.next_block;
+        self.next_block += 1;
+        let block = match kind {
+            OpenBlock::Text => json!({"type": "text", "text": ""}),
+            _ => json!({"type": "thinking", "thinking": "", "signature": ""}),
+        };
+        out.push(block_start(index, block));
+        self.open = Some((index, kind));
+        index
+    }
+
+    fn close(&mut self, out: &mut Vec<Bytes>) {
+        if let Some((index, _)) = self.open.take() {
+            out.push(block_stop(index));
+        }
+    }
+
+    fn delta(&self, index: u32, delta: Value, out: &mut Vec<Bytes>) {
+        out.push(encode_json(
+            Some("content_block_delta"),
+            &json!({"type": "content_block_delta", "index": index, "delta": delta}),
+        ));
+    }
+}
+
+fn block_start(index: u32, block: Value) -> Bytes {
+    encode_json(
+        Some("content_block_start"),
+        &json!({"type": "content_block_start", "index": index, "content_block": block}),
+    )
+}
+
+fn block_stop(index: u32) -> Bytes {
+    encode_json(
+        Some("content_block_stop"),
+        &json!({"type": "content_block_stop", "index": index}),
+    )
+}
+
+/// One block of an aggregated message.
+#[derive(Debug)]
+enum Built {
+    Text(String),
+    Thinking {
+        text: String,
+        signature: Option<String>,
+    },
+    Redacted(String),
+    ToolUse {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+}
+
+/// Collects [`ChatEvent`]s into a non-streaming Anthropic `Message`.
+#[derive(Debug, Default)]
+pub struct MessageBuilder {
+    id: Option<String>,
+    blocks: Vec<Built>,
+    tools: HashMap<u32, usize>,
+    usage: Usage,
+    finish: Option<FinishReason>,
+}
+
+impl MessageBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, event: &ChatEvent) {
+        match event {
+            ChatEvent::Start { id, .. } => {
+                if self.id.is_none() {
+                    self.id = Some(id.clone());
+                }
+            }
+            ChatEvent::TextDelta { text } => match self.blocks.last_mut() {
+                Some(Built::Text(current)) => current.push_str(text),
+                _ => self.blocks.push(Built::Text(text.clone())),
+            },
+            ChatEvent::ReasoningDelta { text } => match self.blocks.last_mut() {
+                Some(Built::Thinking {
+                    text: current,
+                    signature: None,
+                }) => current.push_str(text),
+                _ => self.blocks.push(Built::Thinking {
+                    text: text.clone(),
+                    signature: None,
+                }),
+            },
+            ChatEvent::ReasoningSignature { signature } => match self.blocks.last_mut() {
+                Some(Built::Thinking {
+                    signature: current @ None,
+                    ..
+                }) => *current = Some(signature.clone()),
+                _ => self.blocks.push(Built::Thinking {
+                    text: String::new(),
+                    signature: Some(signature.clone()),
+                }),
+            },
+            ChatEvent::RedactedReasoning { data } => {
+                self.blocks.push(Built::Redacted(data.clone()))
+            }
+            ChatEvent::ToolCallStart { index, id, name } => {
+                self.tools.insert(*index, self.blocks.len());
+                self.blocks.push(Built::ToolUse {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments: String::new(),
+                });
+            }
+            ChatEvent::ToolCallDelta { index, arguments } => {
+                if let Some(Built::ToolUse {
+                    arguments: current, ..
+                }) = self
+                    .tools
+                    .get(index)
+                    .and_then(|position| self.blocks.get_mut(*position))
+                {
+                    current.push_str(arguments);
+                }
+            }
+            ChatEvent::Usage(usage) => self.usage.merge_cumulative(usage),
+            ChatEvent::Finish { reason } => self.finish = Some(reason.clone()),
+        }
+    }
+
+    /// The Anthropic `Message` JSON; `model` is the client-visible name.
+    pub fn build(self, model: &str) -> Value {
+        let content: Vec<Value> = self
+            .blocks
+            .into_iter()
+            .filter_map(|block| match block {
+                Built::Text(text) if text.is_empty() => None,
+                Built::Text(text) => Some(json!({"type": "text", "text": text})),
+                Built::Thinking { text, signature } => Some(json!({
+                    "type": "thinking",
+                    "thinking": text,
+                    "signature": signature.unwrap_or_default(),
+                })),
+                Built::Redacted(data) => Some(json!({"type": "redacted_thinking", "data": data})),
+                Built::ToolUse {
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    let input = serde_json::from_str::<Value>(&arguments)
+                        .ok()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({}));
+                    Some(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
+                }
+            })
+            .collect();
+        json!({
+            "id": message_id(self.id),
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": content,
+            "stop_reason": self.finish.as_ref().map_or("end_turn", stop_reason),
+            "stop_sequence": null,
+            "usage": usage_json(&self.usage),
+        })
+    }
+}
+
+/// Drains `stream` into one Anthropic `Message` JSON payload.
+pub async fn aggregate_anthropic_message(
+    mut stream: ChatStream,
+    model: &str,
+) -> Result<Value, ProviderError> {
+    let mut builder = MessageBuilder::new();
+    while let Some(frame) = stream.next().await {
+        for event in &frame?.events {
+            builder.push(event);
+        }
+    }
+    Ok(builder.build(model))
+}
