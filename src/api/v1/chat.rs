@@ -771,3 +771,329 @@ async fn chat_completions(
     Ok(Json(body).into_response())
 }
 
+/// Router helpers for this workstream's handler tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+
+    use axum::Router;
+    use axum::body::{Body, Bytes};
+    use axum::extract::Request;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::middleware::{Next, from_fn};
+    use http_body_util::BodyExt;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use crate::auth::principal::Principal;
+    use crate::state::AppState;
+
+    /// Mounts `routes` with `principal` already authenticated.
+    pub fn app(state: AppState, routes: Router<AppState>, principal: Arc<Principal>) -> Router {
+        routes
+            .layer(from_fn(move |mut request: Request, next: Next| {
+                let principal = principal.clone();
+                async move {
+                    request.extensions_mut().insert(principal);
+                    next.run(request).await
+                }
+            }))
+            .with_state(state)
+    }
+
+    pub fn post_json(uri: &str) -> axum::http::request::Builder {
+        axum::http::Request::post(uri).header("content-type", "application/json")
+    }
+
+    pub async fn send(
+        app: &Router,
+        request: axum::http::Request<Body>,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        let response = app.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, headers, body)
+    }
+
+    pub async fn post_body(app: &Router, uri: &str, body: Value) -> (StatusCode, HeaderMap, Bytes) {
+        let request = post_json(uri)
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        send(app, request).await
+    }
+
+    pub async fn get_body(app: &Router, uri: &str) -> (StatusCode, Bytes) {
+        let request = axum::http::Request::get(uri)
+            .body(Body::empty())
+            .expect("request");
+        let (status, _, body) = send(app, request).await;
+        (status, body)
+    }
+
+    pub fn json(body: &Bytes) -> Value {
+        serde_json::from_slice(body).expect("json body")
+    }
+
+    /// The `data:` payloads of an SSE body.
+    pub fn sse_data(body: &Bytes) -> Vec<String> {
+        String::from_utf8_lossy(body)
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: ").map(str::to_owned))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::StatusCode;
+
+    use super::test_support::*;
+    use super::*;
+    use crate::inference::service::testkit::*;
+    use crate::llm::StreamFrame;
+
+    fn body(extra: Value) -> Value {
+        let mut body = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        if let (Some(body), Value::Object(extra)) = (body.as_object_mut(), extra) {
+            body.extend(extra);
+        }
+        body
+    }
+
+    async fn harness_app(harness: &Harness, scopes: &[KeyScope]) -> axum::Router {
+        app(harness.state().await, routes(), key_principal(scopes))
+    }
+
+    #[tokio::test]
+    async fn non_streaming_returns_a_chat_completion() {
+        let harness = Harness::chat(vec![text_reply("hello")], Vec::new());
+        let app = harness_app(&harness, &[KeyScope::Inference]).await;
+        let (status, _, bytes) = post_body(&app, "/v1/chat/completions", body(json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let json = json(&bytes);
+        assert_eq!(json["object"], "chat.completion");
+        assert_eq!(json["model"], "test-model");
+        assert_eq!(json["created"], T0);
+        assert_eq!(json["choices"][0]["message"]["content"], "hello");
+        assert_eq!(json["choices"][0]["finish_reason"], "stop");
+        assert_eq!(json["usage"]["prompt_tokens"], 10);
+        assert_eq!(json["usage"]["total_tokens"], 15);
+    }
+
+    #[tokio::test]
+    async fn streaming_encodes_chunks_reasoning_and_usage() {
+        let reply = vec![
+            StreamFrame::event(ChatEvent::Start {
+                id: "chatcmpl-up".into(),
+                model: "upstream".into(),
+                created: Some(5),
+            }),
+            StreamFrame::events(vec![
+                ChatEvent::ReasoningDelta { text: "hmm".into() },
+                ChatEvent::TextDelta { text: "hi".into() },
+                ChatEvent::ToolCallStart {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "f".into(),
+                },
+                ChatEvent::ToolCallDelta {
+                    index: 0,
+                    arguments: "{}".into(),
+                },
+            ]),
+            StreamFrame::events(vec![
+                ChatEvent::Usage(Usage {
+                    input_tokens: 3,
+                    output_tokens: 4,
+                    cache_read_input_tokens: 5,
+                    cache_creation_input_tokens: 6,
+                    reasoning_tokens: 1,
+                }),
+                ChatEvent::Finish {
+                    reason: FinishReason::ToolCalls,
+                },
+            ]),
+        ];
+        let harness = Harness::chat(vec![reply], Vec::new());
+        let app = harness_app(&harness, &[KeyScope::Inference]).await;
+        let request = body(json!({"stream": true, "stream_options": {"include_usage": true}}));
+        let (status, headers, bytes) = post_body(&app, "/v1/chat/completions", request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/event-stream");
+        let data = sse_data(&bytes);
+        assert_eq!(data.last().map(String::as_str), Some("[DONE]"));
+        let chunks: Vec<Value> = data[..data.len() - 1]
+            .iter()
+            .map(|d| serde_json::from_str(d).expect("chunk"))
+            .collect();
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c["id"] == "chatcmpl-up" && c["created"] == 5)
+        );
+        assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+        assert_eq!(chunks[1]["choices"][0]["delta"]["reasoning_content"], "hmm");
+        assert_eq!(chunks[2]["choices"][0]["delta"]["content"], "hi");
+        assert_eq!(
+            chunks[3]["choices"][0]["delta"]["tool_calls"][0]["id"],
+            "call_1"
+        );
+        assert_eq!(chunks[5]["choices"][0]["finish_reason"], "tool_calls");
+        let usage = &chunks[6]["usage"];
+        assert_eq!(usage["prompt_tokens"], 14);
+        assert_eq!(usage["completion_tokens"], 4);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 5);
+        assert_eq!(chunks[6]["choices"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn passthrough_forwards_raw_frames() {
+        let mut harness = Harness::chat(vec![with_raw(text_reply("x"))], Vec::new());
+        Arc::get_mut(&mut harness.catalog)
+            .expect("unique")
+            .passthrough = true;
+        let app = harness_app(&harness, &[KeyScope::Inference]).await;
+        let (status, _, bytes) =
+            post_body(&app, "/v1/chat/completions", body(json!({"stream": true}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let data = sse_data(&bytes);
+        assert_eq!(
+            data,
+            ["{\"raw\":0}", "{\"raw\":1}", "{\"raw\":2}", "[DONE]"]
+        );
+        let requests = harness.catalog.requests();
+        let origin = requests[0].0.origin.as_ref().expect("origin kept");
+        assert_eq!(origin.dialect, Dialect::OpenAi);
+        assert!(requests[0].1.allow_passthrough);
+    }
+
+    #[tokio::test]
+    async fn rejects_n_above_one_and_bad_bodies() {
+        let harness = Harness::chat(vec![text_reply("x")], Vec::new());
+        let app = harness_app(&harness, &[KeyScope::Inference]).await;
+        let (status, _, bytes) =
+            post_body(&app, "/v1/chat/completions", body(json!({"n": 2}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&bytes)["error"]["type"], "invalid_request_error");
+        let request = post_json("/v1/chat/completions")
+            .body(Body::from("not json"))
+            .expect("request");
+        let (status, _, _) = send(&app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) =
+            post_body(&app, "/v1/chat/completions", json!({"model": "test-model"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(harness.catalog.requests().is_empty());
+    }
+
+    async fn auto(app: &axum::Router, body: Value) -> (StatusCode, HeaderMap, Bytes) {
+        let request = post_json("/v1/chat/completions")
+            .header(MCP_HEADER, "auto")
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        send(app, request).await
+    }
+
+    #[tokio::test]
+    async fn mcp_header_needs_scope_and_excludes_client_tools() {
+        let harness = Harness::chat(vec![text_reply("x")], vec![tool("srv__a", true)]);
+        let tools = json!({"tools": [{"type": "function", "function": {"name": "mine"}}]});
+        let inference_only = harness_app(&harness, &[KeyScope::Inference]).await;
+        let (status, _, _) = auto(&inference_only, body(json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let both = harness_app(&harness, &[KeyScope::Inference, KeyScope::Mcp]).await;
+        let (status, _, bytes) = auto(&both, body(tools)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            json(&bytes)["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("X-Kigi-MCP"))
+        );
+        let (status, _, _) = auto(&both, body(json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(harness.catalog.requests()[0].0.tools[0].name, "srv__a");
+    }
+
+    #[test]
+    fn decodes_content_parts_tools_and_unknown_fields() {
+        let object = body(json!({
+            "messages": [
+                {"role": "developer", "content": "be brief"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "look"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "low"}},
+                ]},
+                {"role": "assistant", "content": null, "reasoning_content": "plan",
+                 "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"a\":1}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "42"},
+            ],
+            "max_tokens": 10,
+            "max_completion_tokens": 20,
+            "stop": "END",
+            "reasoning_effort": "high",
+            "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}},
+            "tool_choice": {"type": "function", "function": {"name": "f"}},
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+            "metadata": {"k": "v"},
+            "service_tier": "priority",
+            "chat_template_kwargs": {"x": 1},
+        }));
+        let request = decode_chat_request(object.as_object().expect("object")).expect("decode");
+        assert_eq!(request.messages.len(), 4);
+        assert_eq!(request.messages[0].role, Role::Developer);
+        assert_eq!(
+            request.messages[1].content[1],
+            ContentPart::Image {
+                source: ImageSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into(),
+                },
+                detail: Some("low".into()),
+            }
+        );
+        assert!(matches!(
+            request.messages[2].content[0],
+            ContentPart::Thinking { .. }
+        ));
+        assert_eq!(request.messages[2].tool_calls[0].arguments, "{\"a\":1}");
+        assert_eq!(request.messages[3].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(request.max_tokens, Some(20));
+        assert_eq!(request.stop, ["END"]);
+        assert_eq!(
+            request.reasoning.and_then(|r| r.effort).as_deref(),
+            Some("high")
+        );
+        assert!(matches!(
+            request.response_format,
+            Some(ResponseFormat::JsonSchema { .. })
+        ));
+        assert_eq!(
+            request.tool_choice,
+            Some(ToolChoice::Tool { name: "f".into() })
+        );
+        assert_eq!(request.metadata["k"], "v");
+        assert!(request.extra.contains_key("service_tier"));
+        assert!(request.extra.contains_key("chat_template_kwargs"));
+        let origin = request.origin.expect("origin").body;
+        assert!(origin.get("service_tier").is_none());
+        assert!(origin.get("metadata").is_none());
+        assert_eq!(origin["max_tokens"], 10);
+
+        let tool_without_id = body(json!({"messages": [{"role": "tool", "content": "x"}]}));
+        assert!(decode_chat_request(tool_without_id.as_object().expect("object")).is_err());
+        let zero = body(json!({"max_tokens": 0}));
+        assert!(decode_chat_request(zero.as_object().expect("object")).is_err());
+    }
+}
