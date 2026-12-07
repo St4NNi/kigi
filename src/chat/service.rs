@@ -39,6 +39,11 @@ pub const TITLE_MAX_CHARS: usize = 80;
 const USER_TITLE_MAX_CHARS: usize = 200;
 /// Events buffered for a slow client before the turn waits.
 const EVENT_BUFFER: usize = 64;
+/// Most stored messages sent to the model in one call.
+const HISTORY_MAX_MESSAGES: usize = 100;
+/// Content and tool call bytes sent to the model in one call, beyond the
+/// running turn.
+const HISTORY_MAX_BYTES: usize = 256 * 1024;
 const DENIED: &str = "The user denied this tool call.";
 const LIMIT_REACHED: &str = "Not run: the tool iteration limit was reached.";
 const REPEATED: &str = "Not run: the same tool call was repeated too often.";
@@ -239,13 +244,7 @@ impl ChatService {
     /// Denies approvals left open when the user moves on, so every tool call
     /// in the history keeps a result.
     async fn deny_pending(&self, user: &UserId, id: &ConversationId) -> Result<(), AppError> {
-        let pending: Vec<StoredMessage> = self
-            .repo
-            .messages(user, id)
-            .await?
-            .into_iter()
-            .filter(|message| message.status == MessageStatus::PendingApproval)
-            .collect();
+        let pending = self.repo.list_pending_approval_messages(user, id).await?;
         for message in pending {
             let moved = self
                 .repo
@@ -581,7 +580,12 @@ impl Turn {
     async fn history(&self) -> Result<Vec<Message>, AppError> {
         let stored = self
             .repo
-            .messages(&self.user(), &self.conversation.id)
+            .load_recent_messages_for_prompt(
+                &self.user(),
+                &self.conversation.id,
+                HISTORY_MAX_MESSAGES,
+                HISTORY_MAX_BYTES,
+            )
             .await?;
         let mut messages = Vec::with_capacity(stored.len() + 1);
         if let Some(prompt) = self

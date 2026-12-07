@@ -418,6 +418,9 @@ const MESSAGE_COLUMNS: &str = "SELECT m.id, m.conversation_id, m.seq, m.role, m.
      m.tool_calls, m.tool_call_id, m.status, m.model_name, m.input_tokens, m.output_tokens, \
      m.error, m.created_at FROM messages m JOIN conversations c ON c.id = m.conversation_id";
 
+/// Statuses of messages that go into model prompts.
+const PROMPT_STATUSES: &str = "m.status IN ('complete', 'denied')";
+
 /// Message storage. Ownership is checked through the parent conversation.
 impl ConversationRepo {
     /// All messages of a conversation in `seq` order.
@@ -433,6 +436,88 @@ impl ConversationRepo {
         let rows: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(conversation.as_str())
             .bind(user.as_str())
+            .fetch_all(&self.db.read)
+            .await?;
+        rows.into_iter().map(StoredMessage::try_from).collect()
+    }
+
+    /// Assistant messages waiting for a tool approval, in `seq` order.
+    pub async fn list_pending_approval_messages(
+        &self,
+        user: &UserId,
+        conversation: &ConversationId,
+    ) -> Result<Vec<StoredMessage>, AppError> {
+        let sql = format!(
+            "{MESSAGE_COLUMNS} WHERE m.conversation_id = ? AND c.user_id = ? \
+             AND m.status = 'pending_approval' ORDER BY m.seq"
+        );
+        let rows: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(conversation.as_str())
+            .bind(user.as_str())
+            .fetch_all(&self.db.read)
+            .await?;
+        rows.into_iter().map(StoredMessage::try_from).collect()
+    }
+
+    /// The newest prompt messages in `seq` order: at most `max_messages`,
+    /// and older messages only while content and tool calls fit `max_bytes`.
+    /// The running turn (from the newest user message on) is always kept. The
+    /// result starts at a user message when one is in range, so no tool
+    /// result loses its call.
+    pub async fn load_recent_messages_for_prompt(
+        &self,
+        user: &UserId,
+        conversation: &ConversationId,
+        max_messages: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<StoredMessage>, AppError> {
+        self.get(user, conversation).await?;
+        let sql = format!(
+            "SELECT m.seq, m.role, octet_length(m.content) + octet_length(m.tool_calls) \
+             FROM messages m JOIN conversations c ON c.id = m.conversation_id \
+             WHERE m.conversation_id = ? AND c.user_id = ? AND {PROMPT_STATUSES} \
+             ORDER BY m.seq DESC LIMIT ?"
+        );
+        let newest: Vec<(i64, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(conversation.as_str())
+            .bind(user.as_str())
+            .bind(i64::try_from(max_messages).unwrap_or(i64::MAX))
+            .fetch_all(&self.db.read)
+            .await?;
+        let Some(&(last, ..)) = newest.first() else {
+            return Ok(Vec::new());
+        };
+        let mut kept = 0;
+        let mut bytes = 0usize;
+        let mut in_turn = true;
+        for (_, role, size) in &newest {
+            bytes = bytes.saturating_add(usize::try_from(*size).unwrap_or(usize::MAX));
+            if !in_turn && bytes > max_bytes {
+                break;
+            }
+            in_turn &= role != Role::User.as_str();
+            kept += 1;
+        }
+        let kept = &newest[..kept];
+        let start = kept
+            .iter()
+            .rev()
+            .find(|(_, role, _)| role == Role::User.as_str())
+            .or_else(|| {
+                kept.iter()
+                    .rev()
+                    .find(|(_, role, _)| role != Role::Tool.as_str())
+            })
+            .map_or(last.saturating_add(1), |(seq, ..)| *seq);
+        let sql = format!(
+            "{MESSAGE_COLUMNS} WHERE m.conversation_id = ? AND c.user_id = ? AND {PROMPT_STATUSES} \
+             AND m.seq BETWEEN ? AND ? ORDER BY m.seq"
+        );
+        let rows: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(conversation.as_str())
+            .bind(user.as_str())
+            .bind(start)
+            .bind(last)
             .fetch_all(&self.db.read)
             .await?;
         rows.into_iter().map(StoredMessage::try_from).collect()
@@ -647,6 +732,17 @@ mod tests {
                 .map(drop),
         );
         not_found(
+            repo.load_recent_messages_for_prompt(&bob, &chat.id, 10, 1024)
+                .await
+                .map(drop),
+        );
+        assert!(
+            repo.list_pending_approval_messages(&bob, &chat.id)
+                .await
+                .expect("pending")
+                .is_empty()
+        );
+        not_found(
             repo.update(&bob, &chat.id, ConversationPatch::default(), T0)
                 .await
                 .map(drop),
@@ -755,6 +851,12 @@ mod tests {
         assert_eq!(messages[1].tool_calls, calls);
         assert_eq!(messages[1].status, MessageStatus::PendingApproval);
         assert_eq!(messages[1].input_tokens, Some(12));
+        let pending = repo
+            .list_pending_approval_messages(&alice, &chat.id)
+            .await
+            .expect("pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, assistant.id);
         let stored = repo
             .tool_call_pins(&alice, &chat.id, &assistant.id)
             .await
@@ -822,6 +924,88 @@ mod tests {
                 .expect_err("gone")
                 .status_code(),
             404
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_history_is_bounded_at_turn_boundaries() {
+        let repo = repo().await;
+        let alice = UserId::from("alice");
+        let chat = repo
+            .create(&alice, new_conversation(), T0)
+            .await
+            .expect("create");
+        let text = "x".repeat(100);
+        let append = async |message: NewMessage| {
+            repo.append(&alice, &chat.id, message, T0)
+                .await
+                .expect("append")
+        };
+        // 150 messages: user, assistant calling a tool, tool result, answer.
+        for turn in 0..37 {
+            append(NewMessage::user(format!("question {turn}"))).await;
+            let call = append(NewMessage::assistant("m")).await;
+            let update = MessageUpdate {
+                content: Vec::new(),
+                tool_calls: vec![ToolCall {
+                    id: format!("c{turn}"),
+                    name: "srv__t".into(),
+                    arguments: "{}".into(),
+                }],
+                status: MessageStatus::Complete,
+                input_tokens: None,
+                output_tokens: None,
+                error: None,
+                tool_call_pins: BTreeMap::new(),
+            };
+            repo.finish_message(&alice, &chat.id, &call.id, update)
+                .await
+                .expect("finish");
+            append(NewMessage::tool_result(&format!("c{turn}"), &text, false)).await;
+            let mut answer = NewMessage::assistant("m");
+            answer.content = vec![ContentPart::text(text.clone())];
+            answer.status = MessageStatus::Complete;
+            append(answer).await;
+        }
+        append(NewMessage::user("older context")).await;
+        let last = append(NewMessage::user("current question")).await;
+        assert_eq!(last.seq, 150);
+
+        let by_count = repo
+            .load_recent_messages_for_prompt(&alice, &chat.id, 100, usize::MAX)
+            .await
+            .expect("history");
+        assert!(by_count.len() <= 100, "{}", by_count.len());
+        assert_eq!(by_count.last().map(|m| m.seq), Some(150));
+        assert_eq!(by_count[0].role, Role::User, "starts at a turn boundary");
+        let seqs: Vec<i64> = by_count.iter().map(|m| m.seq).collect();
+        assert!(seqs.windows(2).all(|pair| pair[1] == pair[0] + 1));
+
+        let by_bytes = repo
+            .load_recent_messages_for_prompt(&alice, &chat.id, 100, 2_000)
+            .await
+            .expect("history");
+        let size: usize = by_bytes
+            .iter()
+            .map(|m| {
+                serde_json::to_string(&m.content).expect("json").len()
+                    + serde_json::to_string(&m.tool_calls).expect("json").len()
+            })
+            .sum();
+        assert!(size <= 2_000, "{size}");
+        assert!(by_bytes.len() > 2 && by_bytes.len() < by_count.len());
+        assert_eq!(by_bytes[0].role, Role::User);
+        assert_eq!(by_bytes.last().map(|m| m.seq), Some(150));
+
+        let tiny = repo
+            .load_recent_messages_for_prompt(&alice, &chat.id, 100, 1)
+            .await
+            .expect("history");
+        let texts: Vec<String> = tiny.iter().map(|m| m.to_message().text_content()).collect();
+        assert_eq!(
+            texts,
+            ["current question"],
+            "the running turn is always kept"
         );
     }
 }
