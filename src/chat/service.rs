@@ -291,3 +291,169 @@ impl ChatService {
         (turn, stream)
     }
 
+    /// Stores the user message and starts the assistant turn.
+    pub async fn send_message(
+        &self,
+        caller: ChatCaller,
+        id: &ConversationId,
+        input: SendMessage,
+    ) -> Result<EventStream, AppError> {
+        if input.content.trim().is_empty() {
+            return Err(AppError::bad_request("the message is empty"));
+        }
+        let principal = caller.principal.clone();
+        let user = &principal.user_id;
+        let mut conversation = self.repo.get(user, id).await?;
+        let patch = ConversationPatch {
+            model_name: input
+                .model_name
+                .filter(|name| *name != conversation.model_name),
+            mcp_enabled: input
+                .mcp_enabled
+                .filter(|enabled| *enabled != conversation.mcp_enabled),
+            ..ConversationPatch::default()
+        };
+        if patch != ConversationPatch::default() {
+            conversation = self.update(&principal, id, patch).await?;
+        }
+        let model = self
+            .check_model(&principal, &conversation.model_name)
+            .await?;
+        let tools = self.turn_tools(&principal, &conversation).await?;
+        self.deny_pending(user, id).await?;
+        let message = self
+            .repo
+            .append(
+                user,
+                id,
+                NewMessage::user(input.content.clone()),
+                self.now(),
+            )
+            .await?;
+        if conversation.title.is_empty() {
+            let title = title_from(&input.content);
+            self.repo.set_title_if_empty(user, id, &title).await?;
+            conversation.title = title;
+        }
+        let (turn, events) = self.turn(caller, conversation, Some(model), tools, input.options);
+        tokio::spawn(turn.run(message.id));
+        Ok(events)
+    }
+
+    /// Approves (runs the tools, then resumes) or denies a paused turn.
+    pub async fn resolve_approval(
+        &self,
+        caller: ChatCaller,
+        id: &ConversationId,
+        message_id: &MessageId,
+        approved: bool,
+    ) -> Result<EventStream, AppError> {
+        let principal = caller.principal.clone();
+        let user = &principal.user_id;
+        let conversation = self.repo.get(user, id).await?;
+        let message = self.repo.message(user, id, message_id).await?;
+        if message.role != Role::Assistant || message.status != MessageStatus::PendingApproval {
+            return Err(AppError::conflict(
+                "the message is not waiting for approval",
+            ));
+        }
+        let (model, tools) = if approved {
+            let model = self
+                .check_model(&principal, &conversation.model_name)
+                .await?;
+            (
+                Some(model),
+                self.turn_tools(&principal, &conversation).await?,
+            )
+        } else {
+            (None, HashMap::new())
+        };
+        let next = if approved {
+            MessageStatus::Complete
+        } else {
+            MessageStatus::Denied
+        };
+        let moved = self
+            .repo
+            .transition(user, id, message_id, MessageStatus::PendingApproval, next)
+            .await?;
+        if !moved {
+            return Err(AppError::conflict(
+                "the message is not waiting for approval",
+            ));
+        }
+        let (turn, events) = self.turn(caller, conversation, model, tools, TurnOptions::default());
+        tokio::spawn(turn.resume(message, approved));
+        Ok(events)
+    }
+}
+
+/// Why a model step ended without finishing the turn normally.
+struct StepFailure {
+    message_id: Option<MessageId>,
+    error: AppError,
+}
+
+impl StepFailure {
+    fn before(error: AppError) -> Self {
+        Self {
+            message_id: None,
+            error,
+        }
+    }
+
+    fn at(message_id: &MessageId, error: AppError) -> Self {
+        Self {
+            message_id: Some(message_id.clone()),
+            error,
+        }
+    }
+}
+
+enum Next {
+    Continue,
+    Stop(DoneStatus),
+}
+
+/// Usage as reported, with local estimates where the upstream sent none.
+fn reported_usage(chat: &AggregatedChat, estimated_input: u64) -> (Usage, bool) {
+    let mut usage = chat.usage;
+    let mut estimated = false;
+    if usage.total_input_tokens() == 0 {
+        usage.input_tokens = estimated_input;
+        estimated = true;
+    }
+    if usage.output_tokens == 0 && chat.output_bytes() > 0 {
+        usage.output_tokens = estimate_text_tokens(chat.output_bytes());
+        estimated = true;
+    }
+    (usage, estimated)
+}
+
+/// Stored messages that belong in the model history.
+fn in_history(message: &StoredMessage) -> bool {
+    match message.status {
+        MessageStatus::Complete | MessageStatus::Denied => {
+            message.role != Role::Assistant
+                || !message.content.is_empty()
+                || !message.tool_calls.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// One running turn.
+struct Turn {
+    state: AppState,
+    repo: ConversationRepo,
+    caller: ChatCaller,
+    conversation: Conversation,
+    /// Set for turns that call the model (not for denials).
+    model: Option<CatalogModel>,
+    tools: HashMap<String, ToolDescriptor>,
+    options: TurnOptions,
+    events: mpsc::Sender<ChatStreamEvent>,
+    /// False once the client went away.
+    connected: bool,
+}
+
