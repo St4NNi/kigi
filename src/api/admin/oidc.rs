@@ -59,7 +59,12 @@ async fn check_issuer(state: &AppState, issuer: &str, scope: NetworkScope) -> Re
             "issuer_url must not have a query or fragment",
         ));
     }
-    state.http.guard().check_url(&url, scope).await?;
+    state
+        .http
+        .guard()
+        .check_url(&url, scope)
+        .await
+        .map_err(|err| AppError::bad_request(format!("issuer_url not allowed: {err}")))?;
     Ok(())
 }
 
@@ -316,11 +321,7 @@ mod tests {
                 Some(case.clone()),
             )
             .await;
-            assert!(
-                reply.status.is_client_error() || reply.status == 502,
-                "{case} -> {:?}",
-                reply.json
-            );
+            assert!(reply.status.is_client_error(), "{case} -> {:?}", reply.json);
         }
         let mut unknown = body("http://127.0.0.1:9", "loopback");
         unknown["group_policies"] = json!({ "staff": "p-missing" });
