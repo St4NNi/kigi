@@ -1,22 +1,23 @@
 //! Atomic `BEGIN IMMEDIATE` budget reservation and idempotent settlement.
 //! Owned by the quota, pricing and usage workstream.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike};
 use tokio_util::task::TaskTracker;
 
-use super::guard::DbUsageGuard;
-use super::limiter::{KeyLimits, Limiter};
+use super::guard::{ActiveReservation, ActiveSet, DbUsageGuard};
+use super::limiter::{KeyLimits, Limiter, TpmLimits};
 use super::pricing;
 use crate::auth::principal::Principal;
 use crate::clock::Clock;
 use crate::config::QuotaConfig;
 use crate::db::Db;
 use crate::db::budgets::{self, ApiKeyLimits, WindowKey};
-use crate::db::usage::{self, DailyDelta, PendingEvent, SettledEvent, Settlement};
+use crate::db::usage::{self, DailyDelta, PendingEvent, SettledEvent, Settlement, to_i64};
 use crate::error::{AppError, QuotaPeriod, QuotaScope};
 use crate::ids::UsageEventId;
 use crate::state::{
@@ -175,6 +176,9 @@ pub struct QuotaService {
     clock: Arc<dyn Clock>,
     limiter: Arc<Limiter>,
     settlements: TaskTracker,
+    /// Reservations of requests still running here; never orphaned.
+    pub(super) active: ActiveSet,
+    config: QuotaConfig,
 }
 
 impl std::fmt::Debug for QuotaService {
@@ -193,7 +197,21 @@ impl QuotaService {
             clock,
             limiter,
             settlements: TaskTracker::new(),
+            active: Arc::new(Mutex::new(HashSet::new())),
+            config: config.clone(),
         }
+    }
+
+    /// Runs the orphan sweeper (see [`super::sweeper::spawn_sweeper`]), which
+    /// never settles a reservation of a request still running here. Abort
+    /// the handle on shutdown.
+    pub fn spawn_sweeper(&self) -> tokio::task::JoinHandle<()> {
+        super::sweeper::spawn_with_active(
+            self.db.clone(),
+            self.clock.clone(),
+            &self.config,
+            self.active.clone(),
+        )
     }
 
     pub fn limiter(&self) -> &Arc<Limiter> {
@@ -222,8 +240,12 @@ impl QuotaGate for QuotaService {
     ) -> Result<AdmissionPermit, AppError> {
         let limits = match principal.api_key_id() {
             Some(key_id) => {
+                // A key revoked, expired or disabled since authentication
+                // must not pass, also not from a cached principal.
+                let now = self.clock.now_unix();
                 let row = budgets::api_key_limits(&self.db.read, key_id)
                     .await?
+                    .filter(|row| row.user_id == principal.user_id.as_str() && row.is_usable(now))
                     .ok_or(AppError::Unauthorized)?;
                 KeyLimits {
                     rpm_limit: limit_u32(row.rpm_limit),
@@ -262,6 +284,24 @@ impl QuotaGate for QuotaService {
             ),
             None => None,
         };
+        // Concurrent requests cannot all pass against the same TPM allowance.
+        let tpm = TpmLimits {
+            user: principal.policy.tpm_limit,
+            api_key: key_limits.as_ref().and_then(|row| limit_u32(row.tpm_limit)),
+        };
+        let estimated_tokens = request
+            .estimated_input_tokens
+            .saturating_add(request.max_output_tokens);
+        let tpm = match self
+            .limiter
+            .reserve_tpm(&principal.user_id, key_id, estimated_tokens, tpm)
+        {
+            Ok(tpm) => tpm,
+            Err(err) => {
+                tx.rollback().await?;
+                return Err(err);
+            }
+        };
         let keys = window_keys(
             principal.user_id.as_str(),
             key_id.map(|key| key.as_str()),
@@ -275,6 +315,9 @@ impl QuotaGate for QuotaService {
                 return Err(budget_exceeded(&key));
             }
         }
+        let pricing_snapshot = serde_json::to_string(&request.model.pricing)
+            .map_err(|err| AppError::internal(format!("pricing snapshot: {err}")))?;
+        let lease = to_i64(self.config.reservation_timeout_secs);
         let event = PendingEvent {
             id: &id,
             request_id: &request.request_id,
@@ -288,8 +331,12 @@ impl QuotaGate for QuotaService {
             reserved_nusd: amount,
             client_ip: request.client_ip.map(|ip| ip.to_string()),
             created_at: now,
+            lease_expires_at: now.saturating_add(lease),
+            pricing_snapshot: &pricing_snapshot,
         };
         usage::insert_pending(&mut tx, &event).await?;
+        // Held from before the commit until settlement finished.
+        let active = ActiveReservation::new(self.active.clone(), id.clone());
         tx.commit().await?;
 
         Ok(Box::new(DbUsageGuard::new(
@@ -302,6 +349,8 @@ impl QuotaGate for QuotaService {
                 limiter: self.limiter.clone(),
                 tasks: self.settlements.clone(),
                 pricing: request.model.pricing.clone(),
+                _active: active,
+                _tpm: tpm,
             },
         )))
     }
@@ -671,6 +720,56 @@ mod tests {
             .await
             .expect("day");
         assert_eq!((day.spent_nusd, day.reserved_nusd), (150_000, 0));
+    }
+
+    #[tokio::test]
+    async fn admission_rechecks_the_key_and_its_user() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        add_user(&db, "u1").await;
+        add_key(&db, "k1", "u1", None).await;
+        add_key(&db, "k2", "u1", None).await;
+        let model = add_model(&db, "m", ONE_USD_PER_MTOK).await;
+        let service = QuotaService::new(
+            db.clone(),
+            Arc::new(FixedClock::new(T0)),
+            &QuotaConfig::default(),
+        );
+        let set = |sql: &'static str| sqlx::query(sql).execute(&db.write);
+        let first = principal("u1", Some("k1"), None);
+        let second = principal("u1", Some("k2"), None);
+        service.admit(&first, None).await.expect("valid key");
+        let unauthorized = |result: Result<AdmissionPermit, AppError>| {
+            matches!(result, Err(AppError::Unauthorized))
+        };
+
+        set("UPDATE api_keys SET revoked_at = 1767225599 WHERE id = 'k1'")
+            .await
+            .expect("revoke");
+        assert!(unauthorized(service.admit(&first, None).await));
+        // A revocation due later (rotation grace) still admits.
+        set("UPDATE api_keys SET revoked_at = 1767225660 WHERE id = 'k2'")
+            .await
+            .expect("grace");
+        service.admit(&second, None).await.expect("grace period");
+        set("UPDATE api_keys SET revoked_at = NULL, expires_at = 1767225600 WHERE id = 'k2'")
+            .await
+            .expect("expire");
+        assert!(unauthorized(service.admit(&second, None).await));
+        set("UPDATE api_keys SET expires_at = NULL WHERE id = 'k2'")
+            .await
+            .expect("renew");
+        service.admit(&second, None).await.expect("renewed");
+        let foreign = principal("u2", Some("k2"), None);
+        assert!(unauthorized(service.admit(&foreign, None).await));
+
+        set("UPDATE users SET status = 'disabled' WHERE id = 'u1'")
+            .await
+            .expect("disable");
+        assert!(unauthorized(service.admit(&second, None).await));
+        let Err(err) = service.reserve(request(&second, &model, 1, 1)).await else {
+            panic!("a disabled user must not reserve");
+        };
+        assert!(matches!(err, AppError::Unauthorized));
     }
 
     #[tokio::test]

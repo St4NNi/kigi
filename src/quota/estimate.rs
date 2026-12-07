@@ -2,8 +2,9 @@
 //! Owned by the quota, pricing and usage workstream.
 //!
 //! Estimates feed budget reservations, so they lean high: the fallback
-//! counts about three ASCII bytes per token and one token per other
-//! character, and every estimate carries a 10% margin.
+//! counts one token per two ASCII bytes and half the UTF-8 bytes (rounded
+//! up) of every other character, which covers dense text such as digits,
+//! base64 and CJK, and every estimate carries a 10% margin.
 
 use crate::llm::{
     ChatRequest, CompleteRequest, ContentPart, EmbedInput, EmbedRequest, Message, ResponseFormat,
@@ -28,10 +29,10 @@ fn raw_text_tokens(text: &str) -> u64 {
         if c.is_ascii() {
             (ascii + 1, other)
         } else {
-            (ascii, other + 1)
+            (ascii, other + len_tokens(c.len_utf8()).div_ceil(2))
         }
     });
-    ascii.div_ceil(3).saturating_add(other)
+    ascii.div_ceil(2).saturating_add(other)
 }
 
 #[cfg(feature = "tiktoken")]
@@ -147,6 +148,18 @@ mod tests {
         assert!(first >= 10, "{first}");
         // CJK text needs about one token per character.
         assert!(estimate_text_tokens("你好世界你好世界") >= 8);
+    }
+
+    #[cfg(not(feature = "tiktoken"))]
+    #[test]
+    fn dense_text_is_not_underestimated() {
+        // Digits and base64 often take a token per two or three characters.
+        let digits = "8".repeat(1_000);
+        assert!(estimate_text_tokens(&digits) >= 500);
+        let base64 = "QUJDRA==".repeat(125);
+        assert!(estimate_text_tokens(&base64) >= 500);
+        // Rare CJK characters can split into two tokens each.
+        assert!(estimate_text_tokens(&"龘".repeat(100)) >= 200);
     }
 
     #[test]

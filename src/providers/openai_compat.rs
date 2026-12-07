@@ -25,9 +25,10 @@ use super::{
 };
 use crate::dialect::openai::{self as codec, EncodeOptions, StreamDecoder, validate_model_name};
 use crate::dialect::sse::{FrameError, sse_stream};
+use crate::llm::error::redact_secret;
 use crate::llm::{
-    ChatEvent, ChatStream, Dialect, DiscoveredModel, EmbedResponse, FinishReason, LoadedModelInfo,
-    ProviderError, RawFrame, StreamFrame,
+    ChatEvent, ChatRequest, ChatStream, ContentPart, Dialect, DiscoveredModel, EmbedResponse,
+    FinishReason, ImageSource, LoadedModelInfo, ProviderError, RawFrame, StreamFrame,
 };
 use crate::net::client::read_limited;
 use crate::net::{GuardedHttpClient, NetError};
@@ -38,6 +39,38 @@ pub(super) const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 /// Azure `api-version` used when the backend sets none.
 const AZURE_API_VERSION: &str = "2024-10-21";
+/// Backend `extra_params` entry that lets a local backend fetch image URLs.
+const ALLOW_REMOTE_IMAGES: &str = "allow_remote_image_urls";
+
+/// A local backend would fetch caller-supplied image URLs from inside the
+/// trusted network, so it takes inline images only unless the admin allows
+/// URLs with [`ALLOW_REMOTE_IMAGES`].
+pub(super) fn check_image_urls(
+    backend: &BackendSnapshot,
+    request: &ChatRequest,
+) -> Result<(), ProviderError> {
+    if !backend.is_local
+        || backend
+            .extra_params
+            .iter()
+            .any(|p| p == ALLOW_REMOTE_IMAGES)
+    {
+        return Ok(());
+    }
+    let inline = |url: &str| {
+        url.get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+    };
+    let remote = request.messages.iter().flat_map(|m| &m.content).any(|part| {
+        matches!(part, ContentPart::Image { source: ImageSource::Url { url }, .. } if !inline(url))
+    });
+    if remote {
+        return Err(ProviderError::InvalidRequest(
+            "this backend accepts only inline base64 images".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Admin headers plus the auth header. Client headers are never forwarded.
 pub(super) fn base_headers(
@@ -154,11 +187,17 @@ pub(super) async fn error_from(
         Ok(Ok(body)) => String::from_utf8_lossy(&body).into_owned(),
         _ => String::new(),
     };
-    let body = match backend.api_key.as_ref().map(|key| key.expose_secret()) {
-        Some(key) if !key.is_empty() => body.replace(key, "[redacted]"),
-        _ => body,
-    };
-    codec::decode_error(status, &body, retry_after)
+    let key = backend.api_key.as_ref().map(|key| key.expose_secret());
+    codec::decode_error(status, &redact_secret(&body, key), retry_after)
+}
+
+/// Removes the backend key and credential shapes from every stream error,
+/// including errors an upstream sends inside the stream.
+pub(super) fn redact_errors(stream: ChatStream, backend: &BackendSnapshot) -> ChatStream {
+    let key = backend.api_key.clone();
+    Box::pin(stream.map(move |item| {
+        item.map_err(|err| err.redacted(key.as_ref().map(|key| key.expose_secret())))
+    }))
 }
 
 /// Sends `request` and reads a bounded 2xx body within `wait` (headers) and `total`.
@@ -424,7 +463,8 @@ impl OpenAiCompat {
             passthrough,
             completion,
         };
-        Ok(event_stream(response.bytes_stream(), ctx))
+        let stream = event_stream(response.bytes_stream(), ctx);
+        Ok(redact_errors(stream, &self.backend))
     }
 
     /// A llama.cpp probe (`/props`, `/slots`); disabled or failing probes give `None`.
@@ -450,6 +490,7 @@ impl LlmProvider for OpenAiCompat {
     }
 
     async fn chat(&self, call: ChatCall) -> Result<ChatStream, ProviderError> {
+        check_image_urls(&self.backend, &call.request)?;
         let url = self.operation_url(&call.upstream_model, &["chat", "completions"])?;
         let options = self.options();
         let body = match &call.request.origin {
@@ -847,6 +888,86 @@ pub(crate) mod tests {
             ] {
                 assert!(!text.contains(KEY) && !text.contains("127.0.0.1"), "{text}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_errors_never_carry_the_key() {
+        // A key without a well-known prefix, so only the backend key matches it.
+        const PLAIN: &str = "plain-secret-0123456789";
+        let frames = [
+            json!({"error": {"message": format!("Incorrect API key provided: {PLAIN}"), "code": "invalid_api_key"}}),
+            json!({"error": {"message": format!("proxy sent Authorization: Bearer {PLAIN}"), "code": "server_error"}}),
+            json!({"error": {"message": format!("echo {PLAIN}"), "code": 400}}),
+        ];
+        for frame in frames {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(sse(&format!("data: {frame}\n\n")))
+                .mount(&server)
+                .await;
+            let mut snapshot = backend(&server, ProviderKind::OpenaiCompat, "vllm", "/v1");
+            snapshot.api_key = Some(SecretString::from(PLAIN.to_owned()));
+            let llm = provider(snapshot);
+            let stream = llm
+                .chat(chat_call(hello(), "qwen3-8b", false))
+                .await
+                .expect("stream");
+            let frames = collect(stream).await;
+            let Some(Err(err)) = frames.last() else {
+                panic!("expected a stream error: {frames:?}");
+            };
+            let json = serde_json::to_string(err).expect("json");
+            for text in [
+                err.to_string(),
+                format!("{err:?}"),
+                err.public_message(),
+                json,
+            ] {
+                assert!(!text.contains(PLAIN), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_backends_take_only_inline_images() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(sse(CHAT_SSE))
+            .mount(&server)
+            .await;
+        let image = |url: &str| {
+            let mut request = hello();
+            request.messages[0].content.push(ContentPart::Image {
+                source: ImageSource::Url { url: url.into() },
+                detail: None,
+            });
+            request
+        };
+        let local = backend(&server, ProviderKind::OpenaiCompat, "llamacpp", "/v1");
+        let llm = provider(local.clone());
+        let remote = image("http://169.254.169.254/latest/meta-data");
+        let err = llm
+            .chat(chat_call(remote.clone(), "local", false))
+            .await
+            .err()
+            .expect("rejected");
+        assert!(matches!(err, ProviderError::InvalidRequest(_)), "{err:?}");
+        let requests = server.received_requests().await.expect("recording");
+        assert!(requests.is_empty(), "nothing reached the backend");
+
+        let inline = image("data:image/png;base64,iVBORw0KGgo=");
+        let mut allowed = local.clone();
+        allowed.extra_params = vec![ALLOW_REMOTE_IMAGES.to_owned()];
+        let mut cloud = local;
+        cloud.is_local = false;
+        for (llm, request) in [
+            (llm, inline),
+            (provider(allowed), remote.clone()),
+            (provider(cloud), remote),
+        ] {
+            let stream = llm.chat(chat_call(request, "local", false)).await;
+            assert!(stream.is_ok(), "inline, allowed and cloud requests pass");
         }
     }
 

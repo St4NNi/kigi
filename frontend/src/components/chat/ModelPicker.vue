@@ -22,8 +22,8 @@ const groups = computed(() => {
     (item) => !needle || item.name.toLowerCase().includes(needle) || item.display_name.toLowerCase().includes(needle),
   )
   return [
-    { title: 'Local', items: matches.filter((item) => item.is_local) },
-    { title: 'Cloud', items: matches.filter((item) => !item.is_local) },
+    { title: 'Local (private)', items: matches.filter((item) => item.is_local === true) },
+    { title: 'Cloud / hybrid', items: matches.filter((item) => item.is_local !== true) },
   ].filter((group) => group.items.length)
 })
 

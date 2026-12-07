@@ -52,18 +52,28 @@ fn worst_input_price(tier: &PriceTier) -> i64 {
 }
 
 /// Worst-case cost to reserve before a request runs: every estimated prompt
-/// token at the highest prompt price of its tier, plus the full output cap.
+/// token at the highest prompt price, plus the full output cap at the highest
+/// output price, of every tier a prompt of up to twice the estimate reaches.
+/// A prompt that crosses into a long-context tier is then never under-reserved.
 pub fn reservation_nusd(
     estimated_input_tokens: u64,
     max_output_tokens: u64,
     pricing: &ModelPricing,
 ) -> i64 {
-    let Some(tier) = pricing.tier_for(estimated_input_tokens) else {
+    let reach = estimated_input_tokens.saturating_mul(2);
+    let rates = pricing
+        .tiers
+        .iter()
+        .filter(|tier| tier.min_input_tokens <= reach)
+        .map(|tier| (worst_input_price(tier), tier.output_micro_usd_per_mtok))
+        .reduce(|(input, output), (next_input, next_output)| {
+            (input.max(next_input), output.max(next_output))
+        });
+    let Some((input, output)) = rates else {
         return 0;
     };
-    let total = component_nusd(estimated_input_tokens, worst_input_price(tier)).saturating_add(
-        component_nusd(max_output_tokens, tier.output_micro_usd_per_mtok),
-    );
+    let total = component_nusd(estimated_input_tokens, input)
+        .saturating_add(component_nusd(max_output_tokens, output));
     clamp_nusd(total)
 }
 
@@ -155,5 +165,24 @@ mod tests {
             &tiered(),
         );
         assert!(actual <= reservation_nusd(1_000, 2_000, &tiered()));
+    }
+
+    #[test]
+    fn reservation_covers_a_long_context_tier_within_reach() {
+        // The estimate sits below the 200k tier; the actual prompt crosses it.
+        let reserved = reservation_nusd(190_000, 1_000, &tiered());
+        assert_eq!(reserved, 190_000 * 7_500 + 1_000 * 22_500);
+        let actual = usage_cost_nusd(
+            &Usage {
+                input_tokens: 190_000,
+                cache_creation_input_tokens: 15_000,
+                output_tokens: 1_000,
+                ..Usage::default()
+            },
+            &tiered(),
+        );
+        assert!(actual <= reserved, "{actual} > {reserved}");
+        // Small prompts cannot reach the long-context tier.
+        assert_eq!(reservation_nusd(50_000, 0, &tiered()), 50_000 * 3_750);
     }
 }

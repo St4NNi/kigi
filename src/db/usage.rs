@@ -36,6 +36,10 @@ pub struct PendingEvent<'a> {
     pub reserved_nusd: i64,
     pub client_ip: Option<String>,
     pub created_at: i64,
+    /// Until then the sweeper leaves the event alone.
+    pub lease_expires_at: i64,
+    /// `ModelPricing` JSON the orphan sweeper charges with.
+    pub pricing_snapshot: &'a str,
 }
 
 /// Inserts a pending event. An unknown `model_id` is stored as NULL.
@@ -46,8 +50,9 @@ pub async fn insert_pending(
     sqlx::query(
         "INSERT INTO usage_events (id, request_id, user_id, api_key_id, model_id, model_name, \
          endpoint, status, estimated_input_tokens, reserved_output_tokens, reserved_nusd, \
-         client_ip, created_at, settled_at) \
-         VALUES (?, ?, ?, ?, (SELECT id FROM models WHERE id = ?), ?, ?, 'pending', ?, ?, ?, ?, ?, NULL)",
+         client_ip, created_at, settled_at, lease_expires_at, pricing_snapshot) \
+         VALUES (?, ?, ?, ?, (SELECT id FROM models WHERE id = ?), ?, ?, 'pending', ?, ?, ?, ?, ?, \
+         NULL, ?, ?)",
     )
     .bind(event.id)
     .bind(event.request_id)
@@ -61,6 +66,8 @@ pub async fn insert_pending(
     .bind(event.reserved_nusd)
     .bind(event.client_ip.as_deref())
     .bind(event.created_at)
+    .bind(event.lease_expires_at)
+    .bind(event.pricing_snapshot)
     .execute(conn)
     .await?;
     Ok(())
@@ -226,19 +233,30 @@ pub struct PendingRow {
     pub id: UsageEventId,
     pub model_id: Option<ModelId>,
     pub estimated_input_tokens: i64,
+    pub created_at: i64,
+    pub pricing_snapshot: Option<String>,
 }
 
-/// Oldest pending events created before `cutoff`.
-pub async fn pending_before<'e>(
+/// Oldest pending events whose lease expired by `now`, after the `(created_at,
+/// id)` cursor. Events without a lease expire `max_age_secs` after creation.
+pub async fn pending_expired<'e>(
     executor: impl SqliteExecutor<'e>,
-    cutoff: i64,
+    now: i64,
+    max_age_secs: i64,
+    after: Option<(i64, &UsageEventId)>,
     limit: u32,
 ) -> Result<Vec<PendingRow>, AppError> {
+    let (after_at, after_id) = after.map_or((i64::MIN, ""), |(at, id)| (at, id.as_str()));
     Ok(sqlx::query_as(
-        "SELECT id, model_id, estimated_input_tokens FROM usage_events \
-         WHERE status = 'pending' AND created_at < ? ORDER BY created_at, id LIMIT ?",
+        "SELECT id, model_id, estimated_input_tokens, created_at, pricing_snapshot \
+         FROM usage_events WHERE status = 'pending' \
+         AND COALESCE(lease_expires_at, created_at + ?) <= ? AND (created_at, id) > (?, ?) \
+         ORDER BY created_at, id LIMIT ?",
     )
-    .bind(cutoff)
+    .bind(max_age_secs)
+    .bind(now)
+    .bind(after_at)
+    .bind(after_id)
     .bind(i64::from(limit))
     .fetch_all(executor)
     .await?)

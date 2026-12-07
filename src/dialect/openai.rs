@@ -7,6 +7,7 @@
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::llm::error::redact_secret;
 use crate::llm::{
     ChatEvent, ChatRequest, CompleteRequest, ContentPart, DiscoveredModel, EmbedRequest,
     EmbedResponse, Embedding, FinishReason, ImageSource, Message, ModelCapability, ModelKind,
@@ -381,7 +382,10 @@ fn classify_error(
     let field = |key: &str| error.and_then(|e| e.get(key)).and_then(Value::as_str);
     let message = field("message")
         .or_else(|| error.and_then(Value::as_str))
-        .map_or_else(|| format!("HTTP {status}"), truncate);
+        .map_or_else(
+            || format!("HTTP {status}"),
+            |message| truncate(&redact_secret(message, None)),
+        );
     let code = field("code").or_else(|| field("type")).unwrap_or("");
     let text = format!("{code} {message}").to_ascii_lowercase();
     let context = [
@@ -410,14 +414,26 @@ fn classify_error(
     }
 }
 
-/// An `{"error": ...}` object sent inside a stream.
+/// An `{"error": ...}` object sent inside a stream. Credential errors named
+/// by `code` or `type` (`invalid_api_key`) keep no upstream text.
 fn stream_error(error: &Value) -> ProviderError {
+    let label = |key: &str| {
+        let text = error.get(key).and_then(Value::as_str).unwrap_or("");
+        let text = text.to_ascii_lowercase();
+        ["auth", "api_key", "permission"]
+            .iter()
+            .any(|needle| text.contains(needle))
+    };
     let status = error
         .get("code")
         .and_then(Value::as_u64)
         .and_then(|code| u16::try_from(code).ok())
         .filter(|code| (400..600).contains(code))
-        .unwrap_or(502);
+        .unwrap_or(if label("code") || label("type") {
+            401
+        } else {
+            502
+        });
     classify_error(status, Some(error), None)
 }
 

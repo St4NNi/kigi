@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::{finish_reason, stop_reason, upstream_error};
 use crate::dialect::sse::{SseEvent, encode_event, encode_json};
+use crate::llm::error::redact_secret;
 use crate::llm::{
     ChatEvent, ChatStream, Dialect, FinishReason, ProviderError, RawFrame, StreamFrame, Usage,
 };
@@ -136,9 +137,10 @@ impl StreamDecoder {
             "message_stop" => self.stopped = true,
             "error" => {
                 let error = &value["error"];
+                let message = error["message"].as_str().unwrap_or("upstream stream error");
                 return Err(upstream_error(
                     error["type"].as_str().unwrap_or("api_error"),
-                    error["message"].as_str().unwrap_or("upstream stream error"),
+                    &redact_secret(message, None),
                 ));
             }
             _ => {}
