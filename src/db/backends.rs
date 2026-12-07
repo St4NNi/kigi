@@ -457,3 +457,146 @@ pub async fn insert_with_key(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use secrecy::ExposeSecret;
+
+    use super::*;
+    use crate::clock::{Clock, FixedClock};
+    use crate::config::CryptoConfig;
+    use crate::crypto::MasterKey;
+    use crate::db::DbSecretStore;
+
+    async fn store(db: &Db) -> DbSecretStore {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::at_default());
+        let keys = MasterKey::from_bytes([7u8; 32]).key_ring().expect("keys");
+        DbSecretStore::open(db.clone(), &keys, &CryptoConfig::default(), clock)
+            .await
+            .expect("secret store")
+    }
+
+    #[tokio::test]
+    async fn crud_roundtrip_with_health() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let mut record = BackendRecord::new(
+            "ollama",
+            ProviderKind::Ollama,
+            "http://127.0.0.1:11434",
+            NetworkScope::Loopback,
+            100,
+        );
+        record.headers.insert("x-team".into(), "ml".into());
+        record.max_concurrency = Some(2);
+        insert(&db, &record).await.expect("insert");
+        assert_eq!(
+            get(&db, &record.id).await.expect("get"),
+            Some(record.clone())
+        );
+        assert_eq!(record.priority, 0);
+
+        let duplicate = BackendRecord::new(
+            "ollama",
+            ProviderKind::Ollama,
+            "http://127.0.0.1:11435",
+            NetworkScope::Loopback,
+            100,
+        );
+        let err = insert(&db, &duplicate).await.expect_err("duplicate");
+        assert_eq!(err.status_code(), 409);
+
+        record.enabled = false;
+        record.weight = 5;
+        update(&db, &record, 200).await.expect("update");
+        set_health(&db, &record.id, HealthStatus::Down, Some("refused"), 300)
+            .await
+            .expect("health");
+        let stored = get(&db, &record.id).await.expect("get").expect("row");
+        assert!(!stored.enabled && stored.weight == 5 && stored.updated_at == 200);
+        assert_eq!(stored.health_status, Some(HealthStatus::Down));
+        assert_eq!(stored.last_error.as_deref(), Some("refused"));
+        assert_eq!(stored.health_checked_at, Some(300));
+        assert!(list_enabled(&db).await.expect("list").is_empty());
+        assert_eq!(list(&db).await.expect("list").len(), 1);
+
+        assert_eq!(delete(&db, &record.id).await.expect("delete"), None);
+        assert_eq!(
+            delete(&db, &record.id)
+                .await
+                .expect_err("gone")
+                .status_code(),
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn api_key_lives_in_secrets_and_is_removed_with_the_backend() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let secrets = store(&db).await;
+        let mut record = BackendRecord::new(
+            "openai",
+            ProviderKind::OpenaiCompat,
+            "https://api.openai.com/v1",
+            NetworkScope::Public,
+            100,
+        );
+        insert_with_key(&db, &secrets, &mut record, Some("sk-first".into()))
+            .await
+            .expect("insert");
+        let secret_id = record.api_key_secret_id.clone().expect("secret id");
+        assert_eq!(record.priority, 100);
+        let raw: (String,) = sqlx::query_as("SELECT headers || base_url FROM backends")
+            .fetch_one(&db.read)
+            .await
+            .expect("row");
+        assert!(!raw.0.contains("sk-first"));
+
+        let same = store_api_key(&secrets, Some(&secret_id), "sk-second".into())
+            .await
+            .expect("replace");
+        assert_eq!(same, secret_id);
+        let value = secrets.get(&secret_id).await.expect("get");
+        assert_eq!(value.expose_secret(), "sk-second");
+
+        delete_with_secret(&db, &secrets, &record.id)
+            .await
+            .expect("delete");
+        assert_eq!(
+            secrets
+                .get(&secret_id)
+                .await
+                .expect_err("gone")
+                .status_code(),
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_insert_removes_the_new_secret() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let secrets = store(&db).await;
+        let first = BackendRecord::new(
+            "cloud",
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com",
+            NetworkScope::Public,
+            1,
+        );
+        insert(&db, &first).await.expect("insert");
+        let mut second = first.clone();
+        second.id = BackendId::new_v7();
+        let err = insert_with_key(&db, &secrets, &mut second, Some("sk-x".into()))
+            .await
+            .expect_err("conflict");
+        assert_eq!(err.status_code(), 409);
+        assert!(second.api_key_secret_id.is_none());
+        let count: (i64,) = sqlx::query_as("SELECT count(*) FROM secrets WHERE purpose = ?")
+            .bind(SecretPurpose::BackendApiKey.as_str())
+            .fetch_one(&db.read)
+            .await
+            .expect("count");
+        assert_eq!(count.0, 0);
+    }
+}
