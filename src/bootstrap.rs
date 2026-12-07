@@ -156,11 +156,7 @@ impl Runtime {
     pub fn spawn_background(&self) -> Result<Vec<JoinHandle<()>>, AppError> {
         let state = &self.state;
         crate::telemetry::install_metrics(&state.config.metrics)?;
-        let sweeper = crate::quota::sweeper::spawn_sweeper(
-            state.db.clone(),
-            state.clock.clone(),
-            &state.config.quota,
-        );
+        let sweeper = self.quota.spawn_sweeper();
         let discovery = crate::router::discovery::spawn_discovery_loop(self.router.clone());
         let purge = spawn_session_purge(state.db.clone(), state.clock.clone());
         Ok(vec![sweeper, discovery, purge])
