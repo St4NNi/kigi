@@ -98,6 +98,14 @@ async fn audit_login(state: &AppState, user: Option<&UserRow>, ip: Option<IpAddr
     }
 }
 
+/// A verified local login with the password state it was verified against.
+/// The session is created only while the account still has this state.
+pub struct VerifiedLogin {
+    pub user: UserRow,
+    pub password_hash: String,
+    pub password_changed_at: Option<i64>,
+}
+
 /// Verifies a local login. Unknown accounts, wrong passwords, locked and
 /// disabled accounts all fail with the same `Unauthorized` error.
 pub async fn login(
@@ -105,7 +113,7 @@ pub async fn login(
     login: &str,
     password: &SecretString,
     ip: Option<IpAddr>,
-) -> Result<UserRow, AppError> {
+) -> Result<VerifiedLogin, AppError> {
     if let Some(ip) = ip {
         state.quota.check_ip(ip).await?;
     }
@@ -142,22 +150,33 @@ pub async fn login(
         ));
     }
     users::record_login(&state.db, &user.id, now).await?;
-    if state.passwords.needs_rehash(&hash) {
+    let mut verified = hash;
+    if state.passwords.needs_rehash(&verified) {
         let fresh = state.passwords.hash(password).await?;
-        users::set_password_hash(&state.db, &user.id, &fresh, false, now).await?;
+        if !users::rehash_password(&state.db, &user.id, &verified, &fresh, now).await? {
+            audit_login(state, Some(&user), ip, "password_changed").await;
+            return Err(AppError::Unauthorized);
+        }
+        verified = fresh;
     }
     audit_login(state, Some(&user), ip, "ok").await;
-    Ok(user)
+    Ok(VerifiedLogin {
+        password_changed_at: user.password_changed_at,
+        password_hash: verified,
+        user,
+    })
 }
 
 /// Self-service password change. A wrong current password counts towards
-/// the lockout. Callers revoke the other sessions afterwards.
+/// the lockout. Every session except `keep_session` is revoked in the same
+/// transaction; returns how many were revoked.
 pub async fn change_password(
     state: &AppState,
     user_id: &UserId,
     current: &SecretString,
     new: &SecretString,
-) -> Result<(), AppError> {
+    keep_session: &[u8; 32],
+) -> Result<u64, AppError> {
     validate_password(&state.config.auth, new)?;
     let now = state.clock.now_unix();
     let user = users::get(&state.db, user_id)
@@ -180,9 +199,10 @@ pub async fn change_password(
         return Err(AppError::forbidden("the current password is incorrect"));
     }
     let fresh = state.passwords.hash(new).await?;
-    users::set_password_hash(&state.db, &user.id, &fresh, true, now).await?;
+    let revoked =
+        users::change_password(&state.db, &user.id, hash, &fresh, keep_session, now).await?;
     users::record_login(&state.db, &user.id, now).await?;
-    Ok(())
+    Ok(revoked)
 }
 
 #[cfg(test)]
@@ -224,7 +244,9 @@ mod tests {
         let found = login(&ctx.state, "HAL", &secret(PASSWORD), Some(ip))
             .await
             .expect("login");
-        assert_eq!(found.id, user.id);
+        assert_eq!(found.user.id, user.id);
+        assert_eq!(found.password_hash, user.password_hash.expect("hash"));
+        assert_eq!(found.password_changed_at, Some(T0));
         assert_eq!(ctx.quota.ip_checks.load(Ordering::SeqCst), 1);
         let row = users::get(&ctx.state.db, &user.id)
             .await
@@ -323,10 +345,11 @@ mod tests {
         let user = testing::user(&ctx.state, "max", UserRole::User).await;
         let weak = PasswordHasher::with_params(512, 1, 1).expect("weak");
         let old = weak.hash(&secret(PASSWORD)).await.expect("hash");
-        users::set_password_hash(&ctx.state.db, &user.id, &old, false, T0)
+        let current = user.password_hash.as_deref().expect("hash");
+        users::rehash_password(&ctx.state.db, &user.id, current, &old, T0)
             .await
             .expect("set");
-        login(&ctx.state, "max", &secret(PASSWORD), None)
+        let verified = login(&ctx.state, "max", &secret(PASSWORD), None)
             .await
             .expect("login");
         let row = users::get(&ctx.state.db, &user.id)
@@ -336,6 +359,7 @@ mod tests {
         let hash = row.password_hash.expect("hash");
         assert_ne!(hash, old);
         assert!(!ctx.state.passwords.needs_rehash(&hash));
+        assert_eq!(verified.password_hash, hash, "sessions expect the new hash");
     }
 
     #[tokio::test]
@@ -343,11 +367,13 @@ mod tests {
         let ctx = testing::state().await;
         let user = testing::user(&ctx.state, "ned", UserRole::User).await;
         let new = secret("a brand new password");
-        let wrong = change_password(&ctx.state, &user.id, &secret("not it at all"), &new).await;
-        assert!(matches!(wrong, Err(AppError::Forbidden(_))));
-        let short = change_password(&ctx.state, &user.id, &secret(PASSWORD), &secret("x")).await;
-        assert!(matches!(short, Err(AppError::BadRequest(_))));
-        change_password(&ctx.state, &user.id, &secret(PASSWORD), &new)
+        let keep = [0u8; 32];
+        let (wrong, short) = (secret("not it at all"), secret("x"));
+        let denied = change_password(&ctx.state, &user.id, &wrong, &new, &keep).await;
+        assert!(matches!(denied, Err(AppError::Forbidden(_))));
+        let weak = change_password(&ctx.state, &user.id, &secret(PASSWORD), &short, &keep).await;
+        assert!(matches!(weak, Err(AppError::BadRequest(_))));
+        change_password(&ctx.state, &user.id, &secret(PASSWORD), &new, &keep)
             .await
             .expect("change");
         login(&ctx.state, "ned", &new, None)

@@ -60,28 +60,24 @@ async fn change_password(
         &principal.user_id,
         &request.current_password,
         &request.new_password,
+        session_hash(&principal.via)?,
     )
     .await;
-    if let Err(err) = changed {
-        let event = audit_event(
-            &principal,
-            &ctx,
-            "user.password_change",
-            AuditOutcome::Failure,
-        )
-        .target("user", principal.user_id.as_str())
-        .details(json!({ "reason": err.code() }));
-        record_audit(&state, event).await;
-        return Err(err.into());
-    }
-    let now = state.clock.now_unix();
-    let revoked = sessions::revoke_others(
-        &state.db,
-        &principal.user_id,
-        session_hash(&principal.via)?,
-        now,
-    )
-    .await?;
+    let revoked = match changed {
+        Ok(revoked) => revoked,
+        Err(err) => {
+            let event = audit_event(
+                &principal,
+                &ctx,
+                "user.password_change",
+                AuditOutcome::Failure,
+            )
+            .target("user", principal.user_id.as_str())
+            .details(json!({ "reason": err.code() }));
+            record_audit(&state, event).await;
+            return Err(err.into());
+        }
+    };
     let event = audit_event(
         &principal,
         &ctx,
