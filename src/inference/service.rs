@@ -94,6 +94,9 @@ pub(crate) struct Meter {
     started: Instant,
     usage: Usage,
     output_bytes: usize,
+    /// Output bytes delivered after the last usage report (all of them
+    /// before the first report).
+    unreported_bytes: usize,
 }
 
 impl Meter {
@@ -110,6 +113,7 @@ impl Meter {
             started,
             usage: Usage::default(),
             output_bytes: 0,
+            unreported_bytes: 0,
         }
     }
 
@@ -122,15 +126,21 @@ impl Meter {
     pub(crate) fn observe(&mut self, frame: &StreamFrame) {
         let mut metered = false;
         for event in &frame.events {
-            match event {
-                ChatEvent::Usage(usage) => self.usage.merge_cumulative(usage),
-                ChatEvent::TextDelta { text } | ChatEvent::ReasoningDelta { text } => {
-                    self.output_bytes += text.len();
+            let bytes = match event {
+                ChatEvent::Usage(usage) => {
+                    self.usage.merge_cumulative(usage);
+                    self.unreported_bytes = 0;
+                    metered = true;
+                    continue;
                 }
-                ChatEvent::ToolCallStart { name, .. } => self.output_bytes += name.len(),
-                ChatEvent::ToolCallDelta { arguments, .. } => self.output_bytes += arguments.len(),
+                ChatEvent::TextDelta { text } | ChatEvent::ReasoningDelta { text } => text.len(),
+                ChatEvent::RedactedReasoning { data } => data.len(),
+                ChatEvent::ToolCallStart { name, .. } => name.len(),
+                ChatEvent::ToolCallDelta { arguments, .. } => arguments.len(),
                 _ => continue,
-            }
+            };
+            self.output_bytes += bytes;
+            self.unreported_bytes += bytes;
             metered = true;
         }
         if let (true, Some(guard)) = (metered, &self.guard) {
@@ -139,13 +149,15 @@ impl Meter {
         }
     }
 
-    /// Usage delivered so far. Streams report output totals late, so the
-    /// local output estimate applies when it is the larger count.
+    /// Usage delivered so far: the last report as is, plus an estimate of
+    /// the output delivered after it (Anthropic first reports one token).
     fn progress_usage(&self) -> (Usage, bool) {
         let (mut usage, mut estimated) = self.final_usage();
-        let local = estimate_text_tokens(self.output_bytes);
-        if local > usage.output_tokens {
-            usage.output_tokens = local;
+        if self.unreported_bytes > 0 {
+            usage.output_tokens = self
+                .usage
+                .output_tokens
+                .saturating_add(estimate_text_tokens(self.unreported_bytes));
             estimated = true;
         }
         (usage, estimated)
@@ -1488,7 +1500,7 @@ mod tests {
         drop(stream);
         service.wait_settlements().await;
 
-        // 800 delivered bytes estimate 200 output tokens; the input is reported.
+        // The reported token plus 200 for 800 later bytes; the input is reported.
         let (status, cost, input, estimated) = quota::event_status(&db, &id).await;
         assert_eq!(
             (status.as_str(), input, estimated),
@@ -1500,12 +1512,90 @@ mod tests {
                 .fetch_one(&db.read)
                 .await
                 .expect("event");
-        assert_eq!(output, (200, Some("upstream-m".to_owned())));
-        assert_eq!(cost, 1_100_000);
+        assert_eq!(output, (201, Some("upstream-m".to_owned())));
+        assert_eq!(cost, 1_101_000);
         let day = quota::window(&db, QuotaScope::User, "u1", QuotaPeriod::Day, quota::T0)
             .await
             .expect("day");
-        assert_eq!((day.spent_nusd, day.reserved_nusd), (1_100_000, 0));
+        assert_eq!((day.spent_nusd, day.reserved_nusd), (1_101_000, 0));
+    }
+
+    /// Keeps the last progress a meter recorded.
+    struct ProgressGuard {
+        id: crate::ids::UsageEventId,
+        last: Arc<std::sync::Mutex<Option<(Usage, bool)>>>,
+    }
+
+    #[async_trait]
+    impl UsageGuard for ProgressGuard {
+        fn usage_event_id(&self) -> &crate::ids::UsageEventId {
+            &self.id
+        }
+
+        fn reserved_nusd(&self) -> i64 {
+            0
+        }
+
+        fn record_progress(&self, usage: Usage, estimated: bool, _: Option<RouteTarget>) {
+            *self.last.lock().expect("lock") = Some((usage, estimated));
+        }
+
+        async fn settle(
+            self: Box<Self>,
+            _: UsageOutcome,
+        ) -> Result<crate::state::SettledUsage, AppError> {
+            Err(AppError::internal("not settled in this test"))
+        }
+    }
+
+    #[test]
+    fn cancel_progress_bills_redacted_reasoning_and_keeps_reported_usage() {
+        let last = Arc::new(std::sync::Mutex::new(None));
+        let guard = ProgressGuard {
+            id: crate::ids::UsageEventId::new_v7(),
+            last: last.clone(),
+        };
+        let mut meter = Meter::new(Box::new(guard), None, 7, Instant::now());
+        let progress = || last.lock().expect("lock").expect("progress");
+        let observe =
+            |meter: &mut Meter, event: ChatEvent| meter.observe(&StreamFrame::event(event));
+
+        observe(
+            &mut meter,
+            ChatEvent::RedactedReasoning {
+                data: "z".repeat(400),
+            },
+        );
+        let (usage, estimated) = progress();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens, estimated),
+            (7, 100, true)
+        );
+
+        observe(
+            &mut meter,
+            ChatEvent::TextDelta {
+                text: "x".repeat(800),
+            },
+        );
+        // The final report counts fewer tokens than the bytes suggest; it wins.
+        let reported = Usage {
+            input_tokens: 900,
+            output_tokens: 50,
+            ..Usage::default()
+        };
+        observe(&mut meter, ChatEvent::Usage(reported));
+        assert_eq!(progress(), (reported, false));
+
+        // Output after a report adds to the reported count.
+        observe(
+            &mut meter,
+            ChatEvent::TextDelta {
+                text: "y".repeat(40),
+            },
+        );
+        let (usage, estimated) = progress();
+        assert_eq!((usage.output_tokens, estimated), (60, true));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
