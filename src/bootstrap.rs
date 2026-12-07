@@ -12,7 +12,7 @@ use secrecy::SecretString;
 use tokio::task::JoinHandle;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::sensitive_headers::SetSensitiveHeadersLayer;
-use tower_http::timeout::RequestBodyTimeoutLayer;
+use tower_http::timeout::{DeadlineBody, RequestBodyTimeoutLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::clock::{Clock, SystemClock};
@@ -42,6 +42,10 @@ const SHUTDOWN_GRACE_SECS: u64 = 10;
 const HEADER_READ_SECS: u64 = 15;
 /// How long a request body may send no data before the read fails.
 const BODY_IDLE_SECS: u64 = 30;
+/// How long a whole request body may take on `/v1` and `/mcp`.
+const DATA_BODY_SECS: u64 = 120;
+/// How long a whole request body may take on every other route.
+const OTHER_BODY_SECS: u64 = 30;
 
 /// The fully wired application: shared state plus the concrete services
 /// that need lifecycle calls.
@@ -142,8 +146,12 @@ impl Runtime {
         let headers = SecurityHeaders {
             hsts: SecurityHeaders::from_config(config).hsts || config.tls.inbound_enabled(),
         };
-        let body_idle = Duration::from_secs(BODY_IDLE_SECS);
-        limit_slow_bodies(crate::api::router(self.state.clone()), body_idle)
+        let limits = BodyLimits {
+            idle: Duration::from_secs(BODY_IDLE_SECS),
+            data_plane: Duration::from_secs(DATA_BODY_SECS),
+            other: Duration::from_secs(OTHER_BODY_SECS),
+        };
+        limit_slow_bodies(crate::api::router(self.state.clone()), limits)
             .layer(axum::Extension(self.router.clone()))
             .layer(CatchPanicLayer::new())
             .layer(map_response_with_state(
@@ -205,10 +213,41 @@ fn limit_slow_clients<A: axum_server::Address, Acc>(
     server.first_request_timeout(timeout)
 }
 
-/// Fails request body reads that stall. Response streams, such as SSE, are
-/// not affected.
-fn limit_slow_bodies(router: Router, idle: Duration) -> Router {
-    router.layer(RequestBodyTimeoutLayer::new(idle))
+/// Time limits for reading one request body.
+#[derive(Debug, Clone, Copy)]
+struct BodyLimits {
+    /// The longest gap between two frames.
+    idle: Duration,
+    /// The whole body on `/v1` and `/mcp`.
+    data_plane: Duration,
+    /// The whole body on every other route.
+    other: Duration,
+}
+
+impl BodyLimits {
+    fn total(&self, path: &str) -> Duration {
+        let data_plane = ["/v1", "/mcp"].iter().any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        if data_plane {
+            self.data_plane
+        } else {
+            self.other
+        }
+    }
+}
+
+/// Fails request body reads that stall or exceed the total time for their
+/// route. Response streams, such as SSE, are not affected.
+fn limit_slow_bodies(router: Router, limits: BodyLimits) -> Router {
+    let deadline = move |request: axum::extract::Request| async move {
+        let total = limits.total(request.uri().path());
+        request.map(|body| axum::body::Body::new(DeadlineBody::new(total, body)))
+    };
+    router
+        .layer(RequestBodyTimeoutLayer::new(limits.idle))
+        .layer(axum::middleware::map_request(deadline))
 }
 
 fn spawn_session_purge(db: Db, clock: Arc<dyn Clock>) -> JoinHandle<()> {
@@ -578,9 +617,14 @@ mod tests {
                 }
             })
         };
+        let limits = BodyLimits {
+            idle: Duration::from_millis(300),
+            data_plane: Duration::from_secs(30),
+            other: Duration::from_secs(30),
+        };
         let app = limit_slow_bodies(
             Router::new().route("/echo", axum::routing::post(echo)),
-            Duration::from_millis(300),
+            limits,
         );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -622,6 +666,78 @@ mod tests {
             "{body}"
         );
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn slow_bodies_hit_the_total_deadline() {
+        use axum::response::sse::{Event, Sse};
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+
+        let echo = |body: String| async move {
+            Sse::new(async_stream::stream! {
+                for i in 0..4 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data(format!("{}-{i}", body.len())));
+                }
+            })
+        };
+        let limits = BodyLimits {
+            idle: Duration::from_secs(5),
+            data_plane: Duration::from_secs(30),
+            other: Duration::from_millis(300),
+        };
+        let app = limit_slow_bodies(
+            Router::new()
+                .route("/echo", axum::routing::post(echo))
+                .route("/v1/echo", axum::routing::post(echo)),
+            limits,
+        );
+        // One byte every 10 ms never looks idle.
+        let drip = |bytes: usize| {
+            axum::body::Body::from_stream(async_stream::stream! {
+                for _ in 0..bytes {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"x"));
+                }
+            })
+        };
+        let send = |path: &str, body: axum::body::Body| {
+            let request = http::Request::post(path).body(body).expect("request");
+            tokio::time::timeout(Duration::from_secs(30), app.clone().oneshot(request))
+        };
+        let cut = send("/echo", drip(1_000))
+            .await
+            .expect("answers")
+            .expect("infallible");
+        assert_eq!(cut.status(), http::StatusCode::BAD_REQUEST);
+        let data = send("/v1/echo", drip(40))
+            .await
+            .expect("answers")
+            .expect("infallible");
+        assert_eq!(
+            data.status(),
+            http::StatusCode::OK,
+            "the data plane allows longer bodies"
+        );
+
+        let quick = axum::body::Body::from("ping");
+        let response = send("/echo", quick)
+            .await
+            .expect("answers")
+            .expect("infallible");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let streamed =
+            tokio::time::timeout(Duration::from_secs(30), response.into_body().collect())
+                .await
+                .expect("stream ends")
+                .expect("stream")
+                .to_bytes();
+        let streamed = String::from_utf8_lossy(&streamed);
+        assert!(
+            (0..4).all(|i| streamed.contains(&format!("data: 4-{i}"))),
+            "the response outlives the body deadline: {streamed}"
+        );
     }
 
     #[tokio::test]
