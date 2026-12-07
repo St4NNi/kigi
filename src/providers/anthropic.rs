@@ -1,6 +1,7 @@
 //! Anthropic Messages adapter (`/v1/messages`, `/v1/messages/count_tokens`,
 //! `/v1/models`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,10 +11,10 @@ use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, RequestBuilder, Response};
 use secrecy::ExposeSecret;
 use serde_json::Value;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 use url::Url;
 
-use super::openai_compat::redact_errors;
+use super::openai_compat::{frame_error, guard_body, redact_errors};
 use super::{BackendSnapshot, CallLimits, ChatCall, LlmProvider, ProviderConfig, ProviderKind};
 use crate::dialect::anthropic::{
     self, DEFAULT_API_VERSION, EncodeOptions, StreamDecoder, short_message, upstream_error,
@@ -30,6 +31,11 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Page size for `/v1/models` (the API maximum).
 const MODELS_PAGE_SIZE: &str = "1000";
+/// Model discovery limits: one deadline across all pages, at most this many
+/// pages and models.
+const MODELS_DEADLINE: Duration = Duration::from_secs(30);
+const MAX_MODEL_PAGES: usize = 20;
+const MAX_MODELS: usize = 500;
 
 /// Client `anthropic-beta` values forwarded without an `extra_params` entry.
 /// Each only changes token-priced behavior of allowlisted fields.
@@ -178,11 +184,13 @@ impl AnthropicProvider {
         }
     }
 
-    /// Sends `request`, waiting at most `wait` for the response headers.
+    /// Sends `request`, waiting at most `wait` for the response headers. An
+    /// error body is read until `deadline` at the latest.
     async fn send(
         &self,
         request: RequestBuilder,
         wait: Duration,
+        deadline: Instant,
     ) -> Result<Response, ProviderError> {
         let response = match timeout(wait, request.send()).await {
             Err(_) => {
@@ -196,7 +204,7 @@ impl AnthropicProvider {
         if response.status().is_success() {
             Ok(response)
         } else {
-            Err(self.status_error(response).await)
+            Err(self.status_error(response, deadline).await)
         }
     }
 
@@ -206,8 +214,9 @@ impl AnthropicProvider {
         request: RequestBuilder,
         wait: Duration,
     ) -> Result<Value, ProviderError> {
+        let deadline = Instant::now() + wait;
         let call = async {
-            let response = self.send(request, wait).await?;
+            let response = self.send(request, wait, deadline).await?;
             let body =
                 read_limited(response, MAX_JSON_BODY_BYTES)
                     .await
@@ -225,15 +234,17 @@ impl AnthropicProvider {
             .map_err(|_| ProviderError::Timeout("upstream call exceeded its timeout".into()))?
     }
 
-    async fn status_error(&self, response: Response) -> ProviderError {
+    async fn status_error(&self, response: Response, deadline: Instant) -> ProviderError {
         let status = response.status().as_u16();
         let retry_after_secs = response
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok());
-        let body = read_limited(response, MAX_ERROR_BODY_BYTES)
+        let body = timeout_at(deadline, read_limited(response, MAX_ERROR_BODY_BYTES))
             .await
+            .ok()
+            .and_then(Result::ok)
             .unwrap_or_default();
         let parsed: Option<Value> = serde_json::from_slice(&body).ok();
         let error = parsed.as_ref().map(|value| &value["error"]);
@@ -285,16 +296,8 @@ fn request_error(err: &reqwest::Error) -> ProviderError {
     }
 }
 
-fn body_error(err: &reqwest::Error) -> std::io::Error {
-    let kind = if err.is_timeout() {
-        "timeout"
-    } else {
-        "read error"
-    };
-    std::io::Error::other(format!("upstream body {kind}"))
-}
-
-/// Bounded SSE decoding with idle, total and size limits.
+/// Bounded SSE decoding with idle, total and size limits. The size limit
+/// counts raw response bytes, so comments and padding count too.
 fn event_stream(
     response: Response,
     limits: CallLimits,
@@ -302,13 +305,10 @@ fn event_stream(
     passthrough: bool,
 ) -> ChatStream {
     let deadline = started + limits.total_timeout;
-    let bytes = response
-        .bytes_stream()
-        .map(|chunk| chunk.map_err(|err| body_error(&err)));
+    let bytes = guard_body(response.bytes_stream(), &limits, deadline);
     let mut events = sse_stream(bytes, limits.max_frame_bytes);
     Box::pin(async_stream::stream! {
         let mut decoder = StreamDecoder::new();
-        let mut received = 0usize;
         loop {
             let wait = limits.idle_timeout.min(deadline.saturating_duration_since(Instant::now()));
             let next = match timeout(wait, events.next()).await {
@@ -322,7 +322,7 @@ fn event_stream(
             let event = match next {
                 Some(Ok(event)) => event,
                 Some(Err(err)) => {
-                    yield Err(err.into());
+                    yield Err(frame_error(err));
                     break;
                 }
                 None => {
@@ -332,14 +332,6 @@ fn event_stream(
                     break;
                 }
             };
-            received = received.saturating_add(event.data.len());
-            if received > limits.max_response_bytes {
-                yield Err(ProviderError::TooLarge(format!(
-                    "upstream response exceeds {} bytes",
-                    limits.max_response_bytes
-                )));
-                break;
-            }
             match decoder.frame(&event, passthrough) {
                 Ok(Some(frame)) => yield Ok(frame),
                 Ok(None) => {}
@@ -417,7 +409,8 @@ impl LlmProvider for AnthropicProvider {
             .limits
             .first_byte_timeout
             .min(call.limits.total_timeout);
-        let response = self.send(request, wait).await?;
+        let deadline = started + call.limits.total_timeout;
+        let response = self.send(request, wait, deadline).await?;
         let stream = event_stream(response, call.limits, started, passthrough);
         Ok(redact_errors(stream, &self.backend))
     }
@@ -436,33 +429,53 @@ impl LlmProvider for AnthropicProvider {
             .ok_or_else(|| ProviderError::Decode("count_tokens response lacks input_tokens".into()))
     }
 
+    /// Pages through `/v1/models` within one deadline, stopping at the page
+    /// and model caps or when a cursor repeats.
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        let deadline = Instant::now() + MODELS_DEADLINE.min(self.backend.timeouts.total);
         let mut models = Vec::new();
+        let mut cursors = HashSet::new();
         let mut after: Option<String> = None;
-        loop {
+        for _ in 0..MAX_MODEL_PAGES {
             let mut url = self.endpoint("models");
             url.query_pairs_mut().append_pair("limit", MODELS_PAGE_SIZE);
             if let Some(after) = &after {
                 url.query_pairs_mut().append_pair("after_id", after);
             }
             let request = self.request(Method::GET, url, &[])?;
-            let page = match self.json_call(request, self.backend.timeouts.total).await {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Err(ProviderError::Timeout(
+                    "model discovery exceeded its deadline".into(),
+                ));
+            }
+            let page = match self.json_call(request, wait).await {
                 Ok(page) => page,
                 Err(err) if after.is_none() && missing_endpoint(&err) => return Ok(Vec::new()),
                 Err(err) => return Err(err),
             };
             let data = page.get("data").and_then(Value::as_array);
             models.extend(data.into_iter().flatten().filter_map(discovered));
+            if models.len() >= MAX_MODELS {
+                models.truncate(MAX_MODELS);
+                tracing::warn!(backend = %self.backend.name, "model discovery stopped at the model cap");
+                return Ok(models);
+            }
             let last = page
                 .get("last_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let has_more = page.get("has_more").and_then(Value::as_bool) == Some(true);
             match last {
-                Some(last) if has_more && after.as_ref() != Some(&last) => after = Some(last),
-                _ => break,
+                Some(last) if has_more && cursors.insert(last.clone()) => after = Some(last),
+                Some(_) if has_more => {
+                    tracing::warn!(backend = %self.backend.name, "model discovery cursor repeated");
+                    return Ok(models);
+                }
+                _ => return Ok(models),
             }
         }
+        tracing::warn!(backend = %self.backend.name, "model discovery stopped at the page cap");
         Ok(models)
     }
 
@@ -837,6 +850,125 @@ mod tests {
             ] {
                 assert!(!text.contains(PLAIN), "{text}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_stream_bytes_count_against_the_size_limit() {
+        let server = MockServer::start().await;
+        // Comments carry no event data but still cost bandwidth and memory.
+        let flood = ": keepalive\n".repeat(2_000);
+        Mock::given(path("/v1/messages"))
+            .respond_with(sse(&flood))
+            .mount(&server)
+            .await;
+        let mut capped = call(simple_request(), false);
+        capped.limits.max_response_bytes = 4_096;
+        let stream = provider(backend(&server.uri()))
+            .chat(capped)
+            .await
+            .expect("stream");
+        let frames = collect(stream).await;
+        assert!(
+            matches!(frames.as_slice(), [Err(ProviderError::TooLarge(_))]),
+            "{frames:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn error_bodies_are_read_within_the_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        // Sends error headers, then never finishes the body.
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = vec![0u8; 16 * 1024];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 500 Internal Server Error\r\n\
+                        content-type: application/json\r\ncontent-length: 1000\r\n\r\n{";
+            socket.write_all(head.as_bytes()).await.expect("write");
+            std::future::pending::<()>().await;
+        });
+        let mut slow = call(simple_request(), false);
+        slow.limits.total_timeout = Duration::from_millis(500);
+        let llm = provider(backend(&format!("http://{address}")));
+        let result = timeout(Duration::from_secs(30), llm.chat(slow))
+            .await
+            .expect("the call ends at its deadline");
+        let err = result.err().expect("error");
+        assert!(
+            matches!(
+                err,
+                ProviderError::Http { status: 500, .. } | ProviderError::Timeout(_)
+            ),
+            "{err:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn model_discovery_stops_at_cycles_and_caps() {
+        let server = MockServer::start().await;
+        let page = |id: &str, last: &str| {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": id, "type": "model"}], "has_more": true, "last_id": last
+            }))
+        };
+        // a -> b -> a: a cycle longer than one page.
+        Mock::given(path("/v1/models"))
+            .and(query_param("after_id", "a"))
+            .respond_with(page("m2", "b"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/models"))
+            .and(query_param("after_id", "b"))
+            .respond_with(page("m3", "a"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/models"))
+            .respond_with(page("m1", "a"))
+            .mount(&server)
+            .await;
+        let models = provider(backend(&server.uri()))
+            .list_models()
+            .await
+            .expect("models");
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m1", "m2", "m3"]);
+        let requests = server.received_requests().await.expect("recording");
+        assert_eq!(requests.len(), 3);
+
+        // An upstream with endless fresh cursors hits the page or model cap.
+        for (per_page, pages, models) in [(1, MAX_MODEL_PAGES, MAX_MODEL_PAGES), (100, 5, 500)] {
+            let endless = MockServer::start().await;
+            let responder = move |request: &wiremock::Request| {
+                let after = request
+                    .url
+                    .query_pairs()
+                    .find(|(key, _)| key == "after_id")
+                    .map_or_else(String::new, |(_, value)| value.into_owned());
+                let data: Vec<Value> = (0..per_page)
+                    .map(|n| json!({"id": format!("{after}-{n}"), "type": "model"}))
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "data": data, "has_more": true, "last_id": format!("{after}x")
+                }))
+            };
+            Mock::given(path("/v1/models"))
+                .respond_with(responder)
+                .mount(&endless)
+                .await;
+            let found = provider(backend(&endless.uri()))
+                .list_models()
+                .await
+                .expect("models");
+            assert_eq!(found.len(), models);
+            let requests = endless.received_requests().await.expect("recording");
+            assert_eq!(requests.len(), pages);
         }
     }
 
