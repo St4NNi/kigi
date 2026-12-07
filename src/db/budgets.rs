@@ -124,10 +124,11 @@ pub async fn get_window<'e>(
     .await?)
 }
 
-/// Limits stored on an API key row.
+/// Limits stored on an API key row, with the owner's account status.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ApiKeyLimits {
     pub user_id: String,
+    pub user_status: String,
     pub rpm_limit: Option<i64>,
     pub tpm_limit: Option<i64>,
     pub daily_budget_nusd: Option<i64>,
@@ -137,9 +138,11 @@ pub struct ApiKeyLimits {
 }
 
 impl ApiKeyLimits {
-    /// Not revoked and not expired at `now`.
+    /// Not revoked, not expired and owned by an active user at `now`.
     pub fn is_usable(&self, now: i64) -> bool {
-        self.revoked_at.is_none_or(|at| at > now) && self.expires_at.is_none_or(|at| at > now)
+        self.user_status == "active"
+            && self.revoked_at.is_none_or(|at| at > now)
+            && self.expires_at.is_none_or(|at| at > now)
     }
 }
 
@@ -148,8 +151,9 @@ pub async fn api_key_limits<'e>(
     key_id: &ApiKeyId,
 ) -> Result<Option<ApiKeyLimits>, AppError> {
     Ok(sqlx::query_as(
-        "SELECT user_id, rpm_limit, tpm_limit, daily_budget_nusd, monthly_budget_nusd, \
-         expires_at, revoked_at FROM api_keys WHERE id = ?",
+        "SELECT k.user_id, u.status AS user_status, k.rpm_limit, k.tpm_limit, \
+         k.daily_budget_nusd, k.monthly_budget_nusd, k.expires_at, k.revoked_at \
+         FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.id = ?",
     )
     .bind(key_id)
     .fetch_optional(executor)

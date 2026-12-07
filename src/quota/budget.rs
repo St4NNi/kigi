@@ -222,8 +222,12 @@ impl QuotaGate for QuotaService {
     ) -> Result<AdmissionPermit, AppError> {
         let limits = match principal.api_key_id() {
             Some(key_id) => {
+                // A key revoked, expired or disabled since authentication
+                // must not pass, also not from a cached principal.
+                let now = self.clock.now_unix();
                 let row = budgets::api_key_limits(&self.db.read, key_id)
                     .await?
+                    .filter(|row| row.user_id == principal.user_id.as_str() && row.is_usable(now))
                     .ok_or(AppError::Unauthorized)?;
                 KeyLimits {
                     rpm_limit: limit_u32(row.rpm_limit),
@@ -671,6 +675,56 @@ mod tests {
             .await
             .expect("day");
         assert_eq!((day.spent_nusd, day.reserved_nusd), (150_000, 0));
+    }
+
+    #[tokio::test]
+    async fn admission_rechecks_the_key_and_its_user() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        add_user(&db, "u1").await;
+        add_key(&db, "k1", "u1", None).await;
+        add_key(&db, "k2", "u1", None).await;
+        let model = add_model(&db, "m", ONE_USD_PER_MTOK).await;
+        let service = QuotaService::new(
+            db.clone(),
+            Arc::new(FixedClock::new(T0)),
+            &QuotaConfig::default(),
+        );
+        let set = |sql: &'static str| sqlx::query(sql).execute(&db.write);
+        let first = principal("u1", Some("k1"), None);
+        let second = principal("u1", Some("k2"), None);
+        service.admit(&first, None).await.expect("valid key");
+        let unauthorized = |result: Result<AdmissionPermit, AppError>| {
+            matches!(result, Err(AppError::Unauthorized))
+        };
+
+        set("UPDATE api_keys SET revoked_at = 1767225599 WHERE id = 'k1'")
+            .await
+            .expect("revoke");
+        assert!(unauthorized(service.admit(&first, None).await));
+        // A revocation due later (rotation grace) still admits.
+        set("UPDATE api_keys SET revoked_at = 1767225660 WHERE id = 'k2'")
+            .await
+            .expect("grace");
+        service.admit(&second, None).await.expect("grace period");
+        set("UPDATE api_keys SET revoked_at = NULL, expires_at = 1767225600 WHERE id = 'k2'")
+            .await
+            .expect("expire");
+        assert!(unauthorized(service.admit(&second, None).await));
+        set("UPDATE api_keys SET expires_at = NULL WHERE id = 'k2'")
+            .await
+            .expect("renew");
+        service.admit(&second, None).await.expect("renewed");
+        let foreign = principal("u2", Some("k2"), None);
+        assert!(unauthorized(service.admit(&foreign, None).await));
+
+        set("UPDATE users SET status = 'disabled' WHERE id = 'u1'")
+            .await
+            .expect("disable");
+        assert!(unauthorized(service.admit(&second, None).await));
+        let Err(err) = service.reserve(request(&second, &model, 1, 1)).await else {
+            panic!("a disabled user must not reserve");
+        };
+        assert!(matches!(err, AppError::Unauthorized));
     }
 
     #[tokio::test]
