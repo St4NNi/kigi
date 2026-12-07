@@ -700,6 +700,10 @@ impl Turn {
         .await;
         let started = Instant::now();
         let mut aggregator = Aggregator::started_at(&model.name, started);
+        if !self.connected {
+            let cancelled = AppError::Upstream(ProviderError::Cancelled);
+            return Err(self.fail(&id, aggregator, cancelled).await);
+        }
         let ctx = InferenceContext {
             principal: self.caller.principal.clone(),
             request_id: self.caller.request_id.clone(),
