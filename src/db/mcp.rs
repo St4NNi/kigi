@@ -594,40 +594,83 @@ impl McpRepo {
         Ok(tool)
     }
 
-    /// Enabled, approved tools of enabled servers that `policy_id` has an
-    /// access grant for, filtered in SQL.
+    /// Enabled, approved tools of enabled servers that `policy_id` grants,
+    /// limited to `servers` (an API key's list) when given. Server lists and
+    /// tool patterns apply in SQL, so other definitions are never loaded.
     pub async fn list_permitted_tools_for_policy(
         &self,
         policy_id: &PolicyId,
+        servers: Option<&[McpServerId]>,
     ) -> Result<Vec<McpTool>, AppError> {
+        // Patterns match as `matches_model_pattern` does: exact, or a prefix
+        // before one trailing `*`.
         let sql = format!(
-            "SELECT {TOOL_COLUMNS} FROM mcp_tools \
-             WHERE enabled = 1 AND approved_hash = definition_hash AND server_id IN \
-             (SELECT s.id FROM mcp_servers s JOIN mcp_access a ON a.server_id = s.id \
-             WHERE a.policy_id = ? AND s.enabled = 1) \
-             ORDER BY server_id, name"
+            "SELECT {TOOL_COLUMNS} FROM mcp_tools t \
+             WHERE t.enabled = 1 AND t.approved_hash = t.definition_hash AND EXISTS \
+             (SELECT 1 FROM mcp_servers s JOIN mcp_access a ON a.server_id = s.id \
+             WHERE s.id = t.server_id AND s.enabled = 1 AND a.policy_id = ? \
+             AND (? IS NULL OR s.id IN (SELECT value FROM json_each(?))) \
+             AND EXISTS (SELECT 1 FROM json_each(a.allowed_tools) p WHERE \
+             CASE WHEN substr(p.value, -1) = '*' \
+             THEN substr(t.name, 1, length(p.value) - 1) = substr(p.value, 1, length(p.value) - 1) \
+             ELSE p.value = t.name END)) \
+             ORDER BY t.server_id, t.name"
         );
+        let servers = servers.map(serde_json::to_string).transpose()?;
         let rows: Vec<ToolRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(policy_id)
+            .bind(&servers)
+            .bind(&servers)
             .fetch_all(&self.db.read)
             .await?;
         rows.into_iter().map(McpTool::try_from).collect()
     }
 
-    /// Enabled servers that `policy_id` has an access grant for.
+    /// Enabled servers that `policy_id` has an access grant for, limited to
+    /// `servers` when given.
     pub async fn list_granted_servers(
         &self,
         policy_id: &PolicyId,
+        servers: Option<&[McpServerId]>,
     ) -> Result<Vec<McpServer>, AppError> {
         let sql = format!(
             "SELECT {SERVER_COLUMNS} FROM mcp_servers WHERE enabled = 1 AND id IN \
-             (SELECT server_id FROM mcp_access WHERE policy_id = ?) ORDER BY slug"
+             (SELECT server_id FROM mcp_access WHERE policy_id = ?) \
+             AND (? IS NULL OR id IN (SELECT value FROM json_each(?))) ORDER BY slug"
         );
+        let servers = servers.map(serde_json::to_string).transpose()?;
         let rows: Vec<ServerRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(policy_id)
+            .bind(&servers)
+            .bind(&servers)
             .fetch_all(&self.db.read)
             .await?;
         rows.into_iter().map(McpServer::try_from).collect()
+    }
+
+    /// `(server ID, slug, tool name)` of every tool on an enabled server,
+    /// without definitions: the table exposed names resolve against.
+    pub async fn list_tool_names(&self) -> Result<Vec<(McpServerId, String, String)>, AppError> {
+        Ok(sqlx::query_as(
+            "SELECT t.server_id, s.slug, t.name FROM mcp_tools t \
+             JOIN mcp_servers s ON s.id = t.server_id WHERE s.enabled = 1",
+        )
+        .fetch_all(&self.db.read)
+        .await?)
+    }
+
+    pub async fn find_tool(
+        &self,
+        server_id: &McpServerId,
+        name: &str,
+    ) -> Result<Option<McpTool>, AppError> {
+        let sql = format!("SELECT {TOOL_COLUMNS} FROM mcp_tools WHERE server_id = ? AND name = ?");
+        let row: Option<ToolRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(server_id)
+            .bind(name)
+            .fetch_optional(&self.db.read)
+            .await?;
+        row.map(McpTool::try_from).transpose()
     }
 
     /// Sets `auto_run` on every tool of a server (used by the built-in search).
@@ -974,7 +1017,7 @@ mod tests {
             .expect("foreign grant");
 
         let tools = repo
-            .list_permitted_tools_for_policy(&policy)
+            .list_permitted_tools_for_policy(&policy, None)
             .await
             .expect("tools");
         let names: Vec<_> = tools
@@ -982,9 +1025,103 @@ mod tests {
             .map(|t| (t.server_id.clone(), t.name.as_str()))
             .collect();
         assert_eq!(names, vec![(granted.id.clone(), "a")]);
-        let servers = repo.list_granted_servers(&policy).await.expect("servers");
+        let servers = repo
+            .list_granted_servers(&policy, None)
+            .await
+            .expect("servers");
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].id, granted.id);
+    }
+
+    #[tokio::test]
+    async fn key_servers_and_patterns_apply_before_decoding() {
+        let (repo, _) = repo().await;
+        let policy = PolicyId::from(crate::ids::DEFAULT_POLICY_ID);
+        let kept = repo
+            .insert_server(http_server("kept"))
+            .await
+            .expect("insert");
+        let excluded = repo
+            .insert_server(http_server("off"))
+            .await
+            .expect("insert");
+        let names = ["read_a", "read_b", "exact", "exactly", "other"];
+        let tools: Vec<_> = names.iter().map(|name| tool(name, "d")).collect();
+        for server in [&kept, &excluded] {
+            repo.sync_tools(&server.id, &tools, true, None)
+                .await
+                .expect("sync");
+        }
+        repo.replace_grants(
+            &kept.id,
+            &[(policy.clone(), vec!["read_*".into(), "exact".into()])],
+        )
+        .await
+        .expect("grant");
+        repo.replace_grants(&excluded.id, &[(policy.clone(), vec!["*".into()])])
+            .await
+            .expect("grant");
+        // Definitions outside the key's servers and the grant cannot be decoded:
+        // SQLite accepts this nesting, serde_json refuses it.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        sqlx::query(
+            "UPDATE mcp_tools SET input_schema = ?1, annotations = ?1 \
+             WHERE server_id = ?2 OR name IN ('exactly', 'other')",
+        )
+        .bind(&deep)
+        .bind(&excluded.id)
+        .execute(&repo.db.write)
+        .await
+        .expect("corrupt");
+        let only = [kept.id.clone()];
+        let permitted = repo
+            .list_permitted_tools_for_policy(&policy, Some(&only))
+            .await
+            .expect("only granted definitions are decoded");
+        let listed: Vec<_> = permitted.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(listed, ["exact", "read_a", "read_b"]);
+        let servers = repo
+            .list_granted_servers(&policy, Some(&only))
+            .await
+            .expect("servers");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].id, kept.id);
+        let names = repo.list_tool_names().await.expect("names");
+        assert_eq!(names.len(), 10, "names cover every tool of enabled servers");
+
+        // SQL matching agrees with `tool_allowed` for every pattern shape.
+        let server = repo.insert_server(http_server("p")).await.expect("insert");
+        let names = ["a", "ab", "b", "äx", "a*"];
+        let tools: Vec<_> = names.iter().map(|name| tool(name, "d")).collect();
+        repo.sync_tools(&server.id, &tools, true, None)
+            .await
+            .expect("sync");
+        let only = [server.id.clone()];
+        for patterns in [
+            vec!["*"],
+            vec!["a*"],
+            vec!["a"],
+            vec!["ä*"],
+            vec!["a**"],
+            vec![],
+        ] {
+            let patterns: Vec<String> = patterns.into_iter().map(str::to_owned).collect();
+            repo.replace_grants(&server.id, &[(policy.clone(), patterns.clone())])
+                .await
+                .expect("grant");
+            let permitted = repo
+                .list_permitted_tools_for_policy(&policy, Some(&only))
+                .await
+                .expect("tools");
+            let mut got: Vec<_> = permitted.iter().map(|t| t.name.as_str()).collect();
+            got.sort_unstable();
+            let mut want: Vec<_> = names
+                .into_iter()
+                .filter(|name| crate::mcp::access::tool_allowed(&patterns, name))
+                .collect();
+            want.sort_unstable();
+            assert_eq!(got, want, "{patterns:?}");
+        }
     }
 
     #[tokio::test]

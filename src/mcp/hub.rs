@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use super::access::{self, Denial};
-use super::names::{NameTable, definition_hash, endpoint_bound_hash};
+use super::names::{NameTable, definition_hash, endpoint_bound_hash, qualified_name};
 use super::search::{self, SearchConfig};
 use super::stdio::{self, WorkDir};
 use super::upstream::{self, McpClient, describe};
@@ -25,8 +25,7 @@ use crate::auth::principal::Principal;
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::db::mcp::{
-    McpGrant, McpRepo, McpServer, McpSource, McpTool, McpTransport, NewServer, SyncReport,
-    ToolDefinition,
+    McpRepo, McpServer, McpSource, McpTool, McpTransport, NewServer, SyncReport, ToolDefinition,
 };
 use crate::db::{Db, SettingsRepo};
 use crate::error::AppError;
@@ -264,89 +263,15 @@ pub async fn sync_server(
     }
 }
 
-/// Servers, tools and the principal's grants, read for one request.
-struct Snapshot {
-    servers: HashMap<McpServerId, McpServer>,
-    tools: Vec<(String, McpTool)>,
-    /// Position in `tools` by exposed name.
-    index: HashMap<String, usize>,
-    names: NameTable,
-    grants: HashMap<McpServerId, McpGrant>,
-}
-
-impl Snapshot {
-    /// Every server and tool, so a blocked call gets its precise denial.
-    async fn load(repo: &McpRepo, principal: &Principal) -> Result<Self, AppError> {
-        let servers = repo.list_servers().await?;
-        let tools = repo.list_all_tools().await?;
-        Self::build(repo, principal, servers, tools).await
+/// The exposed-name table over every tool of every enabled server, read
+/// without definitions. Listing and dispatch both resolve against it, so a
+/// listed tool is callable and an ambiguous name is neither.
+async fn name_table(repo: &McpRepo) -> Result<NameTable, AppError> {
+    let mut names = NameTable::new();
+    for (server_id, slug, tool) in repo.list_tool_names().await? {
+        names.insert(&slug, &server_id, &tool);
     }
-
-    /// Only the enabled, approved tools the principal's policy grants.
-    async fn load_permitted(repo: &McpRepo, principal: &Principal) -> Result<Self, AppError> {
-        let policy = &principal.policy.id;
-        let servers = repo.list_granted_servers(policy).await?;
-        let tools = repo.list_permitted_tools_for_policy(policy).await?;
-        Self::build(repo, principal, servers, tools).await
-    }
-
-    async fn build(
-        repo: &McpRepo,
-        principal: &Principal,
-        servers: Vec<McpServer>,
-        tools: Vec<McpTool>,
-    ) -> Result<Self, AppError> {
-        let servers: HashMap<McpServerId, McpServer> = servers
-            .into_iter()
-            .map(|server| (server.id.clone(), server))
-            .collect();
-        let grants = repo
-            .grants_for_policy(&principal.policy.id)
-            .await?
-            .into_iter()
-            .map(|grant| (grant.server_id.clone(), grant))
-            .collect();
-        let mut names = NameTable::new();
-        let tools: Vec<(String, McpTool)> = tools
-            .into_iter()
-            .filter_map(|tool| {
-                let server = servers.get(&tool.server_id)?;
-                let qualified = names.insert(&server.slug, &server.id, &tool.name);
-                Some((qualified, tool))
-            })
-            .collect();
-        let index = tools
-            .iter()
-            .enumerate()
-            .map(|(position, (qualified, _))| (qualified.clone(), position))
-            .collect();
-        Ok(Self {
-            servers,
-            tools,
-            index,
-            names,
-            grants,
-        })
-    }
-
-    /// The server and tool behind an exposed name, if it is unambiguous.
-    fn resolve(&self, qualified: &str) -> Option<(&McpServer, &McpTool)> {
-        let target = self.names.resolve(qualified)?;
-        let (_, tool) = self.tools.get(*self.index.get(qualified)?)?;
-        if tool.server_id != target.server_id || tool.name != target.tool_name {
-            return None;
-        }
-        Some((self.servers.get(&target.server_id)?, tool))
-    }
-
-    fn check(
-        &self,
-        principal: &Principal,
-        server: &McpServer,
-        tool: &McpTool,
-    ) -> Result<(), Denial> {
-        access::check_tool(principal, server, self.grants.get(&server.id), tool)
-    }
+    Ok(names)
 }
 
 fn descriptor(server: &McpServer, tool: &McpTool, qualified: &str) -> ToolDescriptor {
@@ -713,14 +638,30 @@ impl ToolHub for McpHub {
         if access::check_principal(&principal).is_err() {
             return Ok(Vec::new());
         }
-        let snapshot = Snapshot::load_permitted(&self.deps.repo(), &principal).await?;
-        Ok(snapshot
-            .tools
+        let repo = self.deps.repo();
+        let policy = &principal.policy.id;
+        let only = access::key_servers(&principal);
+        let servers: HashMap<McpServerId, McpServer> = repo
+            .list_granted_servers(policy, only)
+            .await?
+            .into_iter()
+            .map(|server| (server.id.clone(), server))
+            .collect();
+        let tools = repo.list_permitted_tools_for_policy(policy, only).await?;
+        let grants = repo.grants_for_policy(policy).await?;
+        let names = name_table(&repo).await?;
+        Ok(tools
             .iter()
-            .filter_map(|(qualified, _)| {
-                let (server, tool) = snapshot.resolve(qualified)?;
-                snapshot.check(&principal, server, tool).ok()?;
-                Some(descriptor(server, tool, qualified))
+            .filter_map(|tool| {
+                let server = servers.get(&tool.server_id)?;
+                let qualified = qualified_name(&server.slug, &tool.name);
+                let target = names.resolve(&qualified)?;
+                if target.server_id != tool.server_id || target.tool_name != tool.name {
+                    return None;
+                }
+                let grant = grants.iter().find(|grant| grant.server_id == server.id);
+                access::check_tool(&principal, server, grant, tool).ok()?;
+                Some(descriptor(server, tool, &qualified))
             })
             .collect())
     }
@@ -748,13 +689,22 @@ impl ToolHub for McpHub {
             }
         };
         let principal = &principal;
-        let snapshot = Snapshot::load(&self.deps.repo(), principal).await?;
-        let Some((server, tool)) = snapshot.resolve(&invocation.qualified_name) else {
+        let repo = self.deps.repo();
+        let found = match name_table(&repo).await?.resolve(&invocation.qualified_name) {
+            Some(target) => repo
+                .find_server(&target.server_id)
+                .await?
+                .zip(repo.find_tool(&target.server_id, &target.tool_name).await?),
+            None => None,
+        };
+        let Some((server, tool)) = &found else {
             let details = json!({ "denied": "unknown tool" });
             self.audit(principal, &invocation, AuditOutcome::Denied, details)
                 .await;
             return Err(AppError::not_found("MCP tool"));
         };
+        let grants = repo.grants_for_policy(&principal.policy.id).await?;
+        let grant = grants.iter().find(|grant| grant.server_id == server.id);
         let base = json!({
             "server_id": server.id,
             "server_slug": server.slug,
@@ -762,7 +712,7 @@ impl ToolHub for McpHub {
             "definition_hash": tool.definition_hash,
             "call_id": invocation.call_id,
         });
-        if let Err(denial) = snapshot.check(principal, server, tool) {
+        if let Err(denial) = access::check_tool(principal, server, grant, tool) {
             let mut details = base;
             details["denied"] = json!(denial.message());
             self.audit(principal, &invocation, AuditOutcome::Denied, details)
@@ -1605,6 +1555,102 @@ mod tests {
         run("UPDATE users SET status = 'active' WHERE id = 'user-1'").await;
         h.hub.call_tool(&user, call()).await.expect("allowed again");
         h.hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn listing_and_dispatch_share_one_name_table() {
+        let h = ready().await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = closed.local_addr().expect("addr");
+        drop(closed);
+        let repo = h.repo();
+        let new_server = |slug: &str| NewServer {
+            slug: slug.into(),
+            name: slug.into(),
+            transport: McpTransport::Http,
+            url: Some(format!("http://{addr}/mcp")),
+            network_scope: NetworkScope::Loopback,
+            auth_secret_id: None,
+            headers: Default::default(),
+            config_key: None,
+            enabled: true,
+            source: McpSource::Admin,
+            tool_timeout_ms: 5_000,
+        };
+        let definition = |name: &str| {
+            let schema = json!({"type": "object"});
+            ToolDefinition {
+                name: name.into(),
+                title: None,
+                description: "d".into(),
+                definition_hash: definition_hash(name, None, "d", &schema, &json!({})),
+                input_schema: schema,
+                annotations: json!({}),
+            }
+        };
+        // `x.y` gets a hash suffix that `twin` spells out, so both expose one name.
+        let suffix = blake3::hash(b"x.y").to_hex();
+        let twin = format!("x_y_{}", &suffix.as_str()[..8]);
+        assert_eq!(qualified_name("s", "x.y"), qualified_name("s", &twin));
+        let server = repo.insert_server(new_server("s")).await.expect("server");
+        let other = repo.insert_server(new_server("o")).await.expect("server");
+        let tools = ["x.y", twin.as_str(), "plain", "hidden"].map(definition);
+        for id in [&server.id, &other.id] {
+            repo.sync_tools(id, &tools, true, None)
+                .await
+                .expect("tools");
+        }
+        let policy = PolicyId::from(crate::ids::DEFAULT_POLICY_ID);
+        let patterns = vec!["x*".into(), "plain".into()];
+        repo.replace_grants(&server.id, &[(policy.clone(), patterns)])
+            .await
+            .expect("grant");
+        repo.replace_grants(&other.id, &[(policy, vec!["*".into()])])
+            .await
+            .expect("grant");
+        // The twin is not approved, yet still makes `x.y` ambiguous for everyone.
+        sqlx::query("UPDATE mcp_tools SET approved_hash = NULL WHERE name = ?")
+            .bind(&twin)
+            .execute(&h.state.db.write)
+            .await
+            .expect("unapprove");
+        let key = api_key(&[KeyScope::Mcp], &[&server.id]);
+        let err = h
+            .hub
+            .call_tool(&key, invocation("o__plain", json!({})))
+            .await
+            .expect_err("excluded server");
+        assert_eq!(err.status_code(), 403);
+        // Definitions the key or the grant excludes cannot be decoded: SQLite
+        // accepts this nesting, serde_json refuses it.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        sqlx::query("UPDATE mcp_tools SET input_schema = ? WHERE server_id = ? OR name = 'hidden'")
+            .bind(&deep)
+            .bind(&other.id)
+            .execute(&h.state.db.write)
+            .await
+            .expect("corrupt");
+
+        let listed = h.hub.list_tools(&key).await.expect("list");
+        let names: Vec<_> = listed.iter().map(|t| t.qualified_name.as_str()).collect();
+        assert_eq!(names, ["s__plain"]);
+        for tool in &listed {
+            let output = h
+                .hub
+                .call_tool(&key, invocation(&tool.qualified_name, json!({})))
+                .await
+                .expect("a listed tool is callable");
+            assert!(output.is_error, "the server is unreachable");
+        }
+        let ambiguous = qualified_name("s", "x.y");
+        let err = h
+            .hub
+            .call_tool(&key, invocation(&ambiguous, json!({})))
+            .await
+            .expect_err("ambiguous");
+        assert_eq!(err.status_code(), 404);
     }
 
     #[tokio::test]
