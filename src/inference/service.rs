@@ -324,3 +324,295 @@ fn bound_origin(origin: &mut Option<OriginBody>, max_tokens: Option<u32>) {
         *origin = None;
     }
 }
+
+/// The [`Inference`] implementation.
+pub struct InferenceService {
+    config: Arc<Config>,
+    clock: Arc<dyn Clock>,
+    catalog: Arc<dyn ModelCatalog>,
+    quota: Arc<dyn QuotaGate>,
+    tools: Arc<dyn ToolHub>,
+}
+
+impl std::fmt::Debug for InferenceService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InferenceService")
+    }
+}
+
+impl InferenceService {
+    pub fn new(
+        config: Arc<Config>,
+        clock: Arc<dyn Clock>,
+        catalog: Arc<dyn ModelCatalog>,
+        quota: Arc<dyn QuotaGate>,
+        tools: Arc<dyn ToolHub>,
+    ) -> Self {
+        Self {
+            config,
+            clock,
+            catalog,
+            quota,
+            tools,
+        }
+    }
+
+    fn call_context(ctx: &InferenceContext, allow_passthrough: bool) -> CallContext {
+        CallContext {
+            request_id: ctx.request_id.clone(),
+            client_dialect: ctx.client_dialect,
+            allow_passthrough,
+        }
+    }
+
+    fn limit(
+        &self,
+        ctx: &InferenceContext,
+        model: &CatalogModel,
+        requested: Option<u32>,
+    ) -> OutputLimit {
+        output_limit(
+            &ctx.principal,
+            model,
+            requested,
+            self.config.inference.default_max_output_tokens,
+        )
+    }
+
+    async fn reserve(
+        &self,
+        ctx: &InferenceContext,
+        model: &CatalogModel,
+        estimated_input_tokens: u64,
+        max_output_tokens: u64,
+    ) -> Result<Box<dyn UsageGuard>, AppError> {
+        self.quota
+            .reserve(ReservationRequest {
+                principal: ctx.principal.clone(),
+                request_id: ctx.request_id.clone(),
+                endpoint: ctx.endpoint,
+                model: model.clone(),
+                estimated_input_tokens,
+                max_output_tokens,
+                client_ip: ctx.client_ip,
+            })
+            .await
+    }
+
+    fn services(&self) -> LoopServices {
+        LoopServices {
+            catalog: self.catalog.clone(),
+            quota: self.quota.clone(),
+            tools: self.tools.clone(),
+            clock: self.clock.clone(),
+        }
+    }
+
+    async fn auto_chat(
+        &self,
+        ctx: InferenceContext,
+        model: CatalogModel,
+        mut request: ChatRequest,
+        limit: OutputLimit,
+    ) -> Result<InferenceStream, AppError> {
+        let tools =
+            toolloop::prepare_auto_tools(self.tools.as_ref(), &ctx.principal, &mut request).await?;
+        let permit = self.quota.admit(&ctx.principal, ctx.client_ip).await?;
+        let estimated = estimate_input_tokens(&request);
+        let guard = self
+            .reserve(&ctx, &model, estimated, limit.reserve_tokens)
+            .await?;
+        let name = model.name.clone();
+        let plan = AutoLoop {
+            services: self.services(),
+            ctx,
+            model,
+            request,
+            tools,
+            max_iterations: toolloop::max_iterations(&self.config.inference),
+            reserve_output_tokens: limit.reserve_tokens,
+        };
+        let (stream, target) = toolloop::run_auto_tool_loop(plan, permit, guard, estimated).await?;
+        Ok(InferenceStream {
+            stream,
+            model: name,
+            target,
+            passthrough: false,
+        })
+    }
+
+    /// Admission and reservation for one metered upstream call.
+    async fn admit_and_reserve(
+        &self,
+        ctx: &InferenceContext,
+        model: &CatalogModel,
+        estimated: u64,
+        limit: OutputLimit,
+    ) -> Result<(AdmissionPermit, Box<dyn UsageGuard>), AppError> {
+        let permit = self.quota.admit(&ctx.principal, ctx.client_ip).await?;
+        let guard = self
+            .reserve(ctx, model, estimated, limit.reserve_tokens)
+            .await?;
+        Ok((permit, guard))
+    }
+
+    /// Wraps an opened upstream stream in metering, or settles the
+    /// reservation as failed when opening failed.
+    async fn finish_open(
+        &self,
+        model: CatalogModel,
+        estimated: u64,
+        (permit, guard): (AdmissionPermit, Box<dyn UsageGuard>),
+        started: Instant,
+        opened: Result<RoutedStream, AppError>,
+    ) -> Result<InferenceStream, AppError> {
+        let routed = match opened {
+            Ok(routed) => routed,
+            Err(err) => {
+                settle_open_failure(guard, &err, started).await;
+                return Err(err);
+            }
+        };
+        let meter = Meter::new(guard, Some(routed.target.clone()), estimated, started);
+        Ok(InferenceStream {
+            stream: metered_stream(routed.stream, meter, permit, self.clock.clone()),
+            model: model.name,
+            target: routed.target,
+            passthrough: routed.passthrough,
+        })
+    }
+}
+
+#[async_trait]
+impl Inference for InferenceService {
+    async fn chat(
+        &self,
+        ctx: InferenceContext,
+        mut request: ChatRequest,
+    ) -> Result<InferenceStream, AppError> {
+        if ctx.mcp == McpMode::Auto && !request.tools.is_empty() {
+            return Err(AppError::bad_request(
+                "client tools cannot be combined with server-side MCP tools (X-Kigi-MCP: auto)",
+            ));
+        }
+        let model = self
+            .catalog
+            .resolve(&ctx.principal, &request.model, ModelKind::Chat)
+            .await?;
+        let limit = self.limit(&ctx, &model, request.max_tokens);
+        request.max_tokens = limit.max_tokens;
+        bound_origin(&mut request.origin, limit.max_tokens);
+        if ctx.mcp == McpMode::Auto {
+            return self.auto_chat(ctx, model, request, limit).await;
+        }
+        let estimated = estimate_input_tokens(&request);
+        let reserved = self
+            .admit_and_reserve(&ctx, &model, estimated, limit)
+            .await?;
+        let started = Instant::now();
+        let opened = self
+            .catalog
+            .open_chat(&model, request, &Self::call_context(&ctx, true))
+            .await;
+        self.finish_open(model, estimated, reserved, started, opened)
+            .await
+    }
+
+    async fn complete(
+        &self,
+        ctx: InferenceContext,
+        mut request: CompleteRequest,
+    ) -> Result<InferenceStream, AppError> {
+        let principal = ctx.principal.as_ref();
+        let model = match self
+            .catalog
+            .resolve(principal, &request.model, ModelKind::Completion)
+            .await
+        {
+            Err(AppError::NotFound(_)) => {
+                self.catalog
+                    .resolve(principal, &request.model, ModelKind::Chat)
+                    .await?
+            }
+            other => other?,
+        };
+        let limit = self.limit(&ctx, &model, request.max_tokens);
+        request.max_tokens = limit.max_tokens;
+        bound_origin(&mut request.origin, limit.max_tokens);
+        let estimated = estimate_prompt_tokens(&request);
+        let reserved = self
+            .admit_and_reserve(&ctx, &model, estimated, limit)
+            .await?;
+        let started = Instant::now();
+        let opened = self
+            .catalog
+            .open_complete(&model, request, &Self::call_context(&ctx, true))
+            .await;
+        self.finish_open(model, estimated, reserved, started, opened)
+            .await
+    }
+
+    async fn embed(
+        &self,
+        ctx: InferenceContext,
+        request: EmbedRequest,
+    ) -> Result<EmbedResponse, AppError> {
+        let model = self
+            .catalog
+            .resolve(&ctx.principal, &request.model, ModelKind::Embedding)
+            .await?;
+        let _permit = self.quota.admit(&ctx.principal, ctx.client_ip).await?;
+        let estimated = estimate_embed_tokens(&request);
+        let guard = self.reserve(&ctx, &model, estimated, 0).await?;
+        let started = Instant::now();
+        let routed = match self
+            .catalog
+            .embed(&model, request, &Self::call_context(&ctx, true))
+            .await
+        {
+            Ok(routed) => routed,
+            Err(err) => {
+                settle_open_failure(guard, &err, started).await;
+                return Err(err);
+            }
+        };
+        let mut meter = Meter::new(guard, Some(routed.target), estimated, started);
+        meter.usage = routed.response.usage;
+        meter.settle(UsageStatus::Completed, None).await;
+        Ok(routed.response)
+    }
+
+    async fn count_tokens(
+        &self,
+        ctx: InferenceContext,
+        request: ChatRequest,
+    ) -> Result<TokenCount, AppError> {
+        let model = self
+            .catalog
+            .resolve(&ctx.principal, &request.model, ModelKind::Chat)
+            .await?;
+        let _permit = self.quota.admit(&ctx.principal, ctx.client_ip).await?;
+        let estimate = estimate_input_tokens(&request);
+        match self
+            .catalog
+            .count_tokens(&model, request, &Self::call_context(&ctx, true))
+            .await
+        {
+            Ok(Some(input_tokens)) => Ok(TokenCount {
+                input_tokens,
+                estimated: false,
+            }),
+            Ok(None) => Ok(TokenCount {
+                input_tokens: estimate,
+                estimated: true,
+            }),
+            Err(err) => {
+                tracing::debug!(error = %err, "upstream token count failed, using estimate");
+                Ok(TokenCount {
+                    input_tokens: estimate,
+                    estimated: true,
+                })
+            }
+        }
+    }
+}
