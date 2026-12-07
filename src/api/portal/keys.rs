@@ -343,3 +343,251 @@ async fn rotate(
     Ok(no_store((StatusCode::CREATED, Json(body)).into_response()))
 }
 
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderMap, HeaderValue, Method, header};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::api::authn::http_testing::{Browser, call, sign_in};
+    use crate::auth::principal::UserRole;
+    use crate::auth::session::testing::{self, T0, TestState};
+    use crate::db::users::{self, UserPatch, UserRow};
+
+    fn bearer(key: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {key}")).expect("header"),
+        );
+        headers
+    }
+
+    async fn create_key(state: &AppState, browser: &Browser, body: Value) -> (u16, Value) {
+        let reply = call(
+            state,
+            Method::POST,
+            "/api/portal/keys",
+            Some(browser),
+            Some(body),
+        )
+        .await;
+        (reply.status.as_u16(), reply.json)
+    }
+
+    async fn limited_user(ctx: &TestState) -> UserRow {
+        sqlx::query(
+            "INSERT INTO policies (id, name, model_patterns, max_api_keys, api_key_max_ttl_secs, \
+             rpm_limit, mcp_enabled, created_at, updated_at) \
+             VALUES ('p-tight', 'tight', '[\"llama*\"]', 2, 3600, 60, 0, 0, 0)",
+        )
+        .execute(&ctx.state.db.write)
+        .await
+        .expect("policy");
+        let user = testing::user(&ctx.state, "tina", UserRole::User).await;
+        let patch = UserPatch {
+            policy_id: Some(Some(PolicyId::from("p-tight"))),
+            ..UserPatch::default()
+        };
+        users::update(&ctx.state.db, &user.id, &patch, T0)
+            .await
+            .expect("assign")
+            .user
+    }
+
+    use crate::ids::PolicyId;
+
+    #[test]
+    fn key_patterns_must_stay_inside_the_policy() {
+        let policy = vec!["llama*".to_owned(), "gpt-4o".to_owned()];
+        assert!(pattern_within(&policy, "llama3"));
+        assert!(pattern_within(&policy, "llama3*"));
+        assert!(pattern_within(&policy, "gpt-4o"));
+        assert!(!pattern_within(&policy, "gpt-4o*"));
+        assert!(!pattern_within(&policy, "lla*"));
+        assert!(!pattern_within(&policy, "*"));
+        assert!(pattern_within(&["*".to_owned()], "*"));
+    }
+
+    #[tokio::test]
+    async fn created_keys_are_shown_once_and_authenticate() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let user = testing::user(state, "uma", UserRole::User).await;
+        let browser = sign_in(state, &user).await;
+        let (status, created) = create_key(
+            state,
+            &browser,
+            json!({ "name": "laptop", "scopes": ["inference", "mcp"], "rpm_limit": 30 }),
+        )
+        .await;
+        assert_eq!(status, 201, "{created:?}");
+        let plaintext = created["plaintext_key"].as_str().expect("plaintext");
+        assert!(plaintext.starts_with("kigi_"));
+        assert_eq!(created["key"]["scopes"], json!(["inference", "mcp"]));
+        assert_eq!(created["key"]["rpm_limit"], 30);
+        assert_eq!(created["key"]["expires_at"], Value::Null);
+        let principal = apikey::authenticate(state, &bearer(plaintext))
+            .await
+            .expect("key works");
+        assert_eq!(principal.user_id, user.id);
+
+        let listed = call(state, Method::GET, "/api/portal/keys", Some(&browser), None).await;
+        assert_eq!(listed.status, 200);
+        assert_eq!(listed.json["keys"].as_array().map(Vec::len), Some(1));
+        assert!(!listed.json.to_string().contains(plaintext));
+
+        let forged = call(
+            state,
+            Method::POST,
+            "/api/portal/keys",
+            Some(&browser.without_csrf()),
+            Some(json!({ "name": "x" })),
+        )
+        .await;
+        assert_eq!(forged.status, 403);
+        let audit = state
+            .audit
+            .list(crate::state::AuditQuery {
+                limit: 10,
+                action_prefix: Some("api_key.".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("audit");
+        assert_eq!(audit.items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn key_settings_cannot_exceed_the_policy() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let user = limited_user(&ctx).await;
+        let browser = sign_in(state, &user).await;
+        let cases = [
+            (json!({ "name": "k", "scopes": ["mcp"] }), 403),
+            (json!({ "name": "k", "model_patterns": ["qwen*"] }), 403),
+            (json!({ "name": "k", "model_patterns": ["*"] }), 403),
+            (json!({ "name": "k", "model_patterns": ["ll*ama"] }), 400),
+            (json!({ "name": "k", "rpm_limit": 61 }), 400),
+            (json!({ "name": "k", "rpm_limit": -1 }), 400),
+            (json!({ "name": "k", "ttl_secs": 3601 }), 400),
+            (json!({ "name": "k", "ttl_secs": 0 }), 400),
+            (json!({ "name": "  " }), 400),
+        ];
+        for (body, expected) in cases {
+            let (status, reply) = create_key(state, &browser, body.clone()).await;
+            assert_eq!(status, expected, "{body} -> {reply}");
+        }
+        let (status, created) = create_key(
+            state,
+            &browser,
+            json!({ "name": "ok", "model_patterns": ["llama3*"], "rpm_limit": 60 }),
+        )
+        .await;
+        assert_eq!(status, 201);
+        assert_eq!(
+            created["key"]["expires_at"],
+            T0 + 3600,
+            "policy TTL is the default"
+        );
+        let (status, _) = create_key(state, &browser, json!({ "name": "two" })).await;
+        assert_eq!(status, 201);
+        let (status, limit) = create_key(state, &browser, json!({ "name": "three" })).await;
+        assert_eq!(status, 403, "{limit}");
+    }
+
+    #[tokio::test]
+    async fn rotation_and_revocation_are_scoped_and_immediate() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let owner = testing::user(state, "vic", UserRole::User).await;
+        let stranger = testing::user(state, "wes", UserRole::User).await;
+        let browser = sign_in(state, &owner).await;
+        let other = sign_in(state, &stranger).await;
+        let (_, created) = create_key(state, &browser, json!({ "name": "ci" })).await;
+        let id = created["key"]["id"].as_str().expect("id").to_owned();
+        let old_key = created["plaintext_key"].as_str().expect("key").to_owned();
+        apikey::authenticate(state, &bearer(&old_key))
+            .await
+            .expect("warm the cache");
+
+        let rotate_path = format!("/api/portal/keys/{id}/rotate");
+        let foreign = call(state, Method::POST, &rotate_path, Some(&other), None).await;
+        assert_eq!(foreign.status, 404);
+        let foreign = call(
+            state,
+            Method::DELETE,
+            &format!("/api/portal/keys/{id}"),
+            Some(&other),
+            None,
+        )
+        .await;
+        assert_eq!(foreign.status, 404);
+
+        let graced = call(
+            state,
+            Method::POST,
+            &rotate_path,
+            Some(&browser),
+            Some(json!({ "grace_secs": 60 })),
+        )
+        .await;
+        assert_eq!(graced.status, 201, "{:?}", graced.json);
+        assert_eq!(graced.json["previous_key_id"], id.as_str());
+        let new_key = graced.json["plaintext_key"]
+            .as_str()
+            .expect("key")
+            .to_owned();
+        assert_ne!(new_key, old_key);
+        apikey::authenticate(state, &bearer(&old_key))
+            .await
+            .expect("old key works during the grace period");
+        ctx.clock.advance(60);
+        assert!(
+            apikey::authenticate(state, &bearer(&old_key))
+                .await
+                .is_err()
+        );
+
+        let new_id = graced.json["key"]["id"].as_str().expect("id").to_owned();
+        apikey::authenticate(state, &bearer(&new_key))
+            .await
+            .expect("new key works");
+        let rotated = call(
+            state,
+            Method::POST,
+            &format!("/api/portal/keys/{new_id}/rotate"),
+            Some(&browser),
+            None,
+        )
+        .await;
+        assert_eq!(rotated.status, 201);
+        assert!(
+            apikey::authenticate(state, &bearer(&new_key))
+                .await
+                .is_err(),
+            "rotation without grace revokes at once"
+        );
+        let newest = rotated.json["plaintext_key"]
+            .as_str()
+            .expect("key")
+            .to_owned();
+        let newest_id = rotated.json["key"]["id"].as_str().expect("id").to_owned();
+        apikey::authenticate(state, &bearer(&newest))
+            .await
+            .expect("warm");
+        let deleted = call(
+            state,
+            Method::DELETE,
+            &format!("/api/portal/keys/{newest_id}"),
+            Some(&browser),
+            None,
+        )
+        .await;
+        assert_eq!(deleted.status, 204);
+        assert!(apikey::authenticate(state, &bearer(&newest)).await.is_err());
+        let listed = call(state, Method::GET, "/api/portal/keys", Some(&browser), None).await;
+        assert_eq!(listed.json["keys"].as_array().map(Vec::len), Some(3));
+    }
+}
