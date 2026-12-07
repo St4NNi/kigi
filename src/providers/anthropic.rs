@@ -430,8 +430,8 @@ impl LlmProvider for AnthropicProvider {
             .ok_or_else(|| ProviderError::Decode("count_tokens response lacks input_tokens".into()))
     }
 
-    /// Pages through `/v1/models` within one deadline, stopping at the page
-    /// and model caps or when a cursor repeats.
+    /// Pages through `/v1/models` within one deadline. Reaching the page or
+    /// model cap, or a repeated cursor, fails: the list would be incomplete.
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let deadline = Instant::now() + MODELS_DEADLINE.min(self.backend.timeouts.total);
         let mut models = Vec::new();
@@ -457,27 +457,29 @@ impl LlmProvider for AnthropicProvider {
             };
             let data = page.get("data").and_then(Value::as_array);
             models.extend(data.into_iter().flatten().filter_map(discovered));
-            if models.len() >= MAX_MODELS {
-                models.truncate(MAX_MODELS);
-                tracing::warn!(backend = %self.backend.name, "model discovery stopped at the model cap");
-                return Ok(models);
-            }
             let last = page
                 .get("last_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let has_more = page.get("has_more").and_then(Value::as_bool) == Some(true);
+            if models.len() > MAX_MODELS || (models.len() == MAX_MODELS && has_more) {
+                return Err(ProviderError::TooLarge(format!(
+                    "model discovery incomplete: more than {MAX_MODELS} models"
+                )));
+            }
             match last {
                 Some(last) if has_more && cursors.insert(last.clone()) => after = Some(last),
                 Some(_) if has_more => {
-                    tracing::warn!(backend = %self.backend.name, "model discovery cursor repeated");
-                    return Ok(models);
+                    return Err(ProviderError::Decode(
+                        "model discovery incomplete: the page cursor repeated".into(),
+                    ));
                 }
                 _ => return Ok(models),
             }
         }
-        tracing::warn!(backend = %self.backend.name, "model discovery stopped at the page cap");
-        Ok(models)
+        Err(ProviderError::TooLarge(format!(
+            "model discovery incomplete: more than {MAX_MODEL_PAGES} pages"
+        )))
     }
 
     async fn health(&self) -> Result<(), ProviderError> {
@@ -912,7 +914,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_discovery_stops_at_cycles_and_caps() {
+    async fn model_discovery_fails_at_cycles_and_caps() {
         let server = MockServer::start().await;
         let page = |id: &str, last: &str| {
             ResponseTemplate::new(200).set_body_json(json!({
@@ -934,17 +936,16 @@ mod tests {
             .respond_with(page("m1", "a"))
             .mount(&server)
             .await;
-        let models = provider(backend(&server.uri()))
+        let err = provider(backend(&server.uri()))
             .list_models()
             .await
-            .expect("models");
-        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["m1", "m2", "m3"]);
+            .expect_err("a repeated cursor leaves the list incomplete");
+        assert!(matches!(err, ProviderError::Decode(_)), "{err:?}");
         let requests = server.received_requests().await.expect("recording");
         assert_eq!(requests.len(), 3);
 
         // An upstream with endless fresh cursors hits the page or model cap.
-        for (per_page, pages, models) in [(1, MAX_MODEL_PAGES, MAX_MODEL_PAGES), (100, 5, 500)] {
+        for (per_page, pages) in [(1, MAX_MODEL_PAGES), (100, 5)] {
             let endless = MockServer::start().await;
             let responder = move |request: &wiremock::Request| {
                 let after = request
@@ -963,11 +964,11 @@ mod tests {
                 .respond_with(responder)
                 .mount(&endless)
                 .await;
-            let found = provider(backend(&endless.uri()))
+            let err = provider(backend(&endless.uri()))
                 .list_models()
                 .await
-                .expect("models");
-            assert_eq!(found.len(), models);
+                .expect_err("a capped list is incomplete");
+            assert!(matches!(err, ProviderError::TooLarge(_)), "{err:?}");
             let requests = endless.received_requests().await.expect("recording");
             assert_eq!(requests.len(), pages);
         }
