@@ -30,7 +30,7 @@ use url::Url;
 use super::local::MAX_LOGIN_CHARS;
 use super::principal::UserRole;
 use super::session::CookiePolicy;
-use super::setup;
+use super::{apikey, setup};
 use crate::config::{Config, OidcConfig};
 use crate::crypto::token::constant_time_eq;
 use crate::db::SettingsRepo;
@@ -649,9 +649,16 @@ pub async fn provision(
                 role: mapping.role.unwrap_or(user.role()),
                 policy_id: mapping.policy_id.unwrap_or(user.policy_id.clone()),
             };
-            users::sync_oidc(&state.db, &user.id, &profile, now)
+            let synced = users::sync_oidc(&state.db, &user.id, &profile, now)
                 .await?
-                .user
+                .user;
+            if synced.role != user.role
+                || synced.status != user.status
+                || synced.policy_id != user.policy_id
+            {
+                apikey::invalidate_user(&state.db, &synced.id).await?;
+            }
+            synced
         }
         None => {
             if !settings.auto_provision {
@@ -750,8 +757,11 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::auth::principal::KeyScope;
     use crate::auth::session::testing::{self, T0};
     use crate::auth::session::{self, AuthMethod};
+    use crate::crypto::token::generate_api_key;
+    use crate::db::keys::{self, NewApiKey};
     use crate::state::SecretPurpose;
 
     fn identity(subject: &str, groups: &[&str]) -> OidcIdentity {
@@ -947,6 +957,9 @@ mod tests {
             .await
             .expect("session")
             .token;
+        let key = api_key(state, &admin.id).await;
+        let cached = apikey::authenticate(state, &key).await.expect("key");
+        assert_eq!(cached.role, UserRole::Admin);
         let demoted = provision(state, &settings, &identity("sub-9", &["staff"]))
             .await
             .expect("demote");
@@ -960,6 +973,8 @@ mod tests {
                 .is_none(),
             "a role change ends existing sessions"
         );
+        let fresh = apikey::authenticate(state, &key).await.expect("key");
+        assert_eq!(fresh.role, UserRole::User, "the key cache was invalidated");
         let ghost = provision(state, &settings, &identity("sub-9", &["ghost"])).await;
         assert!(
             matches!(ghost, Err(AppError::Forbidden(_))),
@@ -967,6 +982,30 @@ mod tests {
         );
         let stored = users::get(&state.db, &admin.id).await.expect("get");
         assert_eq!(stored.expect("user").groups(), vec!["staff".to_owned()]);
+    }
+
+    async fn api_key(state: &AppState, user: &crate::ids::UserId) -> http::HeaderMap {
+        let generated = generate_api_key(state.keys.api_key_pepper.expose());
+        let new = NewApiKey {
+            user_id: user.clone(),
+            name: "sso".into(),
+            digest: generated.digest,
+            display_hint: generated.display_hint.clone(),
+            scopes: vec![KeyScope::Inference],
+            model_patterns: Vec::new(),
+            mcp_servers: Vec::new(),
+            rpm_limit: None,
+            tpm_limit: None,
+            daily_budget_nusd: None,
+            monthly_budget_nusd: None,
+            expires_at: None,
+        };
+        keys::create(&state.db, &new, 10, T0).await.expect("key");
+        let mut headers = http::HeaderMap::new();
+        let value = format!("Bearer {}", generated.secret.expose_secret());
+        let value = HeaderValue::from_str(&value).expect("header");
+        headers.insert(http::header::AUTHORIZATION, value);
+        headers
     }
 
     #[tokio::test]
