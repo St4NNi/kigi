@@ -948,3 +948,262 @@ pub(crate) mod testkit {
         }
     }
 
+    /// Records reservations and settlements; can refuse reservations.
+    #[derive(Default)]
+    pub struct CountingQuota {
+        pub reservations: Mutex<Vec<ReservationRequest>>,
+        pub settled: Arc<Mutex<Vec<UsageOutcome>>>,
+        /// Refuse every reservation after this many.
+        pub limit: Option<usize>,
+    }
+
+    impl CountingQuota {
+        pub fn reservations(&self) -> Vec<ReservationRequest> {
+            self.reservations.lock().expect("lock").clone()
+        }
+
+        pub fn settled(&self) -> Vec<UsageOutcome> {
+            self.settled.lock().expect("lock").clone()
+        }
+    }
+
+    struct RecordingGuard {
+        id: UsageEventId,
+        settled: Arc<Mutex<Vec<UsageOutcome>>>,
+    }
+
+    #[async_trait]
+    impl UsageGuard for RecordingGuard {
+        fn usage_event_id(&self) -> &UsageEventId {
+            &self.id
+        }
+
+        fn reserved_nusd(&self) -> i64 {
+            0
+        }
+
+        async fn settle(self: Box<Self>, outcome: UsageOutcome) -> Result<SettledUsage, AppError> {
+            let settled = SettledUsage {
+                usage_event_id: self.id.clone(),
+                status: outcome.status,
+                cost_nusd: 0,
+                usage: outcome.usage,
+            };
+            self.settled.lock().expect("lock").push(outcome);
+            Ok(settled)
+        }
+    }
+
+    #[async_trait]
+    impl QuotaGate for CountingQuota {
+        async fn admit(
+            &self,
+            _: &Principal,
+            _: Option<IpAddr>,
+        ) -> Result<AdmissionPermit, AppError> {
+            Ok(AdmissionPermit::none())
+        }
+
+        async fn check_ip(&self, _: IpAddr) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        async fn reserve(
+            &self,
+            request: ReservationRequest,
+        ) -> Result<Box<dyn UsageGuard>, AppError> {
+            let mut reservations = self.reservations.lock().expect("lock");
+            if self.limit.is_some_and(|limit| reservations.len() >= limit) {
+                return Err(AppError::QuotaExceeded {
+                    scope: crate::error::QuotaScope::User,
+                    period: crate::error::QuotaPeriod::Day,
+                    message: "daily budget exhausted".into(),
+                });
+            }
+            reservations.push(request);
+            Ok(Box::new(RecordingGuard {
+                id: UsageEventId::new_v7(),
+                settled: self.settled.clone(),
+            }))
+        }
+    }
+
+    /// Lists fixed tools, records calls; tools named in `failing` error.
+    #[derive(Default)]
+    pub struct RecordingTools {
+        pub tools: Vec<ToolDescriptor>,
+        pub failing: HashSet<String>,
+        pub calls: Mutex<Vec<ToolInvocation>>,
+    }
+
+    impl RecordingTools {
+        pub fn new(tools: Vec<ToolDescriptor>) -> Self {
+            Self {
+                tools,
+                ..Self::default()
+            }
+        }
+
+        pub fn calls(&self) -> Vec<ToolInvocation> {
+            self.calls.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl ToolHub for RecordingTools {
+        async fn list_tools(&self, _: &Principal) -> Result<Vec<ToolDescriptor>, AppError> {
+            Ok(self.tools.clone())
+        }
+
+        async fn call_tool(
+            &self,
+            _: &Principal,
+            invocation: ToolInvocation,
+        ) -> Result<ToolOutput, AppError> {
+            let name = invocation.qualified_name.clone();
+            self.calls.lock().expect("lock").push(invocation);
+            if self.failing.contains(&name) {
+                return Err(AppError::Unavailable("tool server down".into()));
+            }
+            Ok(ToolOutput::text(format!("result of {name}"), false))
+        }
+    }
+
+    /// The fakes behind one test, plus the service and state built on them.
+    pub struct Harness {
+        pub catalog: Arc<ScriptedCatalog>,
+        pub quota: Arc<CountingQuota>,
+        pub tools: Arc<RecordingTools>,
+        pub clock: Arc<FixedClock>,
+        pub config: Arc<Config>,
+    }
+
+    impl Harness {
+        pub fn new(catalog: ScriptedCatalog, quota: CountingQuota, tools: RecordingTools) -> Self {
+            Self {
+                catalog: Arc::new(catalog),
+                quota: Arc::new(quota),
+                tools: Arc::new(tools),
+                clock: Arc::new(FixedClock::new(T0)),
+                config: Arc::new(Config::default()),
+            }
+        }
+
+        /// A chat model `test-model` replying with `replies`.
+        pub fn chat(replies: Vec<Vec<StreamFrame>>, tools: Vec<ToolDescriptor>) -> Self {
+            let models = vec![
+                model("test-model", ModelKind::Chat),
+                model("embed-model", ModelKind::Embedding),
+            ];
+            Self::new(
+                ScriptedCatalog::new(models, replies),
+                CountingQuota::default(),
+                RecordingTools::new(tools),
+            )
+        }
+
+        pub fn service(&self) -> InferenceService {
+            let clock: Arc<dyn Clock> = self.clock.clone();
+            InferenceService::new(
+                self.config.clone(),
+                clock,
+                self.catalog.clone(),
+                self.quota.clone(),
+                self.tools.clone(),
+            )
+        }
+
+        /// A full `AppState` with an in-memory database and the real service.
+        pub async fn state(&self) -> AppState {
+            let config = self.config.clone();
+            let db = Db::in_memory_for_tests().await.expect("db");
+            let clock: Arc<dyn Clock> = self.clock.clone();
+            let keys = Arc::new(MasterKey::from_bytes([7u8; 32]).key_ring().expect("keys"));
+            let secrets = Arc::new(
+                DbSecretStore::open(db.clone(), &keys, &config.crypto, clock.clone())
+                    .await
+                    .expect("secrets"),
+            );
+            let audit = Arc::new(
+                DbAuditSink::open(db.clone(), &keys, &config.crypto, clock.clone())
+                    .await
+                    .expect("audit"),
+            );
+            let pq = Arc::new(DbPqSecurity::new(
+                secrets.clone(),
+                audit.clone(),
+                config.tls.clone(),
+            ));
+            let tls =
+                build_pq_client_tls_config_with_roots(&config.tls, rustls::RootCertStore::empty())
+                    .expect("tls");
+            let http = HttpClientFactory::new(
+                Arc::new(NetGuard::new(vec![config.server.listen])),
+                Arc::new(tls),
+            );
+            AppState {
+                config: config.clone(),
+                clock,
+                db,
+                cookie_sealer: Sealer::new(keys.oidc_cookie.expose()),
+                keys,
+                passwords: PasswordHasher::with_params(1024, 1, 1).expect("hasher"),
+                providers: ProviderFactory::new(http.clone()),
+                http,
+                secrets,
+                audit,
+                pq,
+                catalog: self.catalog.clone(),
+                quota: self.quota.clone(),
+                inference: Arc::new(self.service()),
+                tools: self.tools.clone(),
+                started_at: T0,
+            }
+        }
+    }
+
+    pub fn inference_ctx(principal: Arc<Principal>, mcp: McpMode) -> InferenceContext {
+        InferenceContext {
+            principal,
+            request_id: RequestId::from("req-1"),
+            client_dialect: Dialect::OpenAi,
+            endpoint: UsageEndpoint::Chat,
+            client_ip: None,
+            mcp,
+        }
+    }
+
+    pub fn user_request(text: &str) -> ChatRequest {
+        ChatRequest {
+            model: "test-model".into(),
+            messages: vec![Message::text(Role::User, text)],
+            ..ChatRequest::default()
+        }
+    }
+
+    /// Collects a stream, failing the test on a stream error.
+    pub async fn events(stream: ChatStream) -> Vec<ChatEvent> {
+        let frames: Vec<_> = stream.collect().await;
+        frames
+            .into_iter()
+            .flat_map(|frame| frame.expect("frame").events)
+            .collect()
+    }
+
+    /// Inserts a user row (conversations reference users).
+    pub async fn insert_user(db: &Db, id: &str) {
+        sqlx::query(
+            "INSERT INTO users (id, login, display_name, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(id)
+        .bind(T0)
+        .bind(T0)
+        .execute(&db.write)
+        .await
+        .expect("insert user");
+    }
+}
+
