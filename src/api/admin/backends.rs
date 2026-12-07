@@ -317,8 +317,18 @@ async fn update(
         .await?
         .ok_or_else(|| AppError::not_found("backend"))?;
     let before = (record.base_url.clone(), record.network_scope);
+    let old_kind = record.kind;
     apply(&mut record, &req)?;
     let url = validate(&record)?;
+    // A stored key must not follow the backend to another recipient.
+    let moved = record.kind != old_kind
+        || !Url::parse(&before.0).is_ok_and(|old| old.origin() == url.origin());
+    if moved && record.api_key_secret_id.is_some() && req.api_key.is_none() {
+        return Err(bad(
+            "changing backend destination or kind requires explicitly providing or clearing api_key",
+        )
+        .into());
+    }
     if before != (record.base_url.clone(), record.network_scope) {
         check_url(&state, &record, &url).await?;
     }
@@ -646,6 +656,46 @@ mod tests {
             .await,
             4
         );
+    }
+
+    #[tokio::test]
+    async fn moving_a_backend_needs_an_explicit_api_key() {
+        let h = Harness::new().await;
+        let app = app(&h).await;
+        let body = json!({"name": "gpu", "preset": "ollama", "api_key": "sk-secret-1"});
+        let (status, reply) = send(&app, "POST", "/api/admin/backends", Some(body), admin()).await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        let uri = format!(
+            "/api/admin/backends/{}",
+            reply["backend"]["id"].as_str().expect("id")
+        );
+        let patch = |body: Value| send(&app, "PATCH", &uri, Some(body), admin());
+
+        for body in [
+            json!({"base_url": "http://127.0.0.1:8000"}),
+            json!({"base_url": "https://127.0.0.1:11434", "api_key": null}),
+            json!({"kind": "openai_compat", "preset": null}),
+        ] {
+            let (status, reply) = patch(body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {reply}");
+            assert!(reply.to_string().contains("api_key"), "{reply}");
+        }
+        let (_, listed) = send(&app, "GET", "/api/admin/backends", None, admin()).await;
+        assert_eq!(listed["backends"][0]["base_url"], "http://127.0.0.1:11434");
+
+        let (status, reply) = patch(json!({"base_url": "http://127.0.0.1:11434/api"})).await;
+        assert_eq!(status, StatusCode::OK, "same origin keeps the key: {reply}");
+        assert_eq!(reply["backend"]["has_api_key"], true);
+        let body = json!({"base_url": "http://127.0.0.1:8000", "api_key": "sk-secret-2"});
+        let (status, reply) = patch(body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["backend"]["has_api_key"], true);
+        let body = json!({"kind": "openai_compat", "preset": null, "api_key": ""});
+        let (status, reply) = patch(body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["backend"]["has_api_key"], false);
+        let (status, reply) = patch(json!({"base_url": "http://127.0.0.1:9000"})).await;
+        assert_eq!(status, StatusCode::OK, "nothing to forward: {reply}");
     }
 
     #[tokio::test]
