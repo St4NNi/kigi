@@ -455,3 +455,162 @@ fn decode_reasoning(
     };
     Ok((reasoning, response_format))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL_REQUEST: &str = include_str!("../../../tests/fixtures/anthropic/request_full.json");
+
+    fn full() -> ChatRequest {
+        decode_request(serde_json::from_str(FULL_REQUEST).expect("fixture")).expect("decode")
+    }
+
+    #[test]
+    fn decodes_system_blocks_with_cache_control() {
+        let request = full();
+        let system = &request.messages[0];
+        assert_eq!(system.role, Role::System);
+        assert_eq!(system.content.len(), 2);
+        let ContentPart::Text { cache_control, .. } = &system.content[1] else {
+            panic!("text");
+        };
+        assert_eq!(
+            cache_control.as_ref().map(|c| c.kind.as_str()),
+            Some("ephemeral")
+        );
+        assert_eq!(
+            cache_control.as_ref().and_then(|c| c.ttl.as_deref()),
+            Some("1h")
+        );
+    }
+
+    #[test]
+    fn decodes_assistant_reasoning_and_tool_calls() {
+        let request = full();
+        let assistant = &request.messages[2];
+        assert_eq!(assistant.role, Role::Assistant);
+        assert_eq!(
+            assistant.content[0],
+            ContentPart::Thinking {
+                text: "The user wants weather for two cities.".into(),
+                signature: Some("sig-abc".into()),
+            }
+        );
+        assert_eq!(
+            assistant.content[1],
+            ContentPart::RedactedThinking {
+                data: "opaque-redacted".into()
+            }
+        );
+        assert_eq!(assistant.tool_calls.len(), 2);
+        assert_eq!(assistant.tool_calls[0].id, "toolu_1");
+        assert_eq!(assistant.tool_calls[0].arguments, r#"{"city":"Paris"}"#);
+    }
+
+    #[test]
+    fn tool_results_become_tool_messages_before_user_text() {
+        let request = full();
+        let roles: Vec<Role> = request.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::System,
+                Role::User,
+                Role::Assistant,
+                Role::Tool,
+                Role::Tool,
+                Role::User
+            ]
+        );
+        let failed = &request.messages[4];
+        assert_eq!(failed.tool_call_id.as_deref(), Some("toolu_2"));
+        assert!(failed.is_error);
+        assert_eq!(failed.text_content(), "city not found");
+        assert!(matches!(
+            request.messages[1].content[1],
+            ContentPart::Image {
+                source: ImageSource::Base64 { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decodes_tools_choice_reasoning_and_format() {
+        let request = full();
+        assert_eq!(request.model, "claude-opus-5-5");
+        assert_eq!(request.max_tokens, Some(2048));
+        assert_eq!(request.stop, vec!["END".to_owned()]);
+        assert_eq!(request.user.as_deref(), Some("user-42"));
+        assert!(request.stream);
+        // The server tool stays in the origin body only.
+        assert_eq!(request.tools.len(), 1);
+        assert_eq!(request.tools[0].name, "get_weather");
+        assert_eq!(request.tool_choice, Some(ToolChoice::Auto));
+        assert_eq!(request.parallel_tool_calls, Some(false));
+        let reasoning = request.reasoning.expect("reasoning");
+        assert_eq!(reasoning.mode, ReasoningMode::Adaptive);
+        assert_eq!(reasoning.effort.as_deref(), Some("high"));
+        assert!(matches!(
+            request.response_format,
+            Some(ResponseFormat::JsonSchema { .. })
+        ));
+        assert_eq!(
+            request.extra.get("service_tier"),
+            Some(&Value::from("auto"))
+        );
+        assert_eq!(request.origin.map(|o| o.dialect), Some(Dialect::Anthropic));
+    }
+
+    #[test]
+    fn string_content_and_enabled_thinking() {
+        let request = decode_request(serde_json::json!({
+            "model": "m",
+            "system": "be brief",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled", "budget_tokens": 2048}
+        }))
+        .expect("decode");
+        assert_eq!(request.messages[0].text_content(), "be brief");
+        assert_eq!(request.messages[1].text_content(), "hi");
+        let reasoning = request.reasoning.expect("reasoning");
+        assert_eq!(reasoning.mode, ReasoningMode::Enabled);
+        assert_eq!(reasoning.budget_tokens, Some(2048));
+        assert!(!request.stream);
+    }
+
+    #[test]
+    fn rejects_unsupported_and_malformed_input() {
+        for body in [
+            serde_json::json!({"model": "m"}),
+            serde_json::json!({"model": "", "messages": []}),
+            serde_json::json!({"model": "m", "messages": [{"role": "robot", "content": "x"}]}),
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "text", "data": "x"}}]}]}),
+            serde_json::json!({"model": "m", "messages": [{"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t", "name": "n", "input": [1]}]}]}),
+            serde_json::json!({"model": "m", "messages": [], "tool_choice": {"type": "tool"}}),
+        ] {
+            let err = decode_request(body).expect_err("rejected");
+            assert!(matches!(err, ProviderError::InvalidRequest(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn client_betas_are_replaced_and_read_back() {
+        let mut body = serde_json::json!({
+            "model": "m",
+            "messages": [],
+            CLIENT_BETAS_KEY: ["forged"]
+        });
+        set_client_betas(&mut body, ["a-1, b-2", "c-3"]);
+        let request = decode_request(body).expect("decode");
+        assert_eq!(client_betas(&request), vec!["a-1", "b-2", "c-3"]);
+        assert!(!request.extra.contains_key(CLIENT_BETAS_KEY));
+
+        let mut body = serde_json::json!({"model": "m", "messages": [], CLIENT_BETAS_KEY: ["x"]});
+        set_client_betas(&mut body, []);
+        assert!(client_betas(&decode_request(body).expect("decode")).is_empty());
+    }
+}
