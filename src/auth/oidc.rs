@@ -679,3 +679,384 @@ pub async fn test_connection(state: &AppState, settings: &OidcSettings) -> Conne
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use hmac::{Hmac, KeyInit, Mac};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::auth::session::testing::{self, T0};
+    use crate::auth::session::{self, AuthMethod};
+    use crate::state::SecretPurpose;
+
+    fn identity(subject: &str, groups: &[&str]) -> OidcIdentity {
+        OidcIdentity {
+            issuer: "https://idp.example.org".into(),
+            subject: subject.into(),
+            email: Some("shared@example.org".into()),
+            name: Some("Sso User".into()),
+            preferred_username: Some("sso".into()),
+            groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        }
+    }
+
+    fn settings() -> OidcSettings {
+        OidcSettings {
+            enabled: true,
+            issuer_url: "https://idp.example.org".into(),
+            client_id: "kigi".into(),
+            ..OidcSettings::default()
+        }
+    }
+
+    #[test]
+    fn return_to_must_stay_on_this_origin() {
+        for good in [
+            "/",
+            "/chat",
+            "/admin/users?tab=keys#x",
+            "/https://evil.test",
+        ] {
+            assert!(is_safe_return_to(good), "{good}");
+        }
+        for bad in [
+            "",
+            "//evil.test",
+            "https://evil.test",
+            "/\\evil.test",
+            "/\t/evil.test",
+            "javascript:alert(1)",
+            "chat",
+        ] {
+            assert!(!is_safe_return_to(bad), "{bad:?}");
+            assert_eq!(safe_return_to(Some(bad)), "/");
+        }
+        assert_eq!(safe_return_to(None), "/");
+        assert_eq!(safe_return_to(Some("/keys")), "/keys");
+    }
+
+    #[test]
+    fn groups_map_to_roles_and_policies() {
+        let claims: Map<String, Value> = serde_json::from_value(json!({
+            "groups": ["staff", "kigi-admins"],
+            "realm_access": { "roles": ["ops"] },
+            "https://example.org/groups": "flat",
+        }))
+        .expect("claims");
+        assert_eq!(
+            extract_groups(&claims, "groups"),
+            vec!["staff", "kigi-admins"]
+        );
+        assert_eq!(extract_groups(&claims, "realm_access.roles"), vec!["ops"]);
+        assert_eq!(
+            extract_groups(&claims, "https://example.org/groups"),
+            vec!["flat"]
+        );
+        assert!(extract_groups(&claims, "missing").is_empty());
+
+        let mut settings = settings();
+        assert_eq!(
+            map_groups(&settings, &["x".into()]),
+            GroupMapping {
+                role: None,
+                policy_id: None
+            }
+        );
+        settings.admin_groups = vec!["kigi-admins".into()];
+        settings.group_policies = BTreeMap::from([
+            ("b-team".to_owned(), PolicyId::from("p-b")),
+            ("a-team".to_owned(), PolicyId::from("p-a")),
+        ]);
+        let mapped = map_groups(&settings, &["b-team".into(), "a-team".into()]);
+        assert_eq!(mapped.role, Some(UserRole::User));
+        assert_eq!(mapped.policy_id, Some(Some(PolicyId::from("p-a"))));
+        let admin = map_groups(&settings, &["kigi-admins".into()]);
+        assert_eq!(admin.role, Some(UserRole::Admin));
+        assert_eq!(admin.policy_id, Some(None));
+    }
+
+    #[tokio::test]
+    async fn login_state_is_sealed_bound_and_short_lived() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let login = LoginState {
+            state: "st".into(),
+            nonce: "n".into(),
+            pkce_verifier: "v".into(),
+            return_to: "/chat".into(),
+            expires_at: T0 + LOGIN_TTL_SECS,
+        };
+        let sealed = seal_login(state, &login).expect("seal");
+        assert!(!sealed.contains("chat"), "the cookie is encrypted");
+        assert_eq!(open_login(state, &sealed).expect("open").return_to, "/chat");
+        let mut tampered = sealed.clone().into_bytes();
+        tampered[20] = if tampered[20] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(tampered).expect("utf8");
+        assert!(open_login(state, &tampered).is_err());
+        let other_purpose = state
+            .cookie_sealer
+            .seal_ephemeral("other", &serde_json::to_vec(&login).expect("json"))
+            .expect("seal");
+        assert!(open_login(state, &other_purpose).is_err());
+
+        let params = CallbackParams {
+            code: Some("code".into()),
+            state: Some("wrong".into()),
+            error: None,
+        };
+        let mismatch = finish_login(state, &params, Some(&sealed)).await;
+        assert!(matches!(mismatch, Err(AppError::Forbidden(_))));
+        assert!(matches!(
+            finish_login(state, &params, None).await,
+            Err(AppError::BadRequest(_))
+        ));
+        ctx.clock.advance(LOGIN_TTL_SECS);
+        let params = CallbackParams {
+            state: Some("st".into()),
+            ..params
+        };
+        let expired = finish_login(state, &params, Some(&sealed)).await;
+        assert!(matches!(expired, Err(AppError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn accounts_match_issuer_and_subject_never_email() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let local = testing::user(state, "sso", UserRole::Admin).await;
+        sqlx::query("UPDATE users SET email = 'shared@example.org' WHERE id = ?")
+            .bind(local.id.as_str())
+            .execute(&state.db.write)
+            .await
+            .expect("email");
+        let settings = settings();
+        let created = provision(state, &settings, &identity("sub-1", &[]))
+            .await
+            .expect("provision");
+        assert_ne!(created.id, local.id, "same email never links accounts");
+        assert_eq!(created.role(), UserRole::User);
+        assert!(created.login.starts_with("sso-") && created.password_hash.is_none());
+        let again = provision(state, &settings, &identity("sub-1", &[]))
+            .await
+            .expect("again");
+        assert_eq!(again.id, created.id);
+        assert_eq!(again.last_login_at, Some(T0));
+
+        let closed = OidcSettings {
+            auto_provision: false,
+            ..settings.clone()
+        };
+        let refused = provision(state, &closed, &identity("sub-2", &[])).await;
+        assert!(matches!(refused, Err(AppError::Forbidden(_))));
+        let gated = OidcSettings {
+            allowed_groups: vec!["kigi".into()],
+            ..settings
+        };
+        let outsider = provision(state, &gated, &identity("sub-1", &["other"])).await;
+        assert!(matches!(outsider, Err(AppError::Forbidden(_))));
+    }
+
+    #[tokio::test]
+    async fn group_changes_apply_on_every_login() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        sqlx::query(
+            "INSERT INTO policies (id, name, created_at, updated_at) VALUES ('p-gpu', 'gpu', 0, 0)",
+        )
+        .execute(&state.db.write)
+        .await
+        .expect("policy");
+        let mut settings = settings();
+        settings.admin_groups = vec!["admins".into()];
+        settings.group_policies = BTreeMap::from([
+            ("gpu".to_owned(), PolicyId::from("p-gpu")),
+            ("ghost".to_owned(), PolicyId::from("p-missing")),
+        ]);
+        let admin = provision(state, &settings, &identity("sub-9", &["admins", "gpu"]))
+            .await
+            .expect("provision");
+        assert_eq!(admin.role(), UserRole::Admin);
+        assert_eq!(admin.policy_id, Some(PolicyId::from("p-gpu")));
+        let token = session::issue(state, &admin, AuthMethod::Oidc, None, None)
+            .await
+            .expect("session")
+            .token;
+        let demoted = provision(state, &settings, &identity("sub-9", &["ghost"]))
+            .await
+            .expect("demote");
+        assert_eq!(demoted.role(), UserRole::User);
+        assert_eq!(
+            demoted.policy_id, None,
+            "unknown policies fall back to default"
+        );
+        assert_eq!(demoted.groups(), vec!["ghost".to_owned()]);
+        assert!(
+            session::authenticate(state, token.expose_secret())
+                .await
+                .expect("auth")
+                .is_none(),
+            "a role change ends existing sessions"
+        );
+    }
+
+    fn discovery(server: &MockServer, algs: &[&str]) -> Value {
+        json!({
+            "issuer": server.uri(),
+            "authorization_endpoint": format!("{}/authorize", server.uri()),
+            "token_endpoint": format!("{}/token", server.uri()),
+            "jwks_uri": format!("{}/jwks", server.uri()),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": algs,
+        })
+    }
+
+    async fn idp(algs: &[&str]) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(discovery(&server, algs)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "keys": [] })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn configure(state: &AppState, server: &MockServer) {
+        let secret = state
+            .secrets
+            .put(
+                SecretPurpose::OidcClientSecret,
+                SecretString::from("s3cret"),
+            )
+            .await
+            .expect("secret");
+        let settings = OidcSettings {
+            issuer_url: server.uri(),
+            client_secret_id: Some(secret),
+            network_scope: NetworkScope::Loopback,
+            ..settings()
+        };
+        save_settings(state, &settings).await.expect("save");
+    }
+
+    fn hs256_token(secret: &str, claims: &Value) -> String {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let signing_input = format!("{header}.{payload}");
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).expect("mac");
+        mac.update(signing_input.as_bytes());
+        let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        format!("{signing_input}.{signature}")
+    }
+
+    #[tokio::test]
+    async fn login_redirect_uses_pkce_nonce_and_sealed_state() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        assert!(matches!(
+            begin_login(state, None).await,
+            Err(AppError::NotFound(_))
+        ));
+        let server = idp(&["RS256"]).await;
+        configure(state, &server).await;
+        let redirect = begin_login(state, Some("//evil.test"))
+            .await
+            .expect("begin");
+        let url = Url::parse(&redirect.location).expect("url");
+        assert!(
+            redirect
+                .location
+                .starts_with(&format!("{}/authorize", server.uri()))
+        );
+        let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(query["response_type"], "code");
+        assert_eq!(query["client_id"], "kigi");
+        assert_eq!(query["code_challenge_method"], "S256");
+        assert_eq!(
+            query["redirect_uri"],
+            "http://127.0.0.1:8080/auth/oidc/callback"
+        );
+        assert!(query["scope"].split(' ').any(|s| s == "openid"));
+        assert!(query.contains_key("nonce") && query.contains_key("state"));
+        let cookie = redirect.set_cookie.to_str().expect("ascii");
+        assert!(cookie.starts_with("kigi_oidc=") && cookie.contains("Max-Age=600"));
+        let sealed = cookie
+            .split(';')
+            .next()
+            .and_then(|pair| pair.split_once('='))
+            .map(|(_, value)| value)
+            .expect("value");
+        let login = open_login(state, sealed).expect("open");
+        assert_eq!(login.return_to, "/");
+        assert_eq!(login.state, query["state"]);
+        assert_eq!(login.nonce, query["nonce"]);
+
+        let report = test_connection(state, &load_settings(state).await.expect("load")).await;
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.issuer.as_deref(), Some(server.uri().as_str()));
+        let public = OidcSettings {
+            network_scope: NetworkScope::Public,
+            ..load_settings(state).await.expect("load")
+        };
+        let blocked = test_connection(state, &public).await;
+        assert!(!blocked.ok && blocked.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn symmetric_id_tokens_are_rejected() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let server = idp(&["HS256", "RS256"]).await;
+        configure(state, &server).await;
+        let redirect = begin_login(state, Some("/chat")).await.expect("begin");
+        let url = Url::parse(&redirect.location).expect("url");
+        let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+        let claims = json!({
+            "iss": server.uri(),
+            "sub": "attacker",
+            "aud": "kigi",
+            "iat": T0,
+            "exp": T0 + 300,
+            "nonce": query["nonce"],
+        });
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "at",
+                "token_type": "Bearer",
+                "id_token": hs256_token("s3cret", &claims),
+            })))
+            .mount(&server)
+            .await;
+        let cookie = redirect.set_cookie.to_str().expect("ascii");
+        let sealed = cookie
+            .split(';')
+            .next()
+            .and_then(|pair| pair.split_once('='))
+            .map(|(_, value)| value.to_owned())
+            .expect("value");
+        let params = CallbackParams {
+            code: Some("code".into()),
+            state: Some(query["state"].clone()),
+            error: None,
+        };
+        let result = finish_login(state, &params, Some(&sealed)).await;
+        assert!(matches!(result, Err(AppError::Forbidden(_))), "{result:?}");
+        assert_eq!(users::count(&state.db).await.expect("count"), 0);
+        let requests = server.received_requests().await.expect("recorded");
+        let token_call = requests
+            .iter()
+            .find(|r| r.url.path() == "/token")
+            .expect("token request");
+        let body = String::from_utf8_lossy(&token_call.body);
+        assert!(body.contains("code_verifier="), "PKCE verifier is sent");
+    }
+}
