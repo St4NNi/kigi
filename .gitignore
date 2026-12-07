@@ -5,6 +5,8 @@
 *.db-wal
 *.db-shm
 *.db.lock
+*.db.audit-head
+*.audit-head
 kigi.toml
 kigi.master.key
 .env
