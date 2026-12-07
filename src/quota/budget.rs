@@ -10,7 +10,7 @@ use chrono::{DateTime, Datelike};
 use tokio_util::task::TaskTracker;
 
 use super::guard::{ActiveReservation, ActiveSet, DbUsageGuard};
-use super::limiter::{KeyLimits, Limiter};
+use super::limiter::{KeyLimits, Limiter, TpmLimits};
 use super::pricing;
 use crate::auth::principal::Principal;
 use crate::clock::Clock;
@@ -284,6 +284,24 @@ impl QuotaGate for QuotaService {
             ),
             None => None,
         };
+        // Concurrent requests cannot all pass against the same TPM allowance.
+        let tpm = TpmLimits {
+            user: principal.policy.tpm_limit,
+            api_key: key_limits.as_ref().and_then(|row| limit_u32(row.tpm_limit)),
+        };
+        let estimated_tokens = request
+            .estimated_input_tokens
+            .saturating_add(request.max_output_tokens);
+        let tpm = match self
+            .limiter
+            .reserve_tpm(&principal.user_id, key_id, estimated_tokens, tpm)
+        {
+            Ok(tpm) => tpm,
+            Err(err) => {
+                tx.rollback().await?;
+                return Err(err);
+            }
+        };
         let keys = window_keys(
             principal.user_id.as_str(),
             key_id.map(|key| key.as_str()),
@@ -332,6 +350,7 @@ impl QuotaGate for QuotaService {
                 tasks: self.settlements.clone(),
                 pricing: request.model.pricing.clone(),
                 _active: active,
+                _tpm: tpm,
             },
         )))
     }

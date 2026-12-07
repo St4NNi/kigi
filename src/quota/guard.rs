@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use tokio_util::task::TaskTracker;
 
 use super::budget::settle_event;
-use super::limiter::Limiter;
+use super::limiter::{Limiter, TpmReservation};
 use crate::clock::Clock;
 use crate::db::Db;
 use crate::error::AppError;
@@ -56,6 +56,8 @@ pub(crate) struct Settler {
     pub(crate) pricing: ModelPricing,
     /// Held, never read: dropping the settler releases it.
     pub(crate) _active: ActiveReservation,
+    /// Released after settlement recorded the measured tokens.
+    pub(crate) _tpm: TpmReservation,
 }
 
 impl Settler {

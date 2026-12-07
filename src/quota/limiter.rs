@@ -4,7 +4,8 @@
 //! RPM and TPM use a sliding window counter: the previous minute's count,
 //! weighted by how much of it still overlaps the last 60 seconds, plus the
 //! current minute's count. State older than two minutes is dropped about
-//! once a minute, so memory follows the set of active callers.
+//! once a minute, so memory follows the set of active callers. TPM also
+//! counts the estimated tokens of requests still in flight.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -90,8 +91,43 @@ struct Slots {
 struct Counters {
     requests: HashMap<CounterKey, Window>,
     tokens: HashMap<CounterKey, Window>,
+    /// Estimated tokens of admitted requests that have not settled yet.
+    in_flight: HashMap<CounterKey, u64>,
     slots: HashMap<UserId, Slots>,
     last_cleanup_ms: i64,
+}
+
+/// TPM limits of a user (policy) and of the API key used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TpmLimits {
+    pub user: Option<u32>,
+    pub api_key: Option<u32>,
+}
+
+/// Estimated tokens counted against TPM limits until the request settles.
+/// Dropping it releases them; settlement records the measured tokens.
+#[derive(Debug)]
+pub struct TpmReservation {
+    limiter: Arc<Limiter>,
+    keys: Vec<CounterKey>,
+    tokens: u64,
+}
+
+impl Drop for TpmReservation {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut counters = self.limiter.lock();
+        for key in &self.keys {
+            if let Some(count) = counters.in_flight.get_mut(key) {
+                *count = count.saturating_sub(self.tokens);
+                if *count == 0 {
+                    counters.in_flight.remove(key);
+                }
+            }
+        }
+    }
 }
 
 /// Process-local rate and concurrency limits.
@@ -176,9 +212,10 @@ impl Limiter {
         }
         for (key, rpm, tpm) in &keys {
             if let Some(limit) = tpm {
+                let in_flight = counters.in_flight.get(key).copied().unwrap_or(0);
                 let window = counters.tokens.entry(key.clone()).or_default();
                 window.roll(now);
-                if window.load(now) >= u64::from(*limit) {
+                if window.load(now).saturating_add(in_flight) >= u64::from(*limit) {
                     return Err(rate_limited(window.retry_after_secs(now)));
                 }
             }
@@ -196,6 +233,47 @@ impl Limiter {
             window.current = window.current.saturating_add(1);
         }
         Ok(permit)
+    }
+
+    /// Counts `estimated_tokens` against every TPM limit that applies until
+    /// the returned reservation drops. Fails with `RateLimited` unless the
+    /// settled tokens of the last minute, the tokens in flight and the
+    /// estimate fit each limit.
+    pub fn reserve_tpm(
+        self: &Arc<Self>,
+        user_id: &UserId,
+        api_key_id: Option<&ApiKeyId>,
+        estimated_tokens: u64,
+        limits: TpmLimits,
+    ) -> Result<TpmReservation, AppError> {
+        let now = self.now_ms();
+        let mut counters = self.lock();
+        let mut keys = Vec::new();
+        let user = CounterKey::User(user_id.clone());
+        keys.extend(limits.user.map(|limit| (user, limit)));
+        let key = api_key_id.cloned().map(CounterKey::ApiKey);
+        keys.extend(key.zip(limits.api_key));
+        for (key, limit) in &keys {
+            let in_flight = counters.in_flight.get(key).copied().unwrap_or(0);
+            let window = counters.tokens.entry(key.clone()).or_default();
+            window.roll(now);
+            let load = window
+                .load(now)
+                .saturating_add(in_flight)
+                .saturating_add(estimated_tokens);
+            if load > u64::from(*limit) {
+                return Err(rate_limited(window.retry_after_secs(now)));
+            }
+        }
+        for (key, _) in &keys {
+            let count = counters.in_flight.entry(key.clone()).or_default();
+            *count = count.saturating_add(estimated_tokens);
+        }
+        Ok(TpmReservation {
+            limiter: self.clone(),
+            keys: keys.into_iter().map(|(key, _)| key).collect(),
+            tokens: estimated_tokens,
+        })
     }
 
     /// Debits settled tokens against the user and API key TPM windows.
@@ -387,6 +465,40 @@ mod tests {
         limiter
             .admit(&user, KeyLimits::default())
             .expect("tokens aged out");
+    }
+
+    #[test]
+    fn tpm_counts_tokens_in_flight() {
+        let (_, limiter) = limiter();
+        let limiter = Arc::new(limiter);
+        let user = principal(None, Some(1_000), None, true);
+        let limits = TpmLimits {
+            user: Some(1_000),
+            api_key: Some(700),
+        };
+        let reserve =
+            |tokens| limiter.reserve_tpm(&user.user_id, user.api_key_id(), tokens, limits);
+        let first = reserve(400).expect("first");
+        let err = reserve(400).expect_err("the key limit counts the first request");
+        assert!(matches!(err, AppError::RateLimited { .. }));
+        let second = reserve(300).expect("fits exactly");
+        // Nothing fits until a reservation settles; admission sees it too.
+        assert!(reserve(1).is_err());
+        let key = KeyLimits {
+            rpm_limit: None,
+            tpm_limit: Some(700),
+        };
+        assert!(limiter.admit(&user, key).is_err());
+        // Settlement records the measured tokens and releases the estimate.
+        limiter.record_tokens(&user.user_id, user.api_key_id(), 100);
+        drop(first);
+        reserve(200).expect("released");
+        drop(second);
+        let unlimited = limiter
+            .reserve_tpm(&user.user_id, None, 1_000_000, TpmLimits::default())
+            .expect("no limit");
+        drop(unlimited);
+        assert!(limiter.lock().in_flight.is_empty());
     }
 
     #[test]

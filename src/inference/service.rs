@@ -1508,6 +1508,68 @@ mod tests {
         assert_eq!((day.spent_nusd, day.reserved_nusd), (1_100_000, 0));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tpm_limit_rejects_parallel_requests_before_upstream_calls() {
+        use crate::quota::budget::{QuotaService, testing as quota};
+
+        let db = crate::db::Db::in_memory_for_tests().await.expect("db");
+        quota::add_user(&db, "u1").await;
+        quota::add_key(&db, "k1", "u1", None).await;
+        // Each request reserves its prompt estimate plus the model's 2048 output tokens.
+        let per_request = estimate_input_tokens(&user_request("hello")) + 2048;
+        sqlx::query("UPDATE api_keys SET tpm_limit = ? WHERE id = 'k1'")
+            .bind(i64::try_from(3 * per_request).expect("limit"))
+            .execute(&db.write)
+            .await
+            .expect("tpm limit");
+        let harness = Harness::chat(vec![text_reply("ok")], Vec::new());
+        let clock: Arc<dyn Clock> = harness.clock.clone();
+        let config = crate::config::QuotaConfig::default();
+        let quota_service = Arc::new(QuotaService::new(db.clone(), clock.clone(), &config));
+        let service = Arc::new(InferenceService::new(
+            harness.config.clone(),
+            clock,
+            harness.catalog.clone(),
+            quota_service.clone(),
+            harness.tools.clone(),
+        ));
+        let principal = quota::principal("u1", Some("k1"), None);
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..10 {
+            let (service, ctx) = (
+                service.clone(),
+                inference_ctx(principal.clone(), McpMode::Off),
+            );
+            tasks.spawn(async move { service.chat(ctx, user_request("hello")).await });
+        }
+        // Open streams keep their reservations in flight.
+        let mut open = Vec::new();
+        let mut limited = 0;
+        while let Some(result) = tasks.join_next().await {
+            match result.expect("join") {
+                Ok(stream) => open.push(stream),
+                Err(AppError::RateLimited { .. }) => limited += 1,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!((open.len(), limited), (3, 7));
+        assert_eq!(
+            harness.catalog.requests().len(),
+            3,
+            "no upstream call for rejected requests"
+        );
+
+        drop(open);
+        quota_service.wait_settlements().await;
+        let ctx = inference_ctx(principal, McpMode::Off);
+        let response = service
+            .chat(ctx, user_request("hello"))
+            .await
+            .expect("tokens released after settlement");
+        events(response.stream).await;
+    }
+
     #[tokio::test]
     async fn complete_embed_and_count_tokens() {
         let mut harness = Harness::chat(vec![text_reply("done")], Vec::new());
