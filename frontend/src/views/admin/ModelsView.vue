@@ -33,9 +33,10 @@ const visible = computed(() => {
     .sort((a, b) => a.name.localeCompare(b.name))
 })
 
-/** Local when any enabled route goes to a local backend. */
+/** Local only when every enabled route goes to a local backend. */
 function isLocal(model: AdminModel): boolean {
-  return model.routes.some((route) => route.enabled && backends.value.find((backend) => backend.id === route.backend_id)?.is_local)
+  const routes = model.routes.filter((route) => route.enabled)
+  return routes.length > 0 && routes.every((route) => backends.value.find((backend) => backend.id === route.backend_id)?.is_local === true)
 }
 
 async function load(): Promise<void> {

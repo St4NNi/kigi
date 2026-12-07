@@ -24,7 +24,7 @@ const firstName = computed(() => (auth.user?.display_name || auth.user?.login ||
 const chatModels = computed(() => models.value.filter((model) => model.kind === 'chat'))
 const groups = computed(() => [
   { title: 'Local models', local: true, items: chatModels.value.filter((model) => model.is_local) },
-  { title: 'Cloud models', local: false, items: chatModels.value.filter((model) => !model.is_local) },
+  { title: 'Cloud / hybrid models', local: false, items: chatModels.value.filter((model) => !model.is_local) },
 ])
 const baseUrl = `${window.location.origin}/v1`
 

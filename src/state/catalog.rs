@@ -64,7 +64,7 @@ pub struct CatalogModel {
     pub capabilities: Vec<ModelCapability>,
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
-    /// At least one enabled route goes to a local backend.
+    /// Every enabled route goes to a local backend (and there is at least one).
     pub is_local: bool,
     /// Loaded in memory on at least one backend.
     pub loaded: bool,
