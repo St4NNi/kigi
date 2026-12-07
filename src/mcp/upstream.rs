@@ -85,6 +85,49 @@ pub fn describe(err: &impl std::fmt::Display) -> String {
     }
 }
 
+/// Replaces with `[redacted]`: `secret`, the token after `Bearer` and
+/// `sk-` style keys, should an upstream error message echo credentials.
+pub fn redact_credentials(text: &str, secret: Option<&str>) -> String {
+    const MARK: &str = "[redacted]";
+    let text = match secret.filter(|secret| !secret.is_empty()) {
+        Some(secret) => text.replace(secret, MARK),
+        None => text.to_owned(),
+    };
+    // RFC 6750 `b64token` characters.
+    let is_token = |c: char| c.is_ascii_alphanumeric() || "-._~+/=".contains(c);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(c) = rest.chars().next() {
+        let lower = rest.get(..7).map(str::to_ascii_lowercase);
+        let starts_word = !out.chars().next_back().is_some_and(char::is_alphanumeric);
+        if starts_word && lower.as_deref() == Some("bearer ") {
+            let after = rest[7..].trim_start();
+            let gap = rest.len() - 7 - after.len();
+            let end = after.find(|c| !is_token(c)).unwrap_or(after.len());
+            out.push_str(&rest[..7 + gap]);
+            if end > 0 {
+                out.push_str(MARK);
+            }
+            rest = &after[end..];
+            continue;
+        }
+        if starts_word && rest.starts_with("sk-") {
+            let key = &rest[3..];
+            let end = key
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(key.len());
+            if end >= 8 {
+                out.push_str(MARK);
+                rest = &key[end..];
+                continue;
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
 /// Connects to an HTTP MCP server and runs the initialize handshake.
 pub async fn connect_http(
     http: &HttpClientFactory,
@@ -110,8 +153,11 @@ pub async fn connect_http(
         .max_json_response_size(limit)
         .max_sse_event_size(limit)
         .reinit_on_expired_session(true);
-    if let Some(secret_id) = &server.auth_secret_id {
-        let token = secrets.get(secret_id).await?;
+    let token = match &server.auth_secret_id {
+        Some(secret_id) => Some(secrets.get(secret_id).await?),
+        None => None,
+    };
+    if let Some(token) = &token {
         config = config.auth_header(token.expose_secret().to_owned());
     }
     let transport = StreamableHttpClientTransport::with_client(client.inner().clone(), config);
@@ -119,7 +165,7 @@ pub async fn connect_http(
         Ok(Ok(service)) => Ok(service),
         Ok(Err(err)) => Err(AppError::Upstream(ProviderError::Connect(format!(
             "MCP initialize failed: {}",
-            describe(&err)
+            redact_credentials(&describe(&err), token.as_ref().map(|t| t.expose_secret()))
         )))),
         Err(_) => Err(AppError::Upstream(ProviderError::Timeout(
             "MCP initialize".into(),
@@ -127,17 +173,21 @@ pub async fn connect_http(
     }
 }
 
-/// Maps rmcp request errors. `TransportClosed` style errors mean the session
-/// must be replaced.
-pub fn service_error(err: ServiceError) -> AppError {
+/// Maps rmcp request errors, removing `secret` (the server's auth secret)
+/// and other credentials from upstream text. `TransportClosed` style errors
+/// mean the session must be replaced.
+pub fn service_error(err: ServiceError, secret: Option<&str>) -> AppError {
     match err {
-        ServiceError::McpError(data) => {
-            AppError::Upstream(ProviderError::InvalidRequest(describe(&data.message)))
-        }
+        ServiceError::McpError(data) => AppError::Upstream(ProviderError::InvalidRequest(
+            redact_credentials(&describe(&data.message), secret),
+        )),
         ServiceError::Timeout { .. } => {
             AppError::Upstream(ProviderError::Timeout("MCP request".into()))
         }
-        other => AppError::Upstream(ProviderError::Connect(describe(&other))),
+        other => AppError::Upstream(ProviderError::Connect(redact_credentials(
+            &describe(&other),
+            secret,
+        ))),
     }
 }
 
@@ -179,9 +229,15 @@ pub fn tool_definition(tool: &Tool) -> ToolDefinition {
     }
 }
 
-/// Lists every tool of a connected server.
-pub async fn list_definitions(peer: &Peer<RoleClient>) -> Result<Vec<ToolDefinition>, AppError> {
-    let tools = peer.list_all_tools().await.map_err(service_error)?;
+/// Lists every tool of a connected server. `secret` is removed from errors.
+pub async fn list_definitions(
+    peer: &Peer<RoleClient>,
+    secret: Option<&str>,
+) -> Result<Vec<ToolDefinition>, AppError> {
+    let tools = peer
+        .list_all_tools()
+        .await
+        .map_err(|err| service_error(err, secret))?;
     Ok(tools.iter().map(tool_definition).collect())
 }
 
@@ -304,6 +360,33 @@ mod tests {
             base.definition_hash
         );
         assert_eq!(tool_definition(&tool).definition_hash, base.definition_hash);
+    }
+
+    #[test]
+    fn credentials_are_removed_from_upstream_errors() {
+        let text = "401: token s3cret-value rejected; Authorization: Bearer abc.DEF-123, \
+                    key sk-proj-ABCDEFGH12 invalid; see sk-learn";
+        let clean = redact_credentials(text, Some("s3cret-value"));
+        assert_eq!(
+            clean,
+            "401: token [redacted] rejected; Authorization: Bearer [redacted], \
+             key [redacted] invalid; see sk-learn"
+        );
+        assert_eq!(
+            redact_credentials("BEARER  xyz", None),
+            "BEARER  [redacted]"
+        );
+        assert_eq!(redact_credentials("ask-me", None), "ask-me");
+        assert_eq!(redact_credentials("unbearer x", None), "unbearer x");
+
+        let data =
+            rmcp::ErrorData::invalid_params("bad key s3cret-value (Bearer s3cret-value)", None);
+        let err = service_error(ServiceError::McpError(data), Some("s3cret-value"));
+        let message = err.public_message();
+        assert!(!message.contains("s3cret"), "{message}");
+        assert!(message.contains("bad key [redacted]"), "{message}");
+        let closed = service_error(ServiceError::TransportClosed, None);
+        assert_eq!(closed.code(), "upstream_connect_error");
     }
 
     #[test]

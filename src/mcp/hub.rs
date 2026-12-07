@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rmcp::{Peer, RoleClient};
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -81,6 +82,12 @@ impl HubDeps {
 
 fn tool_timeout(server: &McpServer) -> Duration {
     Duration::from_millis(u64::try_from(server.tool_timeout_ms).unwrap_or(1).max(1))
+}
+
+/// The server's auth secret, used only to remove it from upstream error text.
+async fn auth_secret(deps: &HubDeps, server: &McpServer) -> Option<SecretString> {
+    let id = server.auth_secret_id.as_ref()?;
+    deps.secrets.get(id).await.ok()
 }
 
 /// Everything that requires a new session when it changes.
@@ -224,9 +231,13 @@ pub async fn sync_server(
             mut client,
             _workdir,
         } = connect(deps, server).await?;
+        let secret = auth_secret(deps, server).await;
         let result = tokio::time::timeout(
             tool_timeout(server),
-            upstream::list_definitions(client.peer()),
+            upstream::list_definitions(
+                client.peer(),
+                secret.as_ref().map(ExposeSecret::expose_secret),
+            ),
         )
         .await
         .unwrap_or_else(|_| {
@@ -326,6 +337,18 @@ fn descriptor(server: &McpServer, tool: &McpTool, qualified: &str) -> ToolDescri
         auto_run: tool.auto_run,
         definition_hash: tool.definition_hash.clone(),
     }
+}
+
+/// Tool failure text for the model. Transport errors can carry upstream HTTP
+/// response text, so only their kind is shown.
+fn failure_text(err: &AppError) -> String {
+    let message = match err {
+        AppError::Upstream(ProviderError::Connect(_)) => {
+            "the MCP server connection failed".to_owned()
+        }
+        other => other.public_message(),
+    };
+    format!("tool call failed: {message}")
 }
 
 fn content_size(item: &ToolContent) -> usize {
@@ -564,7 +587,9 @@ impl McpHub {
                         if upstream::is_broken(&err) {
                             self.invalidate(&server.id).await;
                         }
-                        Err(upstream::service_error(err))
+                        let secret = auth_secret(&self.deps, server).await;
+                        let secret = secret.as_ref().map(ExposeSecret::expose_secret);
+                        Err(upstream::service_error(err, secret))
                     }
                 }
             }
@@ -681,7 +706,7 @@ impl ToolHub for McpHub {
             Ok(output) => cap_output(output, self.deps.config.mcp.max_tool_output_bytes),
             Err(err) => {
                 tracing::warn!(tool = %invocation.qualified_name, error = %err, "MCP tool call failed");
-                ToolOutput::text(format!("tool call failed: {}", err.public_message()), true)
+                ToolOutput::text(failure_text(&err), true)
             }
         };
         let mut details = base;
@@ -1305,6 +1330,22 @@ mod tests {
             .await
             .expect("a chat approval still works");
         h.hub.shutdown().await;
+    }
+
+    #[test]
+    fn transport_failures_reach_models_without_upstream_text() {
+        let leaked = AppError::Upstream(ProviderError::Connect(
+            "HTTP 401: {\"error\": \"bad token Bearer abc\"}".into(),
+        ));
+        assert_eq!(
+            failure_text(&leaked),
+            "tool call failed: the MCP server connection failed"
+        );
+        let tool_error = AppError::Upstream(ProviderError::InvalidRequest("missing q".into()));
+        assert_eq!(
+            failure_text(&tool_error),
+            "tool call failed: invalid request: missing q"
+        );
     }
 
     #[tokio::test]
