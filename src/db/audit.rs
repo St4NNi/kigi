@@ -2,16 +2,18 @@
 //!
 //! entry_hash = BLAKE3(prev_hash || canonical_json(row)), with 32 zero bytes
 //! as the genesis `prev_hash`. Rows are written inside `BEGIN IMMEDIATE`, so
-//! the chain is strictly linear. Truncating the newest rows cannot be detected
-//! from the chain alone; anchor `head_hash` externally if that matters.
+//! the chain is strictly linear. An HMAC keyed from the master key covers the
+//! verifying keys and the ID ranges written while signing was on. Truncating
+//! the newest rows cannot be detected from the chain alone.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::RwLock;
+use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use super::Db;
@@ -29,6 +31,8 @@ use crate::state::{
 };
 
 const GENESIS: [u8; 32] = [0u8; 32];
+/// HMAC-protected signing periods; the HMAC also covers the verifying keys.
+const PQ_AUDIT_POLICY: &str = "crypto.pq_audit_policy";
 const VERIFY_PAGE: i64 = 500;
 const DEFAULT_LIST_LIMIT: u32 = 100;
 const MAX_LIST_LIMIT: u32 = 1000;
@@ -56,6 +60,71 @@ struct StoredAuditKey {
 
 /// Key ID -> base64 encoded verifying key.
 type VerifyingKeys = BTreeMap<String, String>;
+
+/// Audit IDs written while signing was on; `to_id` is open while it still is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SigningPeriod {
+    from_id: i64,
+    to_id: Option<i64>,
+}
+
+impl SigningPeriod {
+    fn covers(&self, id: i64) -> bool {
+        id >= self.from_id && self.to_id.is_none_or(|to| id <= to)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredPolicy {
+    periods: Vec<SigningPeriod>,
+    /// Hex HMAC-SHA-256 over the verifying keys and `periods`.
+    mac: String,
+}
+
+/// Keys and periods whose HMAC verified when the sink opened.
+#[derive(Debug, Default)]
+struct AuditTrust {
+    keys: BTreeMap<String, Vec<u8>>,
+    periods: Vec<SigningPeriod>,
+}
+
+fn new_mac(key: &[u8]) -> Hmac<Sha256> {
+    <Hmac<Sha256> as KeyInit>::new_from_slice(key)
+        .unwrap_or_else(|_| unreachable!("HMAC accepts keys of any length"))
+}
+
+/// HMAC key for the audit policy, separate from the AES key that seals the
+/// signing seed.
+fn audit_mac_key(seal: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut mac = new_mac(seal);
+    mac.update(b"kigi/audit-mac-key/v1");
+    Zeroizing::new(mac.finalize().into_bytes().into())
+}
+
+/// HMAC over a label and length-prefixed parts.
+fn audit_mac(key: &[u8; 32], label: &[u8], parts: &[&[u8]]) -> Hmac<Sha256> {
+    let mut mac = new_mac(key);
+    mac.update(label);
+    for part in parts {
+        mac.update(&(part.len() as u64).to_be_bytes());
+        mac.update(part);
+    }
+    mac
+}
+
+fn policy_mac(
+    key: &[u8; 32],
+    known: &VerifyingKeys,
+    periods: &[SigningPeriod],
+) -> Result<Hmac<Sha256>, AppError> {
+    let keys_json = serde_json::to_vec(known)?;
+    let periods_json = serde_json::to_vec(periods)?;
+    Ok(audit_mac(
+        key,
+        b"kigi/audit-policy/v1",
+        &[&keys_json, &periods_json],
+    ))
+}
 
 fn seed_aad(key_id: &str) -> Vec<u8> {
     format!("kigi/pq-audit-key/v1|{key_id}").into_bytes()
@@ -183,7 +252,8 @@ pub struct DbAuditSink {
     db: Db,
     clock: Arc<dyn Clock>,
     signer: Option<Arc<PqAuditSigner>>,
-    verifying_keys: RwLock<BTreeMap<String, Vec<u8>>>,
+    /// The reason verification must fail when the policy HMAC did not verify.
+    trust: Result<AuditTrust, String>,
 }
 
 impl std::fmt::Debug for DbAuditSink {
@@ -211,7 +281,9 @@ fn decode_keys(stored: &VerifyingKeys) -> BTreeMap<String, Vec<u8>> {
 }
 
 impl DbAuditSink {
-    /// Loads (or on first use creates and seals) the ML-DSA-65 signing key.
+    /// Loads (or on first use creates and seals) the ML-DSA-65 signing key,
+    /// authenticates the verifying keys and signing periods, and records
+    /// whether signing is on from the next entry.
     pub async fn open(
         db: Db,
         keys_: &KeyRing,
@@ -220,13 +292,28 @@ impl DbAuditSink {
     ) -> Result<Self, AppError> {
         use base64::Engine as _;
         let sealer = Sealer::new(keys_.pq_audit_seal.expose());
+        let mac_key = audit_mac_key(keys_.pq_audit_seal.expose());
         let mut tx = db.begin_immediate().await?;
         let mut known: VerifyingKeys = get_json_in(&mut tx, keys::PQ_AUDIT_VERIFYING_KEYS)
             .await?
             .unwrap_or_default();
+        let policy: Option<StoredPolicy> = get_json_in(&mut tx, PQ_AUDIT_POLICY).await?;
+        let stored: Option<StoredAuditKey> = get_json_in(&mut tx, keys::PQ_AUDIT_KEY).await?;
+        let fresh = policy.is_none() && known.is_empty() && stored.is_none();
+        let mut periods = match policy {
+            Some(policy) => {
+                let mac = hex::decode(&policy.mac).unwrap_or_default();
+                match policy_mac(&mac_key, &known, &policy.periods)?.verify_slice(&mac) {
+                    Ok(()) => Ok(policy.periods),
+                    Err(_) => Err("the audit signing keys or periods failed authentication"),
+                }
+            }
+            None if fresh => Ok(Vec::new()),
+            None => Err("the audit signing policy is missing"),
+        };
+        let mut changed = fresh;
         let mut signer = None;
         if crypto.pq_audit_signing {
-            let stored: Option<StoredAuditKey> = get_json_in(&mut tx, keys::PQ_AUDIT_KEY).await?;
             let loaded = match stored {
                 Some(stored) => {
                     let sealed = SealedBox::from_bytes(&stored.sealed_seed)?;
@@ -260,27 +347,62 @@ impl DbAuditSink {
                     signer
                 }
             };
-            if !known.contains_key(loaded.key_id()) {
+            // An unauthenticated registry is left as it is, as evidence.
+            if periods.is_ok() && !known.contains_key(loaded.key_id()) {
                 known.insert(
                     loaded.key_id().to_owned(),
                     base64::engine::general_purpose::STANDARD.encode(loaded.verifying_key()),
                 );
-                set_json_in(
-                    &mut tx,
-                    keys::PQ_AUDIT_VERIFYING_KEYS,
-                    &known,
-                    clock.now_unix(),
-                )
-                .await?;
+                changed = true;
             }
             signer = Some(Arc::new(loaded));
         }
+        let (last_id,): (i64,) = sqlx::query_as("SELECT coalesce(max(id), 0) FROM audit_log")
+            .fetch_one(&mut *tx)
+            .await?;
+        if let Ok(periods) = &mut periods {
+            let open = periods.last().is_some_and(|p| p.to_id.is_none());
+            if signer.is_some() && !open {
+                periods.push(SigningPeriod {
+                    from_id: last_id + 1,
+                    to_id: None,
+                });
+                changed = true;
+            } else if signer.is_none()
+                && open
+                && let Some(period) = periods.last_mut()
+            {
+                period.to_id = Some(last_id);
+                changed = true;
+            }
+            if changed {
+                let now = clock.now_unix();
+                let mac = policy_mac(&mac_key, &known, periods)?
+                    .finalize()
+                    .into_bytes();
+                let record = StoredPolicy {
+                    periods: periods.clone(),
+                    mac: hex::encode(mac),
+                };
+                set_json_in(&mut tx, keys::PQ_AUDIT_VERIFYING_KEYS, &known, now).await?;
+                set_json_in(&mut tx, PQ_AUDIT_POLICY, &record, now).await?;
+            }
+        }
         tx.commit().await?;
+        let trust = periods
+            .map(|periods| AuditTrust {
+                keys: decode_keys(&known),
+                periods,
+            })
+            .map_err(str::to_owned);
+        if let Err(reason) = &trust {
+            tracing::error!(reason, "audit verification will fail");
+        }
         Ok(Self {
             db,
             clock,
             signer,
-            verifying_keys: RwLock::new(decode_keys(&known)),
+            trust,
         })
     }
 
@@ -301,6 +423,7 @@ impl DbAuditSink {
             entries_signed: u64::try_from(signed).unwrap_or(0),
         })
     }
+
 }
 
 #[async_trait]
@@ -412,7 +535,6 @@ impl AuditSink for DbAuditSink {
     }
 
     async fn verify_chain(&self) -> Result<AuditVerificationReport, AppError> {
-        let keys_ = self.verifying_keys.read().await.clone();
         let mut report = AuditVerificationReport {
             valid: true,
             entries_checked: 0,
@@ -422,6 +544,10 @@ impl AuditSink for DbAuditSink {
             failure: None,
             head_hash: None,
             verified_at: self.clock.now_unix(),
+        };
+        let trust = match &self.trust {
+            Ok(trust) => trust,
+            Err(reason) => return Ok(failed(report, None, reason.clone())),
         };
         let mut expected_prev = GENESIS;
         let mut after_id = 0i64;
@@ -437,11 +563,8 @@ impl AuditSink for DbAuditSink {
             }
             for row in &rows {
                 after_id = row.id;
-                if let Err(reason) = check_row(row, &expected_prev, &keys_, &mut report) {
-                    report.valid = false;
-                    report.first_invalid_id = Some(row.id);
-                    report.failure = Some(reason);
-                    return Ok(report);
+                if let Err(reason) = check_row(row, &expected_prev, trust, &mut report) {
+                    return Ok(failed(report, Some(row.id), reason));
                 }
                 report.entries_checked += 1;
                 if let Some(hash) = row
@@ -460,10 +583,21 @@ impl AuditSink for DbAuditSink {
     }
 }
 
+fn failed(
+    mut report: AuditVerificationReport,
+    id: Option<i64>,
+    reason: String,
+) -> AuditVerificationReport {
+    report.valid = false;
+    report.first_invalid_id = id;
+    report.failure = Some(reason);
+    report
+}
+
 fn check_row(
     row: &AuditRow,
     expected_prev: &[u8; 32],
-    keys_: &BTreeMap<String, Vec<u8>>,
+    trust: &AuditTrust,
     report: &mut AuditVerificationReport,
 ) -> Result<(), String> {
     if row.prev_hash.as_deref() != Some(expected_prev.as_slice()) {
@@ -475,7 +609,7 @@ fn check_row(
     }
     match (&row.pq_sig, &row.pq_key_id) {
         (Some(signature), Some(key_id)) => {
-            let Some(public) = keys_.get(key_id) else {
+            let Some(public) = trust.keys.get(key_id) else {
                 return Err(format!("unknown signing key {key_id}"));
             };
             if key_id_for(public) != *key_id {
@@ -485,6 +619,9 @@ fn check_row(
                 return Err("ML-DSA-65 signature is invalid".into());
             }
             report.signatures_verified += 1;
+        }
+        (None, None) if trust.periods.iter().any(|p| p.covers(row.id)) => {
+            return Err("entry is unsigned, but it was written while signing was on".into());
         }
         (None, None) => report.unsigned_entries += 1,
         _ => return Err("signature and key id must be present together".into()),
@@ -635,6 +772,100 @@ mod tests {
             .expect("delete");
         let report = sink.verify_chain().await.expect("verify");
         assert_eq!(report.first_invalid_id, Some(3));
+    }
+
+    async fn drop_triggers(db: &Db) {
+        for trigger in ["audit_log_immutable", "audit_log_no_delete"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
+                .execute(&db.write)
+                .await
+                .expect("drop trigger");
+        }
+    }
+
+    #[tokio::test]
+    async fn stripped_signatures_fail_verification() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let signed = sink(&db, true).await;
+        for i in 0..3 {
+            signed
+                .record(event(&format!("key.create.{i}")))
+                .await
+                .expect("record");
+        }
+        drop(signed);
+        let unsigned = sink(&db, false).await;
+        unsigned
+            .record(event("key.create.3"))
+            .await
+            .expect("record");
+        let report = unsigned.verify_chain().await.expect("verify");
+        assert!(report.valid, "{report:?}");
+        assert_eq!(
+            (report.signatures_verified, report.unsigned_entries),
+            (3, 1)
+        );
+
+        drop_triggers(&db).await;
+        sqlx::query("UPDATE audit_log SET pq_sig = NULL, pq_key_id = NULL WHERE id = 2")
+            .execute(&db.write)
+            .await
+            .expect("strip");
+        let report = unsigned.verify_chain().await.expect("verify");
+        assert!(!report.valid);
+        assert_eq!(report.first_invalid_id, Some(2));
+        assert!(
+            report
+                .failure
+                .as_deref()
+                .is_some_and(|f| f.contains("unsigned"))
+        );
+    }
+
+    #[tokio::test]
+    async fn rogue_verifying_key_is_rejected() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let first = sink(&db, true).await;
+        first.record(event("user.create")).await.expect("record");
+        drop(first);
+        let rogue = PqAuditSigner::generate();
+        let settings = crate::db::SettingsRepo::new(db.clone(), Arc::new(FixedClock::at_default()));
+        let mut known: VerifyingKeys = settings
+            .get_json(keys::PQ_AUDIT_VERIFYING_KEYS)
+            .await
+            .expect("get")
+            .expect("registry");
+        use base64::Engine as _;
+        known.insert(
+            rogue.key_id().to_owned(),
+            base64::engine::general_purpose::STANDARD.encode(rogue.verifying_key()),
+        );
+        settings
+            .set_json(keys::PQ_AUDIT_VERIFYING_KEYS, &known)
+            .await
+            .expect("inject");
+        let reopened = sink(&db, true).await;
+        let report = reopened.verify_chain().await.expect("verify");
+        assert!(!report.valid);
+        assert!(
+            report
+                .failure
+                .as_deref()
+                .is_some_and(|f| f.contains("authentication"))
+        );
+
+        settings
+            .delete(PQ_AUDIT_POLICY)
+            .await
+            .expect("delete policy");
+        let reopened = sink(&db, true).await;
+        let report = reopened.verify_chain().await.expect("verify");
+        assert!(
+            report
+                .failure
+                .as_deref()
+                .is_some_and(|f| f.contains("missing"))
+        );
     }
 
     #[tokio::test]
