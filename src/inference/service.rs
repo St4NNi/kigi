@@ -616,3 +616,335 @@ impl Inference for InferenceService {
         }
     }
 }
+
+/// Fakes and an `AppState` builder shared by the inference, chat and API
+/// tests of this workstream.
+#[cfg(test)]
+pub(crate) mod testkit {
+    use std::collections::{BTreeSet, HashSet, VecDeque};
+    use std::net::IpAddr;
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use futures::{StreamExt, stream};
+
+    use super::InferenceService;
+    use crate::auth::principal::{
+        AuthVia, KeyScope, PolicySnapshot, Principal, UserRole, UserStatus,
+    };
+    use crate::clock::{Clock, FixedClock};
+    use crate::config::{Config, ProviderKind};
+    use crate::crypto::{
+        MasterKey, PasswordHasher, Sealer, pq::build_pq_client_tls_config_with_roots,
+    };
+    use crate::db::{Db, DbAuditSink, DbPqSecurity, DbSecretStore};
+    use crate::error::AppError;
+    use crate::ids::{
+        ApiKeyId, BackendId, McpServerId, ModelId, PolicyId, RequestId, RouteId, UsageEventId,
+        UserId,
+    };
+    use crate::llm::{
+        ChatEvent, ChatRequest, ChatStream, CompleteRequest, Dialect, EmbedRequest, EmbedResponse,
+        Embedding, FinishReason, Message, ModelKind, RawFrame, Role, StreamFrame, Usage,
+    };
+    use crate::net::{HttpClientFactory, NetGuard};
+    use crate::providers::ProviderFactory;
+    use crate::state::{
+        AdmissionPermit, AppState, CallContext, CatalogModel, InferenceContext, McpMode,
+        ModelCatalog, ModelPricing, QuotaGate, ReservationRequest, RouteTarget, RoutedEmbedding,
+        RoutedStream, SettledUsage, ToolDescriptor, ToolHub, ToolInvocation, ToolOutput,
+        UsageEndpoint, UsageGuard, UsageOutcome,
+    };
+
+    pub const T0: i64 = 1_767_225_600;
+
+    pub fn policy() -> PolicySnapshot {
+        PolicySnapshot {
+            id: PolicyId::from(crate::ids::DEFAULT_POLICY_ID),
+            name: "default".into(),
+            model_patterns: vec!["*".into()],
+            max_api_keys: 10,
+            api_key_max_ttl_secs: None,
+            rpm_limit: None,
+            tpm_limit: None,
+            max_concurrency: None,
+            max_output_tokens: None,
+            daily_budget_nusd: None,
+            monthly_budget_nusd: None,
+            mcp_enabled: true,
+        }
+    }
+
+    pub fn principal_with(user: &str, policy: PolicySnapshot, via: AuthVia) -> Arc<Principal> {
+        Arc::new(Principal {
+            user_id: UserId::from(user),
+            login: user.to_owned(),
+            display_name: user.to_owned(),
+            role: UserRole::User,
+            status: UserStatus::Active,
+            policy: Arc::new(policy),
+            via,
+        })
+    }
+
+    pub fn session_principal(user: &str) -> Arc<Principal> {
+        let via = AuthVia::Session {
+            session_hash: [1u8; 32],
+            csrf_token: "csrf".into(),
+        };
+        principal_with(user, policy(), via)
+    }
+
+    pub fn key_principal(scopes: &[KeyScope]) -> Arc<Principal> {
+        let via = AuthVia::ApiKey {
+            key_id: ApiKeyId::from("key-1"),
+            scopes: scopes.iter().copied().collect::<BTreeSet<_>>(),
+            model_patterns: Vec::new(),
+            mcp_servers: Vec::new(),
+        };
+        principal_with("user-1", policy(), via)
+    }
+
+    pub fn model(name: &str, kind: ModelKind) -> CatalogModel {
+        CatalogModel {
+            id: ModelId::from(format!("model-{name}")),
+            name: name.to_owned(),
+            display_name: name.to_owned(),
+            description: String::new(),
+            kind,
+            capabilities: Vec::new(),
+            context_window: Some(8192),
+            max_output_tokens: Some(2048),
+            is_local: true,
+            loaded: true,
+            available: true,
+            pricing: ModelPricing::free(),
+        }
+    }
+
+    pub fn target(model: &CatalogModel) -> RouteTarget {
+        RouteTarget {
+            model_id: model.id.clone(),
+            route_id: RouteId::from("route-1"),
+            backend_id: BackendId::from("backend-1"),
+            backend_name: "fake".into(),
+            provider_kind: ProviderKind::OpenaiCompat,
+            dialect: Dialect::OpenAi,
+            upstream_model: format!("upstream-{}", model.name),
+            is_local: true,
+        }
+    }
+
+    pub fn tool(name: &str, auto_run: bool) -> ToolDescriptor {
+        ToolDescriptor {
+            qualified_name: name.to_owned(),
+            server_id: McpServerId::from("server-1"),
+            server_slug: "srv".into(),
+            tool_name: name.to_owned(),
+            title: None,
+            description: format!("{name} tool"),
+            input_schema: serde_json::json!({"type": "object"}),
+            auto_run,
+            definition_hash: "hash".into(),
+        }
+    }
+
+    fn start() -> StreamFrame {
+        StreamFrame::event(ChatEvent::Start {
+            id: "chatcmpl-1".into(),
+            model: "upstream".into(),
+            created: Some(T0),
+        })
+    }
+
+    fn end(reason: FinishReason, input: u64, output: u64) -> StreamFrame {
+        StreamFrame::events(vec![
+            ChatEvent::Usage(Usage {
+                input_tokens: input,
+                output_tokens: output,
+                ..Usage::default()
+            }),
+            ChatEvent::Finish { reason },
+        ])
+    }
+
+    pub fn text_reply(text: &str) -> Vec<StreamFrame> {
+        vec![
+            start(),
+            StreamFrame::event(ChatEvent::TextDelta { text: text.into() }),
+            end(FinishReason::Stop, 10, 5),
+        ]
+    }
+
+    /// A reply calling `(id, name, arguments)` tools.
+    pub fn tool_reply(calls: &[(&str, &str, &str)]) -> Vec<StreamFrame> {
+        let mut frames = vec![start()];
+        for (index, (id, name, arguments)) in calls.iter().enumerate() {
+            let index = u32::try_from(index).unwrap_or(u32::MAX);
+            frames.push(StreamFrame::events(vec![
+                ChatEvent::ToolCallStart {
+                    index,
+                    id: (*id).into(),
+                    name: (*name).into(),
+                },
+                ChatEvent::ToolCallDelta {
+                    index,
+                    arguments: (*arguments).into(),
+                },
+            ]));
+        }
+        frames.push(end(FinishReason::ToolCalls, 20, 8));
+        frames
+    }
+
+    /// Marks every frame as a raw OpenAI passthrough frame.
+    pub fn with_raw(frames: Vec<StreamFrame>) -> Vec<StreamFrame> {
+        frames
+            .into_iter()
+            .enumerate()
+            .map(|(index, frame)| {
+                frame.with_raw(RawFrame {
+                    dialect: Dialect::OpenAi,
+                    event: None,
+                    data: format!("{{\"raw\":{index}}}").into(),
+                })
+            })
+            .collect()
+    }
+
+    /// Plays scripted replies in order (the last one repeats) and records
+    /// every request.
+    pub struct ScriptedCatalog {
+        pub models: Vec<CatalogModel>,
+        pub replies: Mutex<VecDeque<Vec<StreamFrame>>>,
+        pub last: Mutex<Vec<StreamFrame>>,
+        pub requests: Mutex<Vec<(ChatRequest, CallContext)>>,
+        pub passthrough: bool,
+        pub token_count: Option<u64>,
+    }
+
+    impl ScriptedCatalog {
+        pub fn new(models: Vec<CatalogModel>, replies: Vec<Vec<StreamFrame>>) -> Self {
+            Self {
+                models,
+                last: Mutex::new(replies.last().cloned().unwrap_or_default()),
+                replies: Mutex::new(replies.into()),
+                requests: Mutex::new(Vec::new()),
+                passthrough: false,
+                token_count: None,
+            }
+        }
+
+        pub fn requests(&self) -> Vec<(ChatRequest, CallContext)> {
+            self.requests.lock().expect("lock").clone()
+        }
+
+        fn next_reply(&self) -> Vec<StreamFrame> {
+            let next = self.replies.lock().expect("lock").pop_front();
+            next.unwrap_or_else(|| self.last.lock().expect("lock").clone())
+        }
+
+        fn routed(&self, model: &CatalogModel) -> RoutedStream {
+            RoutedStream {
+                stream: Box::pin(stream::iter(self.next_reply().into_iter().map(Ok))),
+                target: target(model),
+                passthrough: self.passthrough,
+                attempts: 1,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ModelCatalog for ScriptedCatalog {
+        async fn list_models(&self, principal: &Principal) -> Result<Vec<CatalogModel>, AppError> {
+            Ok(self
+                .models
+                .iter()
+                .filter(|model| principal.can_use_model(&model.name))
+                .cloned()
+                .collect())
+        }
+
+        async fn resolve(
+            &self,
+            principal: &Principal,
+            model: &str,
+            kind: ModelKind,
+        ) -> Result<CatalogModel, AppError> {
+            self.list_models(principal)
+                .await?
+                .into_iter()
+                .find(|m| m.name == model && m.kind == kind)
+                .ok_or_else(|| AppError::not_found(format!("model {model}")))
+        }
+
+        async fn open_chat(
+            &self,
+            model: &CatalogModel,
+            request: ChatRequest,
+            ctx: &CallContext,
+        ) -> Result<RoutedStream, AppError> {
+            self.requests
+                .lock()
+                .expect("lock")
+                .push((request, ctx.clone()));
+            Ok(self.routed(model))
+        }
+
+        async fn open_complete(
+            &self,
+            model: &CatalogModel,
+            request: CompleteRequest,
+            ctx: &CallContext,
+        ) -> Result<RoutedStream, AppError> {
+            let chat = ChatRequest {
+                model: request.model,
+                max_tokens: request.max_tokens,
+                ..ChatRequest::default()
+            };
+            self.requests
+                .lock()
+                .expect("lock")
+                .push((chat, ctx.clone()));
+            Ok(self.routed(model))
+        }
+
+        async fn embed(
+            &self,
+            model: &CatalogModel,
+            request: EmbedRequest,
+            _: &CallContext,
+        ) -> Result<RoutedEmbedding, AppError> {
+            let data = (0..request.input.len())
+                .map(|index| Embedding {
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    vector: vec![0.5, -1.0],
+                })
+                .collect();
+            Ok(RoutedEmbedding {
+                response: EmbedResponse {
+                    model: format!("upstream-{}", model.name),
+                    data,
+                    usage: Usage {
+                        input_tokens: 3,
+                        ..Usage::default()
+                    },
+                },
+                target: target(model),
+            })
+        }
+
+        async fn count_tokens(
+            &self,
+            _: &CatalogModel,
+            _: ChatRequest,
+            _: &CallContext,
+        ) -> Result<Option<u64>, AppError> {
+            Ok(self.token_count)
+        }
+
+        async fn reload(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
