@@ -25,6 +25,10 @@ pub use extract::{
 use crate::auth::middleware;
 use crate::state::AppState;
 
+/// Smallest body limit for Lite Chat requests, so long prompts fit even when
+/// `server.max_api_body_bytes` is tight.
+const CHAT_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 /// The complete application router.
 ///
 /// - `/healthz`, `/auth/*`: public (session handled inside `authn`).
@@ -46,14 +50,15 @@ pub fn router(state: AppState) -> Router {
             ))
             .layer(DefaultBodyLimit::max(limits.max_v1_body_bytes));
     }
-    let mut portal = portal::routes();
+    let chat_limit = limits.max_api_body_bytes.max(CHAT_BODY_BYTES);
+    let mut portal = portal::routes()
+        .layer(DefaultBodyLimit::max(limits.max_api_body_bytes))
+        .merge(portal::chat::routes().layer(DefaultBodyLimit::max(chat_limit)));
     if portal.has_routes() {
-        portal = portal
-            .route_layer(from_fn_with_state(
-                state.clone(),
-                middleware::require_session,
-            ))
-            .layer(DefaultBodyLimit::max(limits.max_api_body_bytes));
+        portal = portal.route_layer(from_fn_with_state(
+            state.clone(),
+            middleware::require_session,
+        ));
     }
     let mut admin = admin::routes();
     if admin.has_routes() {

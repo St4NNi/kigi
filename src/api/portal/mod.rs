@@ -11,6 +11,8 @@ use axum::Router;
 
 use crate::state::AppState;
 
+/// Every portal route except Lite Chat, which `api::router` mounts with a
+/// larger body limit.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(me::routes())
@@ -18,5 +20,4 @@ pub fn routes() -> Router<AppState> {
         .merge(usage::routes())
         .merge(models::routes())
         .merge(tools::routes())
-        .merge(chat::routes())
 }
