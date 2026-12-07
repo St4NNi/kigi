@@ -562,3 +562,291 @@ impl LlmProvider for OpenAiCompat {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::collections::BTreeMap;
+
+    use futures::stream;
+    use secrecy::SecretString;
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::config::TlsConfig;
+    use crate::crypto::pq::build_pq_client_tls_config_with_roots;
+    use crate::ids::{BackendId, RequestId};
+    use crate::llm::{
+        ChatRequest, CompleteRequest, EmbedInput, EmbedRequest, Message, OriginBody, Role, Usage,
+    };
+    use crate::net::{HttpClientFactory, NetGuard, NetworkScope};
+    use crate::providers::{BackendTimeouts, ProviderFactory};
+
+    pub(crate) const KEY: &str = "sk-test-secret-key";
+    const CHAT_SSE: &str = include_str!("../../tests/fixtures/openai/chat_stream.sse");
+    const TOOL_SSE: &str = include_str!("../../tests/fixtures/openai/tool_stream.sse");
+    const COMPLETION_SSE: &str = include_str!("../../tests/fixtures/openai/completion_stream.sse");
+    const MODELS: &str = include_str!("../../tests/fixtures/openai/llamacpp_models.json");
+    const PROPS: &str = include_str!("../../tests/fixtures/openai/llamacpp_props.json");
+    const SLOTS: &str = include_str!("../../tests/fixtures/openai/llamacpp_slots.json");
+    const EMBEDDINGS: &str = include_str!("../../tests/fixtures/openai/embeddings.json");
+
+    pub(crate) fn backend(
+        server: &MockServer,
+        kind: ProviderKind,
+        preset: &str,
+        base_path: &str,
+    ) -> BackendSnapshot {
+        BackendSnapshot {
+            id: BackendId::from("backend-1"),
+            name: "test".into(),
+            kind,
+            preset: Some(preset.into()),
+            base_url: Url::parse(&format!("{}{base_path}", server.uri())).expect("url"),
+            network_scope: NetworkScope::Loopback,
+            api_key: Some(SecretString::from(KEY.to_owned())),
+            headers: BTreeMap::new(),
+            extra_params: Vec::new(),
+            api_version: None,
+            enabled: true,
+            is_local: true,
+            priority: 0,
+            weight: 1,
+            max_concurrency: None,
+            timeouts: BackendTimeouts::default(),
+        }
+    }
+
+    pub(crate) fn provider(backend: BackendSnapshot) -> Arc<dyn LlmProvider> {
+        let roots = rustls::RootCertStore::empty();
+        let tls = build_pq_client_tls_config_with_roots(&TlsConfig::default(), roots).expect("tls");
+        let http = HttpClientFactory::new(Arc::new(NetGuard::new(Vec::new())), Arc::new(tls));
+        ProviderFactory::new(http).build(backend).expect("provider")
+    }
+
+    pub(crate) async fn collect(stream: ChatStream) -> Vec<Result<StreamFrame, ProviderError>> {
+        stream.collect().await
+    }
+
+    pub(crate) fn events(frames: &[Result<StreamFrame, ProviderError>]) -> Vec<ChatEvent> {
+        let frames = frames.iter().map(|frame| frame.as_ref().expect("frame"));
+        frames.flat_map(|frame| frame.events.clone()).collect()
+    }
+
+    pub(crate) fn text(events: &[ChatEvent]) -> String {
+        let deltas = events.iter().filter_map(|event| match event {
+            ChatEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        });
+        deltas.collect()
+    }
+
+    pub(crate) async fn last_body(server: &MockServer) -> Value {
+        let requests = server.received_requests().await.expect("recording");
+        serde_json::from_slice(&requests.last().expect("request").body).expect("json")
+    }
+
+    pub(crate) fn chat_call(request: ChatRequest, model: &str, passthrough: bool) -> ChatCall {
+        ChatCall {
+            request_id: RequestId::from("req-1"),
+            request,
+            upstream_model: model.into(),
+            passthrough,
+            limits: CallLimits::default(),
+        }
+    }
+
+    fn sse(body: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), "text/event-stream")
+    }
+
+    fn json_body(body: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), "application/json")
+    }
+
+    fn hello() -> ChatRequest {
+        ChatRequest {
+            model: "local".into(),
+            messages: vec![Message::text(Role::User, "hi")],
+            max_tokens: Some(16),
+            ..ChatRequest::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_streams_text_reasoning_and_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", format!("Bearer {KEY}").as_str()))
+            .respond_with(sse(CHAT_SSE))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let llm = provider(backend(&server, ProviderKind::OpenaiCompat, "vllm", "/v1"));
+        let stream = llm.chat(chat_call(hello(), "qwen3-8b", false)).await;
+        let frames = collect(stream.expect("stream")).await;
+        assert!(
+            frames
+                .iter()
+                .all(|f| f.as_ref().is_ok_and(|f| f.raw.is_none()))
+        );
+        let events = events(&frames);
+        let start = ChatEvent::Start {
+            id: "chatcmpl-1".into(),
+            model: "qwen3-8b".into(),
+            created: Some(1_767_225_600),
+        };
+        assert_eq!(events[0], start);
+        assert_eq!(text(&events), "Hello there!");
+        let reasoning = "The user greets.".into();
+        assert!(events.contains(&ChatEvent::ReasoningDelta { text: reasoning }));
+        let usage = Usage {
+            input_tokens: 176,
+            output_tokens: 42,
+            cache_read_input_tokens: 1024,
+            cache_creation_input_tokens: 0,
+            reasoning_tokens: 12,
+        };
+        let finish = ChatEvent::Finish {
+            reason: FinishReason::Stop,
+        };
+        assert_eq!(
+            events[events.len() - 2..],
+            [ChatEvent::Usage(usage), finish]
+        );
+        assert_eq!(usage.total_input_tokens(), 1200);
+        let body = last_body(&server).await;
+        assert_eq!(
+            (&body["model"], &body["stream"]),
+            (&json!("qwen3-8b"), &json!(true))
+        );
+        assert_eq!(body["max_tokens"], 16);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    #[tokio::test]
+    async fn passthrough_strips_fields_and_attaches_raw_frames() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(sse(CHAT_SSE))
+            .mount(&server)
+            .await;
+        let llm = provider(backend(
+            &server,
+            ProviderKind::OpenaiCompat,
+            "openai",
+            "/v1",
+        ));
+        let mut request = hello();
+        request.origin = Some(OriginBody {
+            dialect: Dialect::OpenAi,
+            body: json!({
+                "model": "alias", "messages": [{"role": "user", "content": "hi"}],
+                "stream": false, "service_tier": "priority", "store": true, "n": 2,
+                "temperature": 0.1,
+            }),
+        });
+        let stream = llm.chat(chat_call(request, "gpt-4o", true)).await;
+        let frames: Vec<StreamFrame> = collect(stream.expect("stream"))
+            .await
+            .into_iter()
+            .map(|frame| frame.expect("frame"))
+            .collect();
+        assert_eq!(frames.len(), 7);
+        for frame in &frames {
+            let raw = frame.raw.as_ref().expect("raw frame");
+            assert_eq!((raw.dialect, raw.event.as_deref()), (Dialect::OpenAi, None));
+        }
+        let last = frames.last().expect("last");
+        assert_eq!(
+            last.raw.as_ref().map(|raw| &raw.data[..]),
+            Some(&b"[DONE]"[..])
+        );
+        assert_eq!(last.finish_reason(), Some(&FinishReason::Stop));
+        let body = last_body(&server).await;
+        for dropped in ["service_tier", "store", "n"] {
+            assert!(body.get(dropped).is_none(), "{dropped}");
+        }
+        assert_eq!(
+            (&body["model"], &body["stream"]),
+            (&json!("gpt-4o"), &json!(true))
+        );
+        assert_eq!(body["temperature"], 0.1);
+    }
+
+    #[tokio::test]
+    async fn tool_call_streams_finish_with_tool_calls() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(sse(TOOL_SSE))
+            .mount(&server)
+            .await;
+        let llm = provider(backend(
+            &server,
+            ProviderKind::OpenaiCompat,
+            "openai",
+            "/v1",
+        ));
+        let stream = llm.chat(chat_call(hello(), "gpt-4o", false)).await;
+        let events = events(&collect(stream.expect("stream")).await);
+        let start = |index, id: &str, name: &str| ChatEvent::ToolCallStart {
+            index,
+            id: id.into(),
+            name: name.into(),
+        };
+        assert!(events.contains(&start(0, "call_abc", "get_weather")));
+        assert!(events.contains(&start(1, "call_def", "get_time")));
+        let arguments: String = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::ToolCallDelta {
+                    index: 0,
+                    arguments,
+                } => Some(arguments.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arguments, "{\"city\":\"Paris\"}");
+        let finish = ChatEvent::Finish {
+            reason: FinishReason::ToolCalls,
+        };
+        assert_eq!(events.last(), Some(&finish));
+        assert_eq!(last_body(&server).await["max_completion_tokens"], 16);
+    }
+
+    #[tokio::test]
+    async fn upstream_errors_never_carry_the_key_or_url() {
+        let echo = json!({"error": {"message": format!("Incorrect API key provided: {KEY}")}});
+        for status in [401, 403, 400] {
+            let server = MockServer::start().await;
+            let reply = ResponseTemplate::new(status).set_body_json(&echo);
+            Mock::given(method("POST"))
+                .respond_with(reply)
+                .mount(&server)
+                .await;
+            let llm = provider(backend(&server, ProviderKind::OpenaiCompat, "groq", "/v1"));
+            let err = llm
+                .chat(chat_call(hello(), "llama-3.3-70b", false))
+                .await
+                .err()
+                .expect("error");
+            if status == 400 {
+                assert!(
+                    matches!(&err, ProviderError::InvalidRequest(m) if m.contains("[redacted]"))
+                );
+            } else {
+                assert!(matches!(err, ProviderError::Auth(_)), "{err:?}");
+            }
+            let json = serde_json::to_string(&err).expect("json");
+            for text in [
+                err.to_string(),
+                format!("{err:?}"),
+                err.public_message(),
+                json,
+            ] {
+                assert!(!text.contains(KEY) && !text.contains("127.0.0.1"), "{text}");
+            }
+        }
+    }
+}

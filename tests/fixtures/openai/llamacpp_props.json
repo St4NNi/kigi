@@ -1,0 +1,1 @@
+{"default_generation_settings":{"n_ctx":16384,"params":{"temperature":0.8,"top_k":40}},"total_slots":1,"model_path":"/models/qwen3-8b-q4_k_m.gguf","modalities":{"vision":false,"audio":false}}
