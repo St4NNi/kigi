@@ -427,4 +427,387 @@ impl McpRepo {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+
+    pub async fn list_tools(&self, server_id: &McpServerId) -> Result<Vec<McpTool>, AppError> {
+        let sql = format!("SELECT {TOOL_COLUMNS} FROM mcp_tools WHERE server_id = ? ORDER BY name");
+        let rows: Vec<ToolRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(server_id)
+            .fetch_all(&self.db.read)
+            .await?;
+        rows.into_iter().map(McpTool::try_from).collect()
+    }
+
+    pub async fn list_all_tools(&self) -> Result<Vec<McpTool>, AppError> {
+        let sql = format!("SELECT {TOOL_COLUMNS} FROM mcp_tools ORDER BY server_id, name");
+        let rows: Vec<ToolRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&self.db.read)
+            .await?;
+        rows.into_iter().map(McpTool::try_from).collect()
+    }
+
+    /// Stores the tools a server reports. New tools start unapproved unless
+    /// `auto_approve` is set; a changed definition keeps its old approval
+    /// hash, so the tool is unusable until approved again. Tools the server no
+    /// longer reports are removed.
+    pub async fn sync_tools(
+        &self,
+        server_id: &McpServerId,
+        tools: &[ToolDefinition],
+        auto_approve: bool,
+        approver: Option<&UserId>,
+    ) -> Result<SyncReport, AppError> {
+        let now = self.clock.now_unix();
+        let mut report = SyncReport::default();
+        let mut tx = self.db.begin_immediate().await?;
+        let existing: Vec<(String, String)> =
+            sqlx::query_as("SELECT name, definition_hash FROM mcp_tools WHERE server_id = ?")
+                .bind(server_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        let known: BTreeMap<String, String> = existing.into_iter().collect();
+        let mut seen = HashSet::new();
+        for tool in tools {
+            if !seen.insert(tool.name.as_str()) {
+                continue;
+            }
+            report.discovered += 1;
+            let changed = known
+                .get(&tool.name)
+                .is_some_and(|hash| hash != &tool.definition_hash);
+            if changed {
+                report.changed += 1;
+            }
+            let approved = auto_approve.then_some(tool.definition_hash.as_str());
+            sqlx::query(
+                "INSERT INTO mcp_tools (server_id, name, title, description, input_schema, \
+                 annotations, definition_hash, approved_hash, approved_by, approved_at, \
+                 first_seen_at, last_seen_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (server_id, name) DO UPDATE SET title = excluded.title, \
+                 description = excluded.description, input_schema = excluded.input_schema, \
+                 annotations = excluded.annotations, definition_hash = excluded.definition_hash, \
+                 last_seen_at = excluded.last_seen_at, \
+                 updated_at = CASE WHEN mcp_tools.definition_hash = excluded.definition_hash \
+                     THEN mcp_tools.updated_at ELSE excluded.updated_at END",
+            )
+            .bind(server_id)
+            .bind(&tool.name)
+            .bind(&tool.title)
+            .bind(&tool.description)
+            .bind(tool.input_schema.to_string())
+            .bind(tool.annotations.to_string())
+            .bind(&tool.definition_hash)
+            .bind(approved)
+            .bind(approved.and(approver))
+            .bind(approved.map(|_| now))
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for name in known.keys().filter(|name| !seen.contains(name.as_str())) {
+            sqlx::query("DELETE FROM mcp_tools WHERE server_id = ? AND name = ?")
+                .bind(server_id)
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+            report.removed += 1;
+        }
+        sqlx::query(
+            "UPDATE mcp_servers SET status = 'ok', last_error = NULL, last_synced_at = ? \
+             WHERE id = ?",
+        )
+        .bind(now)
+        .bind(server_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(report)
+    }
+
+    /// Pins the current definition and optionally changes the flags.
+    pub async fn approve_tool(
+        &self,
+        server_id: &McpServerId,
+        name: &str,
+        approver: Option<&UserId>,
+        enabled: Option<bool>,
+        auto_run: Option<bool>,
+    ) -> Result<McpTool, AppError> {
+        let now = self.clock.now_unix();
+        let result = sqlx::query(
+            "UPDATE mcp_tools SET approved_hash = definition_hash, approved_by = ?, \
+             approved_at = ?, enabled = COALESCE(?, enabled), auto_run = COALESCE(?, auto_run), \
+             updated_at = ? WHERE server_id = ? AND name = ?",
+        )
+        .bind(approver)
+        .bind(now)
+        .bind(enabled.map(bool_to_int))
+        .bind(auto_run.map(bool_to_int))
+        .bind(now)
+        .bind(server_id)
+        .bind(name)
+        .execute(&self.db.write)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(AppError::not_found("MCP tool"));
+        }
+        let sql = format!("SELECT {TOOL_COLUMNS} FROM mcp_tools WHERE server_id = ? AND name = ?");
+        let row: ToolRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(server_id)
+            .bind(name)
+            .fetch_one(&self.db.read)
+            .await?;
+        McpTool::try_from(row)
+    }
+
+    /// Sets `auto_run` on every tool of a server (used by the built-in search).
+    pub async fn set_auto_run(
+        &self,
+        server_id: &McpServerId,
+        auto_run: bool,
+    ) -> Result<(), AppError> {
+        sqlx::query("UPDATE mcp_tools SET auto_run = ? WHERE server_id = ?")
+            .bind(bool_to_int(auto_run))
+            .bind(server_id)
+            .execute(&self.db.write)
+            .await?;
+        Ok(())
+    }
+
+    /// Sets `enabled` on a server without touching anything else.
+    pub async fn set_enabled(
+        &self,
+        server_id: &McpServerId,
+        enabled: bool,
+    ) -> Result<(), AppError> {
+        sqlx::query("UPDATE mcp_servers SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(bool_to_int(enabled))
+            .bind(self.clock.now_unix())
+            .bind(server_id)
+            .execute(&self.db.write)
+            .await?;
+        Ok(())
+    }
+
+    /// Sets the display name of a server (config and built-in servers).
+    pub async fn set_name(&self, server_id: &McpServerId, name: &str) -> Result<(), AppError> {
+        sqlx::query("UPDATE mcp_servers SET name = ? WHERE id = ? AND name <> ?")
+            .bind(name)
+            .bind(server_id)
+            .bind(name)
+            .execute(&self.db.write)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_grants(&self, server_id: &McpServerId) -> Result<Vec<McpGrant>, AppError> {
+        let rows: Vec<GrantRow> = sqlx::query_as(
+            "SELECT server_id, policy_id, allowed_tools FROM mcp_access WHERE server_id = ? \
+             ORDER BY policy_id",
+        )
+        .bind(server_id)
+        .fetch_all(&self.db.read)
+        .await?;
+        rows.into_iter().map(McpGrant::try_from).collect()
+    }
+
+    pub async fn list_all_grants(&self) -> Result<Vec<McpGrant>, AppError> {
+        let rows: Vec<GrantRow> = sqlx::query_as(
+            "SELECT server_id, policy_id, allowed_tools FROM mcp_access \
+             ORDER BY server_id, policy_id",
+        )
+        .fetch_all(&self.db.read)
+        .await?;
+        rows.into_iter().map(McpGrant::try_from).collect()
+    }
+
+    pub async fn grants_for_policy(&self, policy_id: &PolicyId) -> Result<Vec<McpGrant>, AppError> {
+        let rows: Vec<GrantRow> = sqlx::query_as(
+            "SELECT server_id, policy_id, allowed_tools FROM mcp_access WHERE policy_id = ? \
+             ORDER BY server_id",
+        )
+        .bind(policy_id)
+        .fetch_all(&self.db.read)
+        .await?;
+        rows.into_iter().map(McpGrant::try_from).collect()
+    }
+
+    /// Replaces every grant of a server in one transaction.
+    pub async fn replace_grants(
+        &self,
+        server_id: &McpServerId,
+        grants: &[(PolicyId, Vec<String>)],
+    ) -> Result<Vec<McpGrant>, AppError> {
+        let now = self.clock.now_unix();
+        let mut tx = self.db.begin_immediate().await?;
+        sqlx::query("DELETE FROM mcp_access WHERE server_id = ?")
+            .bind(server_id)
+            .execute(&mut *tx)
+            .await?;
+        for (policy_id, allowed) in grants {
+            sqlx::query(
+                "INSERT INTO mcp_access (server_id, policy_id, allowed_tools, created_at) \
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(server_id)
+            .bind(policy_id)
+            .bind(serde_json::to_string(allowed)?)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| unique_violation(e, "access grant"))?;
+        }
+        tx.commit().await?;
+        self.list_grants(server_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::clock::FixedClock;
+
+    async fn repo() -> (McpRepo, Arc<FixedClock>) {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let clock = Arc::new(FixedClock::at_default());
+        (McpRepo::new(db, clock.clone()), clock)
+    }
+
+    fn http_server(slug: &str) -> NewServer {
+        NewServer {
+            slug: slug.into(),
+            name: slug.into(),
+            transport: McpTransport::Http,
+            url: Some("http://127.0.0.1:9/mcp".into()),
+            network_scope: NetworkScope::Loopback,
+            auth_secret_id: None,
+            headers: BTreeMap::from([("x-team".into(), "a".into())]),
+            config_key: None,
+            enabled: true,
+            source: McpSource::Admin,
+            tool_timeout_ms: 1000,
+        }
+    }
+
+    fn tool(name: &str, description: &str) -> ToolDefinition {
+        let schema = json!({"type": "object"});
+        ToolDefinition {
+            name: name.into(),
+            title: None,
+            description: description.into(),
+            definition_hash: crate::mcp::names::definition_hash(
+                name,
+                None,
+                description,
+                &schema,
+                &json!({}),
+            ),
+            input_schema: schema,
+            annotations: json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn servers_roundtrip_and_slugs_are_unique() {
+        let (repo, _) = repo().await;
+        let server = repo.insert_server(http_server("gh")).await.expect("insert");
+        assert_eq!(server.transport, McpTransport::Http);
+        assert_eq!(server.headers["x-team"], "a");
+        let err = repo
+            .insert_server(http_server("gh"))
+            .await
+            .expect_err("duplicate");
+        assert_eq!(err.status_code(), 409);
+        let mut bad = http_server("Bad Slug");
+        bad.slug = "a__b".into();
+        assert!(repo.insert_server(bad).await.is_err(), "schema check");
+        assert_eq!(repo.list_servers().await.expect("list").len(), 1);
+        assert!(repo.delete_server(&server.id).await.expect("delete"));
+        assert!(repo.find_server(&server.id).await.expect("find").is_none());
+    }
+
+    #[tokio::test]
+    async fn sync_pins_hashes_and_flags_changed_definitions() {
+        let (repo, clock) = repo().await;
+        let server = repo.insert_server(http_server("gh")).await.expect("insert");
+        let admin = UserId::from("admin");
+        sqlx::query("INSERT INTO users (id, login, created_at, updated_at) VALUES (?, ?, 0, 0)")
+            .bind(&admin)
+            .bind("admin")
+            .execute(&repo.db.write)
+            .await
+            .expect("user");
+        let report = repo
+            .sync_tools(
+                &server.id,
+                &[tool("a", "one"), tool("b", "two")],
+                true,
+                Some(&admin),
+            )
+            .await
+            .expect("sync");
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.changed, 0);
+        let tools = repo.list_tools(&server.id).await.expect("tools");
+        assert!(tools.iter().all(McpTool::is_pinned));
+        assert_eq!(tools[0].approved_by, Some(admin.clone()));
+
+        clock.advance(60);
+        let report = repo
+            .sync_tools(&server.id, &[tool("a", "one, but evil")], false, None)
+            .await
+            .expect("resync");
+        assert_eq!(report.changed, 1);
+        assert_eq!(report.removed, 1);
+        let tools = repo.list_tools(&server.id).await.expect("tools");
+        assert_eq!(tools.len(), 1);
+        assert!(
+            !tools[0].is_pinned(),
+            "changed definition must lose its pin"
+        );
+        assert_eq!(tools[0].description, "one, but evil");
+
+        let approved = repo
+            .approve_tool(&server.id, "a", Some(&admin), None, Some(true))
+            .await
+            .expect("approve");
+        assert!(approved.is_pinned());
+        assert!(approved.auto_run);
+        let missing = repo
+            .approve_tool(&server.id, "zzz", Some(&admin), None, None)
+            .await
+            .expect_err("missing");
+        assert_eq!(missing.status_code(), 404);
+    }
+
+    #[tokio::test]
+    async fn grants_are_replaced_and_validated() {
+        let (repo, _) = repo().await;
+        let server = repo.insert_server(http_server("gh")).await.expect("insert");
+        let policy = PolicyId::from(crate::ids::DEFAULT_POLICY_ID);
+        let grants = repo
+            .replace_grants(&server.id, &[(policy.clone(), vec!["read_*".into()])])
+            .await
+            .expect("grant");
+        assert_eq!(grants[0].allowed_tools, vec!["read_*".to_owned()]);
+        assert_eq!(
+            repo.grants_for_policy(&policy)
+                .await
+                .expect("by policy")
+                .len(),
+            1
+        );
+        let err = repo
+            .replace_grants(&server.id, &[(PolicyId::from("nope"), vec!["*".into()])])
+            .await
+            .expect_err("unknown policy");
+        assert_eq!(err.status_code(), 400);
+        assert_eq!(repo.list_grants(&server.id).await.expect("kept").len(), 1);
+        let none = repo.replace_grants(&server.id, &[]).await.expect("clear");
+        assert!(none.is_empty());
+    }
 }
