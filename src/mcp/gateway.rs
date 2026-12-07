@@ -264,10 +264,11 @@ mod tests {
     use super::{allowed_hosts, routes};
     use crate::auth::principal::{KeyScope, Principal};
     use crate::config::Config;
-    use crate::mcp::hub::testing::{Harness, add_upstream, api_key, harness, upstream};
+    use crate::mcp::hub::testing::{Harness, add_upstream, add_user, api_key, harness, upstream};
 
     /// The gateway of a deployment at `https://kigi.example:8443`.
-    fn app(h: &Harness, principal: std::sync::Arc<Principal>) -> Router {
+    async fn app(h: &Harness, principal: std::sync::Arc<Principal>) -> Router {
+        add_user(h).await;
         let mut state = h.state.clone();
         let mut config = Config::clone(&state.config);
         config.server.public_url = Some("https://kigi.example:8443".parse().expect("url"));
@@ -314,7 +315,7 @@ mod tests {
         let h = harness().await;
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
-        let app = app(&h, api_key(&[KeyScope::Mcp], &[&server.id]));
+        let app = app(&h, api_key(&[KeyScope::Mcp], &[&server.id])).await;
 
         let (status, init) = post(
             &app,
@@ -366,7 +367,7 @@ mod tests {
     #[tokio::test]
     async fn keys_without_mcp_scope_get_403() {
         let h = harness().await;
-        let app = app(&h, api_key(&[KeyScope::Inference], &[]));
+        let app = app(&h, api_key(&[KeyScope::Inference], &[])).await;
         let (status, body) = post(
             &app,
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
@@ -379,7 +380,7 @@ mod tests {
     #[tokio::test]
     async fn foreign_origins_and_hosts_are_rejected() {
         let h = harness().await;
-        let app = app(&h, api_key(&[KeyScope::Mcp], &[]));
+        let app = app(&h, api_key(&[KeyScope::Mcp], &[])).await;
         let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
         let host = "kigi.example:8443";
         let (status, body) = send(&app, host, Some("https://evil.example"), list.clone()).await;
@@ -401,6 +402,7 @@ mod tests {
     #[tokio::test]
     async fn wildcard_binds_keep_the_host_check() {
         let h = harness().await;
+        add_user(&h).await;
         let mut state = h.state.clone();
         let mut config = Config::clone(&state.config);
         config.server.listen = "0.0.0.0:8080".parse().expect("addr");

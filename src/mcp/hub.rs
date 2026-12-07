@@ -650,18 +650,25 @@ impl McpHub {
 #[async_trait]
 impl ToolHub for McpHub {
     /// A principal that may not use MCP at all (disabled user, policy without
-    /// MCP, API key without the `mcp` scope) gets an empty list.
+    /// MCP, API key without the `mcp` scope) gets an empty list. Account and
+    /// policy are read again, so a change applies to older principals.
     async fn list_tools(&self, principal: &Principal) -> Result<Vec<ToolDescriptor>, AppError> {
         if access::check_principal(principal).is_err() {
             return Ok(Vec::new());
         }
-        let snapshot = Snapshot::load_permitted(&self.deps.repo(), principal).await?;
+        let Some(principal) = access::current_principal(&self.deps.db, principal).await? else {
+            return Ok(Vec::new());
+        };
+        if access::check_principal(&principal).is_err() {
+            return Ok(Vec::new());
+        }
+        let snapshot = Snapshot::load_permitted(&self.deps.repo(), &principal).await?;
         Ok(snapshot
             .tools
             .iter()
             .filter_map(|(qualified, _)| {
                 let (server, tool) = snapshot.resolve(qualified)?;
-                snapshot.check(principal, server, tool).ok()?;
+                snapshot.check(&principal, server, tool).ok()?;
                 Some(descriptor(server, tool, qualified))
             })
             .collect())
@@ -674,12 +681,22 @@ impl ToolHub for McpHub {
         principal: &Principal,
         invocation: ToolInvocation,
     ) -> Result<ToolOutput, AppError> {
-        if let Err(denial) = access::check_principal(principal) {
-            let details = json!({ "denied": denial.message() });
-            self.audit(principal, &invocation, AuditOutcome::Denied, details)
-                .await;
-            return Err(denial.into_error());
-        }
+        let current = match access::check_principal(principal) {
+            Ok(()) => access::current_principal(&self.deps.db, principal)
+                .await?
+                .ok_or(Denial::UserInactive),
+            Err(denial) => Err(denial),
+        };
+        let principal = match current.and_then(|p| access::check_principal(&p).map(|()| p)) {
+            Ok(current) => current,
+            Err(denial) => {
+                let details = json!({ "denied": denial.message() });
+                self.audit(principal, &invocation, AuditOutcome::Denied, details)
+                    .await;
+                return Err(denial.into_error());
+            }
+        };
+        let principal = &principal;
         let snapshot = Snapshot::load(&self.deps.repo(), principal).await?;
         let Some((server, tool)) = snapshot.resolve(&invocation.qualified_name) else {
             let details = json!({ "denied": "unknown tool" });
@@ -1160,6 +1177,18 @@ pub(crate) mod testing {
         }
     }
 
+    /// Stores the user behind the test principals (`user-1`, default policy):
+    /// the hub reads account and policy again on every list and call.
+    pub(crate) async fn add_user(harness: &Harness) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO users (id, login, created_at, updated_at) \
+             VALUES ('user-1', 'alice', 0, 0)",
+        )
+        .execute(&harness.state.db.write)
+        .await
+        .expect("user");
+    }
+
     /// Registers `upstream` as an enabled HTTP server, syncs (approving) and
     /// grants the default policy every tool.
     pub(crate) async fn add_upstream(harness: &Harness, upstream: &Upstream) -> McpServer {
@@ -1202,12 +1231,18 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::testing::{add_upstream, api_key, harness, has_session, session, upstream};
+    use super::testing::{Harness, add_upstream, add_user, api_key, has_session, session, upstream};
     use super::*;
     use crate::auth::principal::{KeyScope, UserRole};
     use crate::ids::{PolicyId, RequestId};
     use crate::mcp::search::SearchProviderKind;
     use crate::state::AuditQuery;
+
+    async fn ready() -> Harness {
+        let h = super::testing::harness().await;
+        add_user(&h).await;
+        h
+    }
 
     fn invocation(name: &str, arguments: Value) -> ToolInvocation {
         ToolInvocation {
@@ -1229,7 +1264,7 @@ mod tests {
         }
     }
 
-    async fn current_hash(h: &super::testing::Harness, server: &McpServer) -> String {
+    async fn current_hash(h: &Harness, server: &McpServer) -> String {
         h.repo().list_tools(&server.id).await.expect("tools")[0]
             .definition_hash
             .clone()
@@ -1237,7 +1272,7 @@ mod tests {
 
     #[tokio::test]
     async fn approved_tools_are_listed_and_called() {
-        let h = harness().await;
+        let h = ready().await;
         let up = upstream().await;
         add_upstream(&h, &up).await;
         let user = session(UserRole::User);
@@ -1269,7 +1304,7 @@ mod tests {
 
     #[tokio::test]
     async fn rug_pull_blocks_the_tool_until_reapproved() {
-        let h = harness().await;
+        let h = ready().await;
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
         let user = session(UserRole::User);
@@ -1304,7 +1339,7 @@ mod tests {
 
     #[tokio::test]
     async fn calls_run_only_the_authorized_definition() {
-        let h = harness().await;
+        let h = ready().await;
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
         let user = session(UserRole::User);
@@ -1355,7 +1390,7 @@ mod tests {
 
     #[tokio::test]
     async fn unattended_calls_need_auto_run_at_dispatch() {
-        let h = harness().await;
+        let h = ready().await;
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
         let user = session(UserRole::User);
@@ -1388,8 +1423,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn policy_changes_apply_to_older_principals() {
+        let h = ready().await;
+        let up = upstream().await;
+        add_upstream(&h, &up).await;
+        let user = session(UserRole::User);
+        let call = || invocation("up__echo", json!({"text": "x"}));
+        h.hub.call_tool(&user, call()).await.expect("allowed");
+        let db = &h.state.db.write;
+        let run = |sql: &'static str| async move {
+            sqlx::query(sql).execute(db).await.expect(sql);
+        };
+        let blocked = |what: &'static str| {
+            let (hub, user) = (h.hub.clone(), user.clone());
+            async move {
+                assert!(
+                    hub.list_tools(&user).await.expect("list").is_empty(),
+                    "{what}"
+                );
+                let err = hub.call_tool(&user, call()).await.expect_err(what);
+                assert_eq!(err.status_code(), 403, "{what}");
+            }
+        };
+
+        run("UPDATE policies SET mcp_enabled = 0 WHERE id = 'policy_default'").await;
+        blocked("policy without MCP").await;
+        run("UPDATE policies SET mcp_enabled = 1 WHERE id = 'policy_default'").await;
+        run(
+            "INSERT INTO policies (id, name, model_patterns, created_at, updated_at) \
+             VALUES ('other', 'other', '[]', 0, 0)",
+        )
+        .await;
+        run("UPDATE users SET policy_id = 'other' WHERE id = 'user-1'").await;
+        blocked("policy without a grant").await;
+        run("UPDATE users SET policy_id = NULL, status = 'disabled' WHERE id = 'user-1'").await;
+        blocked("disabled account").await;
+        run("UPDATE users SET status = 'active' WHERE id = 'user-1'").await;
+        h.hub.call_tool(&user, call()).await.expect("allowed again");
+        h.hub.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn evicting_a_server_closes_its_session() {
-        let h = harness().await;
+        let h = ready().await;
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
         let user = session(UserRole::User);
@@ -1426,7 +1502,7 @@ mod tests {
 
     #[tokio::test]
     async fn keys_scopes_servers_and_tool_patterns_are_enforced() {
-        let h = harness().await;
+        let h = ready().await;
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
         let call = || invocation("up__echo", json!({}));
@@ -1466,7 +1542,7 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable_servers_fail_as_tool_errors_with_backoff() {
-        let h = harness().await;
+        let h = ready().await;
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1524,7 +1600,7 @@ mod tests {
 
     #[tokio::test]
     async fn builtin_search_runs_through_the_hub() {
-        let h = harness().await;
+        let h = ready().await;
         let searx = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/search"))

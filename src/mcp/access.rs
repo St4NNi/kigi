@@ -1,8 +1,11 @@
 //! Policy and API key access checks plus definition hash pinning.
 //! Owned by the MCP hub, gateway and web search workstream.
 
+use std::sync::Arc;
+
 use crate::auth::principal::{KeyScope, Principal, UserStatus, matches_model_pattern};
 use crate::db::mcp::{McpGrant, McpServer, McpTool};
+use crate::db::{Db, users};
 use crate::error::AppError;
 
 /// Why a tool is not usable.
@@ -45,6 +48,24 @@ pub fn tool_allowed(patterns: &[String], tool: &str) -> bool {
     patterns
         .iter()
         .any(|pattern| matches_model_pattern(pattern, tool))
+}
+
+/// The principal with account status, role and policy read again, so a change
+/// applies to requests authenticated before it. `None` once the user is gone.
+pub async fn current_principal(
+    db: &Db,
+    principal: &Principal,
+) -> Result<Option<Principal>, AppError> {
+    let Some(user) = users::get(db, &principal.user_id).await? else {
+        return Ok(None);
+    };
+    let policy = users::load_policy(db, user.policy_id.as_ref()).await?;
+    Ok(Some(Principal {
+        status: user.status(),
+        role: user.role(),
+        policy: Arc::new(policy),
+        ..principal.clone()
+    }))
 }
 
 /// Checks that do not depend on a server: active user, policy and key scope.
