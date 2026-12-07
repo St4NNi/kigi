@@ -709,3 +709,363 @@ fn decode_model(entry: &Value) -> Option<DiscoveredModel> {
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::{ReasoningConfig, ReasoningMode, ToolCall, ToolDefinition};
+
+    const FIELDS: &[&str] = &["reasoning_content", "reasoning"];
+
+    fn options(extra: &[String]) -> EncodeOptions<'_> {
+        EncodeOptions {
+            include_usage: true,
+            max_tokens_field: "max_tokens",
+            extra_params: extra,
+        }
+    }
+
+    fn decode_all(chunks: &[&str]) -> Vec<ChatEvent> {
+        let mut decoder = StreamDecoder::new(FIELDS, "fallback", "m");
+        let mut events = Vec::new();
+        for chunk in chunks {
+            events.extend(decoder.decode_chat_sse_chunk(chunk).expect("chunk"));
+        }
+        events.extend(decoder.finish());
+        events
+    }
+
+    #[test]
+    fn model_names_are_validated() {
+        for ok in ["gpt-4o", "meta-llama/Llama-3.1-8B", "qwen3:8b", "a@b.c_d"] {
+            assert!(validate_model_name(ok).is_ok(), "{ok}");
+        }
+        let long = "x".repeat(129);
+        for bad in ["", "a b", "a?b", "a#b", "a%2F", "a\\b", long.as_str()] {
+            assert!(validate_model_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn passthrough_strips_unknown_fields_and_forces_streaming() {
+        let origin = json!({
+            "model": "client-name", "messages": [{"role": "user", "content": "hi"}],
+            "stream": false, "service_tier": "flex", "store": true, "n": 3, "speed": "fast",
+            "top_k": 5, "temperature": 0.2, "stream_options": {"include_obfuscation": false},
+        });
+        let extra = vec!["top_k".to_owned()];
+        let body = passthrough_chat_body(&origin, "up-model", &options(&extra)).expect("body");
+        assert_eq!(body["model"], "up-model");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert_eq!(body["stream_options"]["include_obfuscation"], false);
+        assert_eq!(body["top_k"], 5);
+        assert_eq!(body["temperature"], 0.2);
+        for dropped in ["service_tier", "store", "n", "speed"] {
+            assert!(body.get(dropped).is_none(), "{dropped}");
+        }
+        let no_usage = EncodeOptions {
+            include_usage: false,
+            ..options(&[])
+        };
+        let body = passthrough_chat_body(&origin, "m", &no_usage).expect("body");
+        assert!(body.get("stream_options").is_none() && body.get("top_k").is_none());
+        assert!(passthrough_chat_body(&json!([1]), "m", &no_usage).is_err());
+    }
+
+    #[test]
+    fn chat_request_encodes_roles_tools_and_images() {
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.tool_calls = vec![ToolCall {
+            id: "call_1".into(),
+            name: "lookup".into(),
+            arguments: "{\"q\":1}".into(),
+        }];
+        let request = ChatRequest {
+            messages: vec![
+                Message::text(Role::Developer, "be brief"),
+                Message::new(
+                    Role::User,
+                    vec![
+                        ContentPart::text("what is this"),
+                        ContentPart::Image {
+                            source: ImageSource::Base64 {
+                                media_type: "image/png".into(),
+                                data: "AAAA".into(),
+                            },
+                            detail: Some("low".into()),
+                        },
+                    ],
+                ),
+                assistant,
+                Message::tool_result("call_1", "42", false),
+            ],
+            max_tokens: Some(64),
+            stop: vec!["END".into()],
+            tools: vec![ToolDefinition {
+                name: "lookup".into(),
+                description: Some("find".into()),
+                parameters: json!({"type": "object"}),
+                strict: None,
+            }],
+            tool_choice: Some(ToolChoice::Tool {
+                name: "lookup".into(),
+            }),
+            parallel_tool_calls: Some(false),
+            response_format: Some(ResponseFormat::JsonObject),
+            reasoning: Some(ReasoningConfig {
+                mode: ReasoningMode::Enabled,
+                budget_tokens: None,
+                effort: Some("low".into()),
+            }),
+            extra: Map::from_iter([
+                ("top_k".to_owned(), json!(3)),
+                ("model".to_owned(), json!("evil")),
+                ("service_tier".to_owned(), json!("x")),
+            ]),
+            ..ChatRequest::default()
+        };
+        let extra = vec!["top_k".to_owned(), "model".to_owned()];
+        let opts = EncodeOptions {
+            max_tokens_field: "max_completion_tokens",
+            ..options(&extra)
+        };
+        let body = encode_chat_request(&request, "gpt-x", &opts);
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(
+            messages[0],
+            json!({"role": "system", "content": "be brief"})
+        );
+        assert_eq!(
+            messages[1]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+        assert_eq!(messages[1]["content"][1]["image_url"]["detail"], "low");
+        assert_eq!(messages[2]["content"], Value::Null);
+        assert_eq!(
+            messages[2]["tool_calls"][0]["function"]["arguments"],
+            "{\"q\":1}"
+        );
+        assert_eq!(
+            messages[3],
+            json!({"role": "tool", "content": "42", "tool_call_id": "call_1"})
+        );
+        assert_eq!(body["max_completion_tokens"], 64);
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["tool_choice"]["function"]["name"], "lookup");
+        assert_eq!(body["parallel_tool_calls"], false);
+        assert_eq!(body["response_format"]["type"], "json_object");
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(
+            (&body["model"], &body["top_k"]),
+            (&json!("gpt-x"), &json!(3))
+        );
+        assert!(body.get("service_tier").is_none());
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+    }
+
+    #[test]
+    fn completion_and_embedding_requests() {
+        let request = CompleteRequest {
+            prompt: "Once".into(),
+            max_tokens: Some(5),
+            echo: true,
+            ..CompleteRequest::default()
+        };
+        let body = encode_complete_request(&request, "m", &options(&[]));
+        assert_eq!(
+            (&body["prompt"], &body["max_tokens"]),
+            (&json!("Once"), &json!(5))
+        );
+        assert_eq!(
+            (&body["echo"], &body["stream"]),
+            (&json!(true), &json!(true))
+        );
+
+        let embed = EmbedRequest {
+            input: vec![crate::llm::EmbedInput::Text("a".into())],
+            dimensions: Some(8),
+            ..EmbedRequest::default()
+        };
+        let body = encode_embed_request(&embed, "e");
+        assert_eq!(
+            body,
+            json!({"model": "e", "input": ["a"], "encoding_format": "float", "dimensions": 8})
+        );
+    }
+
+    #[test]
+    fn stream_decodes_text_reasoning_and_holds_finish_after_usage() {
+        let events = decode_all(&[
+            r#"{"id":"c1","model":"m1","created":7,"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"think"}}]}"#,
+            r#"{"id":"c1","choices":[{"index":0,"delta":{"reasoning":"more"}}]}"#,
+            r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}],"usage":null}"#,
+            r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+            r#"{"id":"c1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":80},"completion_tokens_details":{"reasoning_tokens":5}}}"#,
+        ]);
+        let usage = Usage {
+            input_tokens: 20,
+            output_tokens: 20,
+            cache_read_input_tokens: 80,
+            cache_creation_input_tokens: 0,
+            reasoning_tokens: 5,
+        };
+        assert_eq!(
+            events,
+            vec![
+                ChatEvent::Start {
+                    id: "c1".into(),
+                    model: "m1".into(),
+                    created: Some(7)
+                },
+                ChatEvent::ReasoningDelta {
+                    text: "think".into()
+                },
+                ChatEvent::ReasoningDelta {
+                    text: "more".into()
+                },
+                ChatEvent::TextDelta { text: "Hi".into() },
+                ChatEvent::Usage(usage),
+                ChatEvent::Finish {
+                    reason: FinishReason::Length
+                },
+            ]
+        );
+        assert_eq!(usage.total_input_tokens(), 100);
+    }
+
+    #[test]
+    fn tool_calls_get_stable_indices() {
+        let events = decode_all(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"f","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"x\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"arguments":"1}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"g","arguments":{"y":2}}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ]);
+        let starts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::ToolCallStart { index, id, name } => {
+                    Some((*index, id.as_str(), name.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, vec![(0, "a", "f"), (1, "b", "g")]);
+        let args: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::ToolCallDelta { index, arguments } => Some((*index, arguments.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(args, vec![(0, "{\"x\":"), (0, "1}"), (1, "{\"y\":2}")]);
+        assert_eq!(
+            events.last(),
+            Some(&ChatEvent::Finish {
+                reason: FinishReason::ToolCalls
+            })
+        );
+    }
+
+    #[test]
+    fn completion_chunks_and_stream_errors() {
+        let mut decoder = StreamDecoder::new(FIELDS, "id0", "m0");
+        let events = decoder
+            .decode_completion_sse_chunk(
+                r#"{"choices":[{"index":0,"text":"abc","finish_reason":"stop"}]}"#,
+            )
+            .expect("chunk");
+        assert_eq!(
+            events[0],
+            ChatEvent::Start {
+                id: "id0".into(),
+                model: "m0".into(),
+                created: None
+            }
+        );
+        assert_eq!(events[1], ChatEvent::TextDelta { text: "abc".into() });
+        assert!(decoder.saw_finish());
+        let err = decoder
+            .decode_chat_sse_chunk(r#"{"error":{"code":429,"message":"slow down"}}"#)
+            .expect_err("error chunk");
+        assert!(matches!(err, ProviderError::RateLimited { .. }), "{err:?}");
+        assert!(matches!(
+            decoder.decode_chat_sse_chunk("{nope"),
+            Err(ProviderError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn errors_are_classified_without_echoing_auth_bodies() {
+        let auth = decode_error(
+            401,
+            r#"{"error":{"message":"Incorrect API key sk-abc"}}"#,
+            None,
+        );
+        assert_eq!(auth, ProviderError::Auth("HTTP 401".into()));
+        let ctx = decode_error(
+            400,
+            r#"{"error":{"code":"context_length_exceeded","message":"too long"}}"#,
+            None,
+        );
+        assert!(matches!(ctx, ProviderError::ContextLength(_)));
+        let missing = decode_error(404, r#"{"error":"model \"x\" not found"}"#, None);
+        assert!(matches!(missing, ProviderError::ModelNotFound(_)));
+        let rate = decode_error(429, "{}", Some(7));
+        assert_eq!(rate.retry_after_secs(), Some(7));
+        let html = decode_error(502, "<html>secret page</html>", None);
+        assert_eq!(
+            html,
+            ProviderError::Http {
+                status: 502,
+                message: "HTTP 502".into()
+            }
+        );
+        let long = decode_error(
+            400,
+            &json!({"error": {"message": "x".repeat(5000)}}).to_string(),
+            None,
+        );
+        assert!(matches!(long, ProviderError::InvalidRequest(m) if m.len() == MAX_MESSAGE_CHARS));
+    }
+
+    #[test]
+    fn decodes_model_lists_and_embeddings() {
+        let body = json!({"object": "list", "data": [
+            {"id": "llama", "owned_by": "llamacpp", "meta": {"n_ctx_train": 8192}},
+            {"id": "qwen", "max_model_len": 32768},
+            {"id": "or/x", "name": "X", "context_length": 1000, "supported_parameters": ["tools", "reasoning"],
+             "architecture": {"input_modalities": ["text", "image"]}, "top_provider": {"max_completion_tokens": 50}},
+            {"id": "nomic-embed-text"},
+            {"object": "model"}
+        ]});
+        let models = decode_models_list(body.to_string().as_bytes()).expect("models");
+        assert_eq!(models.len(), 4);
+        assert_eq!(models[0].context_window, Some(8192));
+        assert_eq!(models[1].context_window, Some(32768));
+        assert_eq!(
+            models[2].capabilities,
+            vec![
+                ModelCapability::Tools,
+                ModelCapability::Reasoning,
+                ModelCapability::Vision
+            ]
+        );
+        assert_eq!(
+            (
+                models[2].max_output_tokens,
+                models[2].display_name.as_deref()
+            ),
+            (Some(50), Some("X"))
+        );
+        assert_eq!(models[3].kind, ModelKind::Embedding);
+        assert!(decode_models_list(b"{}").is_err());
+
+        let body = br#"{"model":"e","data":[{"index":1,"embedding":[0.5]},{"index":0,"embedding":[1.0,2.0]}],"usage":{"prompt_tokens":4,"total_tokens":4}}"#;
+        let response = decode_embed_response(body, "fallback").expect("embed");
+        assert_eq!(response.model, "e");
+        assert_eq!(response.data[0].vector, vec![1.0, 2.0]);
+        assert_eq!(response.usage.input_tokens, 4);
+    }
+}
