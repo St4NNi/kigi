@@ -395,3 +395,418 @@ impl RouterCatalog {
         Ok(())
     }
 }
+
+/// Scripted providers and a catalog harness for router and API tests.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::collections::{HashMap, VecDeque};
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use futures::stream;
+
+    use super::{ProviderBuilder, RouterCatalog, lock};
+    use crate::auth::principal::{AuthVia, PolicySnapshot, Principal, UserRole, UserStatus};
+    use crate::clock::{Clock, FixedClock};
+    use crate::config::{Config, ProviderKind};
+    use crate::crypto::{KeyRing, MasterKey, PasswordHasher, Sealer};
+    use crate::db::backends::{self, BackendRecord};
+    use crate::db::models::{self, ModelRecord, ModelSource, RouteRecord};
+    use crate::db::{Db, DbAuditSink, DbPqSecurity, DbSecretStore};
+    use crate::error::AppError;
+    use crate::ids::{PolicyId, UserId};
+    use crate::llm::{
+        ChatEvent, ChatRequest, ChatStream, CompleteRequest, Dialect, DiscoveredModel,
+        EmbedRequest, EmbedResponse, LoadedModelInfo, ModelKind, ProviderError, StreamFrame, Usage,
+    };
+    use crate::net::{HttpClientFactory, NetGuard, NetworkScope};
+    use crate::providers::{
+        BackendSnapshot, ChatCall, CompleteCall, EmbedCall, LlmProvider, ProviderFactory,
+    };
+    use crate::state::{
+        AdmissionPermit, AppState, Inference, InferenceContext, InferenceStream, QuotaGate,
+        ReservationRequest, TokenCount, ToolDescriptor, ToolHub, ToolInvocation, ToolOutput,
+        UsageGuard,
+    };
+
+    pub const T0: i64 = 1_767_225_600;
+
+    /// Scripted behavior of the fake provider for one backend name.
+    pub struct Behavior {
+        pub dialect: Mutex<Dialect>,
+        failures: Mutex<VecDeque<ProviderError>>,
+        calls: AtomicU32,
+        pub passthrough: Mutex<Vec<bool>>,
+        pub models: Mutex<Vec<DiscoveredModel>>,
+        pub loaded: Mutex<Vec<LoadedModelInfo>>,
+        pub down: AtomicBool,
+    }
+
+    impl Default for Behavior {
+        fn default() -> Self {
+            Self {
+                dialect: Mutex::new(Dialect::OpenAi),
+                failures: Mutex::new(VecDeque::new()),
+                calls: AtomicU32::new(0),
+                passthrough: Mutex::new(Vec::new()),
+                models: Mutex::new(Vec::new()),
+                loaded: Mutex::new(Vec::new()),
+                down: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Behavior {
+        /// The next call fails with `err` (calls succeed once the queue is empty).
+        pub fn fail_next(&self, err: ProviderError) {
+            lock(&self.failures).push_back(err);
+        }
+
+        pub fn calls(&self) -> u32 {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        /// The backend lists `names` and has `loaded` in memory.
+        pub fn serve(&self, names: &[&str], loaded: &[&str]) {
+            *lock(&self.models) = names
+                .iter()
+                .map(|name| DiscoveredModel {
+                    id: (*name).to_owned(),
+                    display_name: None,
+                    kind: ModelKind::Chat,
+                    capabilities: Vec::new(),
+                    context_window: None,
+                    max_output_tokens: None,
+                    owned_by: None,
+                })
+                .collect();
+            *lock(&self.loaded) = loaded
+                .iter()
+                .map(|name| LoadedModelInfo {
+                    id: (*name).to_owned(),
+                    size_vram_bytes: Some(1),
+                    context_length: None,
+                    expires_at: None,
+                })
+                .collect();
+        }
+
+        fn next(&self) -> Result<(), ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            lock(&self.failures).pop_front().map_or(Ok(()), Err)
+        }
+
+        fn reachable(&self) -> Result<(), ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.down.load(Ordering::SeqCst) {
+                return Err(ProviderError::Connect("connection refused".into()));
+            }
+            Ok(())
+        }
+    }
+
+    pub struct FakeProvider {
+        backend: BackendSnapshot,
+        behavior: Arc<Behavior>,
+    }
+
+    fn text_stream() -> ChatStream {
+        let frame = StreamFrame::event(ChatEvent::TextDelta { text: "hi".into() });
+        Box::pin(stream::iter(vec![Ok(frame)]))
+    }
+
+    #[async_trait]
+    impl LlmProvider for FakeProvider {
+        fn kind(&self) -> ProviderKind {
+            self.backend.kind
+        }
+
+        fn dialect(&self) -> Dialect {
+            *lock(&self.behavior.dialect)
+        }
+
+        fn backend(&self) -> &BackendSnapshot {
+            &self.backend
+        }
+
+        async fn chat(&self, call: ChatCall) -> Result<ChatStream, ProviderError> {
+            lock(&self.behavior.passthrough).push(call.passthrough);
+            self.behavior.next()?;
+            Ok(text_stream())
+        }
+
+        async fn complete(&self, call: CompleteCall) -> Result<ChatStream, ProviderError> {
+            lock(&self.behavior.passthrough).push(call.passthrough);
+            self.behavior.next()?;
+            Ok(text_stream())
+        }
+
+        async fn embed(&self, call: EmbedCall) -> Result<EmbedResponse, ProviderError> {
+            self.behavior.next()?;
+            Ok(EmbedResponse {
+                model: call.upstream_model,
+                data: Vec::new(),
+                usage: Usage::default(),
+            })
+        }
+
+        async fn count_tokens(&self, _: ChatCall) -> Result<Option<u64>, ProviderError> {
+            self.behavior.next()?;
+            Ok(Some(42))
+        }
+
+        async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
+            self.behavior.reachable()?;
+            Ok(lock(&self.behavior.models).clone())
+        }
+
+        async fn loaded_models(&self) -> Result<Vec<LoadedModelInfo>, ProviderError> {
+            Ok(lock(&self.behavior.loaded).clone())
+        }
+
+        async fn health(&self) -> Result<(), ProviderError> {
+            self.behavior.reachable()
+        }
+    }
+
+    /// Builds fake providers; behavior is shared per backend name.
+    #[derive(Default)]
+    pub struct FakeBuilder {
+        behaviors: Mutex<HashMap<String, Arc<Behavior>>>,
+    }
+
+    impl FakeBuilder {
+        pub fn behavior(&self, backend_name: &str) -> Arc<Behavior> {
+            lock(&self.behaviors)
+                .entry(backend_name.to_owned())
+                .or_default()
+                .clone()
+        }
+    }
+
+    impl ProviderBuilder for FakeBuilder {
+        fn build(&self, backend: BackendSnapshot) -> Result<Arc<dyn LlmProvider>, ProviderError> {
+            let behavior = self.behavior(&backend.name);
+            Ok(Arc::new(FakeProvider { backend, behavior }))
+        }
+    }
+
+    pub fn principal(role: UserRole, patterns: &[&str]) -> Arc<Principal> {
+        Arc::new(Principal {
+            user_id: UserId::from("user-1"),
+            login: "alice".into(),
+            display_name: "Alice".into(),
+            role,
+            status: UserStatus::Active,
+            policy: Arc::new(PolicySnapshot {
+                id: PolicyId::from(crate::ids::DEFAULT_POLICY_ID),
+                name: "default".into(),
+                model_patterns: patterns.iter().map(|p| (*p).to_owned()).collect(),
+                max_api_keys: 10,
+                api_key_max_ttl_secs: None,
+                rpm_limit: None,
+                tpm_limit: None,
+                max_concurrency: None,
+                max_output_tokens: None,
+                daily_budget_nusd: None,
+                monthly_budget_nusd: None,
+                mcp_enabled: true,
+            }),
+            via: AuthVia::Session {
+                session_hash: [1u8; 32],
+                csrf_token: "csrf".into(),
+            },
+        })
+    }
+
+    pub struct Harness {
+        pub db: Db,
+        pub clock: Arc<FixedClock>,
+        pub keys: Arc<KeyRing>,
+        pub secrets: Arc<DbSecretStore>,
+        pub http: HttpClientFactory,
+        pub builder: Arc<FakeBuilder>,
+        pub router: Arc<RouterCatalog>,
+    }
+
+    impl Harness {
+        pub async fn new() -> Self {
+            let config = Config::default();
+            let db = Db::in_memory_for_tests().await.expect("db");
+            let clock = Arc::new(FixedClock::new(T0));
+            let dyn_clock: Arc<dyn Clock> = clock.clone();
+            let keys = Arc::new(MasterKey::from_bytes([9u8; 32]).key_ring().expect("keys"));
+            let secrets = Arc::new(
+                DbSecretStore::open(db.clone(), &keys, &config.crypto, dyn_clock.clone())
+                    .await
+                    .expect("secrets"),
+            );
+            let tls = crate::crypto::pq::build_pq_client_tls_config_with_roots(
+                &config.tls,
+                rustls::RootCertStore::empty(),
+            )
+            .expect("tls");
+            let guard = Arc::new(NetGuard::new(vec![config.server.listen]));
+            let http = HttpClientFactory::new(guard, Arc::new(tls));
+            let builder = Arc::new(FakeBuilder::default());
+            let router = RouterCatalog::new(
+                db.clone(),
+                dyn_clock,
+                secrets.clone(),
+                builder.clone(),
+                config.inference.clone(),
+            )
+            .with_seed(11);
+            Self {
+                db,
+                clock,
+                keys,
+                secrets,
+                http,
+                builder,
+                router: Arc::new(router),
+            }
+        }
+
+        /// Inserts an OpenAI-compatible backend; public ones are cloud backends.
+        pub async fn backend(&self, name: &str, scope: NetworkScope) -> BackendRecord {
+            let url = match scope {
+                NetworkScope::Public => format!("https://{name}.example.com/v1"),
+                _ => "http://127.0.0.1:11434/v1".to_owned(),
+            };
+            let record = BackendRecord::new(name, ProviderKind::OpenaiCompat, url, scope, T0);
+            backends::insert(&self.db, &record).await.expect("backend");
+            record
+        }
+
+        pub async fn model(&self, name: &str, kind: ModelKind) -> ModelRecord {
+            let record = ModelRecord::new(name, kind, ModelSource::Admin, T0);
+            models::insert_model(&self.db, &record)
+                .await
+                .expect("model");
+            record
+        }
+
+        pub async fn route(&self, model: &ModelRecord, backend: &BackendRecord) -> RouteRecord {
+            let route = RouteRecord::new(model.id.clone(), backend, &model.name, T0);
+            models::insert_route(&self.db, &route).await.expect("route");
+            route
+        }
+
+        pub async fn reload(&self) {
+            self.router.reload_snapshot().await.expect("reload");
+        }
+
+        /// A full application state around this harness's router.
+        pub async fn app_state(&self) -> AppState {
+            let config = Config::default();
+            let clock: Arc<dyn Clock> = self.clock.clone();
+            let audit = Arc::new(
+                DbAuditSink::open(self.db.clone(), &self.keys, &config.crypto, clock.clone())
+                    .await
+                    .expect("audit"),
+            );
+            let pq = Arc::new(DbPqSecurity::new(
+                self.secrets.clone(),
+                audit.clone(),
+                config.tls.clone(),
+            ));
+            AppState {
+                config: Arc::new(config),
+                clock,
+                db: self.db.clone(),
+                cookie_sealer: Sealer::new(self.keys.oidc_cookie.expose()),
+                keys: self.keys.clone(),
+                passwords: PasswordHasher::with_params(1024, 1, 1).expect("hasher"),
+                providers: ProviderFactory::new(self.http.clone()),
+                http: self.http.clone(),
+                secrets: self.secrets.clone(),
+                audit,
+                pq,
+                catalog: self.router.clone(),
+                quota: Arc::new(Unused),
+                inference: Arc::new(Unused),
+                tools: Arc::new(Unused),
+                started_at: T0,
+            }
+        }
+    }
+
+    /// Quota, inference and tool services that routing tests never call.
+    pub struct Unused;
+
+    fn unused() -> AppError {
+        AppError::Unavailable("not used by routing tests".into())
+    }
+
+    #[async_trait]
+    impl QuotaGate for Unused {
+        async fn admit(
+            &self,
+            _: &Principal,
+            _: Option<IpAddr>,
+        ) -> Result<AdmissionPermit, AppError> {
+            Err(unused())
+        }
+
+        async fn check_ip(&self, _: IpAddr) -> Result<(), AppError> {
+            Err(unused())
+        }
+
+        async fn reserve(&self, _: ReservationRequest) -> Result<Box<dyn UsageGuard>, AppError> {
+            Err(unused())
+        }
+    }
+
+    #[async_trait]
+    impl Inference for Unused {
+        async fn chat(
+            &self,
+            _: InferenceContext,
+            _: ChatRequest,
+        ) -> Result<InferenceStream, AppError> {
+            Err(unused())
+        }
+
+        async fn complete(
+            &self,
+            _: InferenceContext,
+            _: CompleteRequest,
+        ) -> Result<InferenceStream, AppError> {
+            Err(unused())
+        }
+
+        async fn embed(
+            &self,
+            _: InferenceContext,
+            _: EmbedRequest,
+        ) -> Result<EmbedResponse, AppError> {
+            Err(unused())
+        }
+
+        async fn count_tokens(
+            &self,
+            _: InferenceContext,
+            _: ChatRequest,
+        ) -> Result<TokenCount, AppError> {
+            Err(unused())
+        }
+    }
+
+    #[async_trait]
+    impl ToolHub for Unused {
+        async fn list_tools(&self, _: &Principal) -> Result<Vec<ToolDescriptor>, AppError> {
+            Err(unused())
+        }
+
+        async fn call_tool(
+            &self,
+            _: &Principal,
+            _: ToolInvocation,
+        ) -> Result<ToolOutput, AppError> {
+            Err(unused())
+        }
+    }
+}
