@@ -212,20 +212,33 @@ fn check_key_file(meta: &std::fs::Metadata, file: &Path) -> Result<(), CryptoErr
                 file.display()
             )));
         }
-        if let Some(uid) = effective_uid()
-            && meta.uid() != uid
-        {
-            return Err(CryptoError::MasterKey(format!(
-                "{} is owned by uid {}, but Kigi runs as uid {uid}",
-                file.display(),
-                meta.uid()
-            )));
-        }
+        check_owner(meta.uid(), effective_uid(), file)?;
     }
     Ok(())
 }
 
-/// The effective user ID from `/proc/self/status`, where available.
+/// The key file must belong to the effective user. Without a known effective
+/// user ID the check fails closed.
+#[cfg(unix)]
+fn check_owner(owner: u32, effective: Option<u32>, file: &Path) -> Result<(), CryptoError> {
+    let uid = effective.ok_or_else(|| {
+        CryptoError::MasterKey(format!(
+            "cannot determine the effective user ID to check the owner of {}; \
+             set {MASTER_KEY_ENV} instead of using a key file",
+            file.display()
+        ))
+    })?;
+    if owner != uid {
+        return Err(CryptoError::MasterKey(format!(
+            "{} is owned by uid {owner}, but Kigi runs as uid {uid}",
+            file.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The effective user ID from `/proc/self/status`. Systems without that file
+/// return `None`, so key files are refused there.
 #[cfg(unix)]
 fn effective_uid() -> Option<u32> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -325,6 +338,18 @@ mod tests {
         let status = "Name:\tkigi\nUid:\t1000\t1001\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
         assert_eq!(parse_effective_uid(status), Some(1001));
         assert_eq!(parse_effective_uid("Name:\tkigi\n"), None);
+        assert_eq!(parse_effective_uid("Uid:\t1000\tnobody\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unknown_effective_uid_fails_closed() {
+        let file = Path::new("/srv/kigi/master.key");
+        let err = check_owner(1000, None, file).expect_err("unknown uid");
+        assert!(err.to_string().contains(MASTER_KEY_ENV), "{err}");
+        let err = check_owner(1000, Some(1001), file).expect_err("foreign owner");
+        assert!(err.to_string().contains("owned by uid 1000"), "{err}");
+        check_owner(1000, Some(1000), file).expect("own file");
     }
 
     #[test]
