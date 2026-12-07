@@ -12,6 +12,7 @@ use crate::api::dto::quota::{
     CreatePolicyRequest, PoliciesResponse, PolicyResponse, UpdatePolicyRequest,
 };
 use crate::api::{ApiError, RequestContext, RequireAdmin};
+use crate::auth::apikey;
 use crate::auth::principal::Principal;
 use crate::db::policies;
 use crate::error::AppError;
@@ -83,6 +84,7 @@ async fn update(
     let details = json!({ "changes": &body });
     let now = state.clock.now_unix();
     let policy = policies::update(&state.db, now, &id, |fields| body.apply(fields)).await?;
+    apikey::invalidate_all();
     audit(&state, &admin, ctx, "policy.update", &policy.id, details).await;
     Ok(Json(PolicyResponse { policy }))
 }
@@ -94,6 +96,7 @@ async fn remove(
     Path(id): Path<PolicyId>,
 ) -> Result<StatusCode, ApiError> {
     policies::delete(&state.db, &id).await?;
+    apikey::invalidate_all();
     audit(&state, &admin, ctx, "policy.delete", &id, json!({})).await;
     Ok(StatusCode::NO_CONTENT)
 }

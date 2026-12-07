@@ -142,6 +142,11 @@ pub async fn invalidate_key(digest: &[u8; 32]) {
     CACHE.invalidate(digest).await;
 }
 
+/// Drops every cached key (a policy edit can affect many users at once).
+pub fn invalidate_all() {
+    CACHE.invalidate_all();
+}
+
 /// Drops cached keys by raw digest bytes (for example from a deleted user).
 pub async fn invalidate_digests(digests: &[Vec<u8>]) {
     for digest in digests {
