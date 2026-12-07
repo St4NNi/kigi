@@ -73,7 +73,7 @@ pub async fn build_runtime(config: Config) -> Result<Runtime, AppError> {
         config.tls.clone(),
     ));
     let http = HttpClientFactory::new(
-        Arc::new(NetGuard::new(vec![config.server.listen])),
+        Arc::new(NetGuard::new(own_listeners(&config))),
         Arc::new(build_pq_client_tls_config(&config.tls)?),
     );
     let providers = ProviderFactory::new(http.clone());
@@ -184,6 +184,15 @@ fn request_span<B>(request: &http::Request<B>) -> tracing::Span {
         path = %request.uri().path(),
         version = ?request.version(),
     )
+}
+
+/// Every address Kigi listens on, so outbound requests can never reach them.
+fn own_listeners(config: &Config) -> Vec<SocketAddr> {
+    let mut addrs = vec![config.server.listen];
+    if config.metrics.enabled {
+        addrs.push(config.metrics.listen);
+    }
+    addrs
 }
 
 /// Closes connections whose first request or HTTP/1 headers do not arrive in
@@ -400,6 +409,21 @@ mod tests {
         assert!(err.to_string().contains("allow_insecure_http"));
         config.server.allow_insecure_http = true;
         assert!(check_listener(&config).is_ok());
+    }
+
+    #[test]
+    fn metrics_listener_is_an_own_listener() {
+        let mut config = Config::default();
+        let metrics =
+            url::Url::parse(&format!("http://{}/metrics", config.metrics.listen)).expect("url");
+        let guard = NetGuard::new(own_listeners(&config));
+        let loopback = crate::net::NetworkScope::Loopback;
+        assert!(guard.validate_url(&metrics, loopback).is_ok(), "disabled");
+        config.metrics.enabled = true;
+        let guard = NetGuard::new(own_listeners(&config));
+        assert!(guard.validate_url(&metrics, loopback).is_err(), "enabled");
+        let server = url::Url::parse(&format!("http://{}/", config.server.listen)).expect("url");
+        assert!(guard.validate_url(&server, loopback).is_err());
     }
 
     /// Collects formatted log output for assertions.
