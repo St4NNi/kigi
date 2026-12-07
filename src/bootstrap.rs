@@ -37,6 +37,8 @@ use crate::web::SecurityHeaders;
 const SESSION_PURGE_SECS: u64 = 15 * 60;
 /// How long open connections may finish after a shutdown signal.
 const SHUTDOWN_GRACE_SECS: u64 = 10;
+/// How long a client may take to send the first request and HTTP/1 headers.
+const HEADER_READ_SECS: u64 = 15;
 
 /// The fully wired application: shared state plus the concrete services
 /// that need lifecycle calls.
@@ -182,6 +184,16 @@ fn request_span<B>(request: &http::Request<B>) -> tracing::Span {
         path = %request.uri().path(),
         version = ?request.version(),
     )
+}
+
+/// Closes connections whose first request or HTTP/1 headers do not arrive in
+/// time. Responses that are already streaming, such as SSE, are not affected.
+fn limit_slow_clients<A: axum_server::Address, Acc>(
+    mut server: axum_server::Server<A, Acc>,
+    timeout: Duration,
+) -> axum_server::Server<A, Acc> {
+    server.http_builder().http1().header_read_timeout(timeout);
+    server.first_request_timeout(timeout)
 }
 
 fn spawn_session_purge(db: Db, clock: Arc<dyn Clock>) -> JoinHandle<()> {
@@ -351,17 +363,18 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         })
     };
     let listen = config.server.listen;
+    let header_timeout = Duration::from_secs(HEADER_READ_SECS);
     let served = if config.tls.inbound_enabled() {
         let tls = build_pq_server_tls_config(&config.tls).context("loading the TLS certificate")?;
         let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
         tracing::info!(%listen, pq = config.tls.post_quantum.as_str(), "serving HTTPS");
-        axum_server::bind_rustls(listen, tls)
+        limit_slow_clients(axum_server::bind_rustls(listen, tls), header_timeout)
             .handle(handle)
             .serve(service)
             .await
     } else {
         tracing::info!(%listen, "serving HTTP");
-        axum_server::bind(listen)
+        limit_slow_clients(axum_server::bind(listen), header_timeout)
             .handle(handle)
             .serve(service)
             .await
@@ -429,4 +442,62 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn slow_headers_are_cut_but_streams_are_not() {
+        use axum::response::sse::{Event, Sse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let events = || {
+            Sse::new(async_stream::stream! {
+                for i in 0..4 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data(format!("tick-{i}")));
+                }
+            })
+        };
+        let app = Router::new().route(
+            "/events",
+            axum::routing::get(move || async move { events() }),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let handle = axum_server::Handle::new();
+        let server = limit_slow_clients(
+            axum_server::from_tcp(listener).expect("server"),
+            Duration::from_millis(300),
+        )
+        .handle(handle.clone());
+        tokio::spawn(server.serve(app.into_make_service()));
+        let cap = Duration::from_secs(30);
+
+        let mut slow = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        slow.write_all(b"GET /events HTTP/1.1\r\nHost: kigi\r\n")
+            .await
+            .expect("write");
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(cap, slow.read_to_end(&mut rest)).await;
+        assert!(
+            closed.is_ok(),
+            "the server must close a connection with incomplete headers"
+        );
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        client
+            .write_all(b"GET /events HTTP/1.1\r\nHost: kigi\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write");
+        let mut body = Vec::new();
+        tokio::time::timeout(cap, client.read_to_end(&mut body))
+            .await
+            .expect("stream ends")
+            .expect("read");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.starts_with("HTTP/1.1 200"), "{body}");
+        assert!(
+            (0..4).all(|i| body.contains(&format!("data: tick-{i}"))),
+            "{body}"
+        );
+        handle.shutdown();
+    }
 }
