@@ -14,7 +14,9 @@ use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
 use url::Url;
 
-use super::openai_compat::{check_image_urls, frame_error, guard_body, redact_errors};
+use super::openai_compat::{
+    check_body_image_urls, check_image_urls, frame_error, guard_body, redact_errors,
+};
 use super::{BackendSnapshot, CallLimits, ChatCall, LlmProvider, ProviderConfig, ProviderKind};
 use crate::dialect::anthropic::{
     self, DEFAULT_API_VERSION, EncodeOptions, StreamDecoder, short_message, upstream_error,
@@ -177,12 +179,14 @@ impl AnthropicProvider {
             api_version: self.api_version(),
             extra_params: &self.backend.extra_params,
         };
-        match &call.request.origin {
+        let (body, passthrough) = match &call.request.origin {
             Some(origin) if call.passthrough && origin.dialect == Dialect::Anthropic => {
-                Ok((anthropic::encode_passthrough(&origin.body, &options)?, true))
+                (anthropic::encode_passthrough(&origin.body, &options)?, true)
             }
-            _ => Ok((anthropic::encode_request(&call.request, &options)?, false)),
-        }
+            _ => (anthropic::encode_request(&call.request, &options)?, false),
+        };
+        check_body_image_urls(&self.backend, &body)?;
+        Ok((body, passthrough))
     }
 
     /// Sends `request`, waiting at most `wait` for the response headers. An
@@ -1013,6 +1017,54 @@ mod tests {
         local.extra_params = vec!["allow_remote_image_urls".into()];
         let stream = provider(local).chat(call(request, false)).await;
         assert!(stream.is_ok(), "allowed by the admin");
+    }
+
+    #[tokio::test]
+    async fn local_passthrough_rejects_nested_remote_image_urls() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(sse(FIXTURE))
+            .mount(&server)
+            .await;
+        // The image hides in a server tool result, which has no IR form.
+        let body = json!({
+            "model": "alias", "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "look"},
+                {"role": "assistant", "content": [{
+                    "type": "web_fetch_tool_result", "tool_use_id": "s1",
+                    "content": {"type": "web_fetch_result", "content": {
+                        "type": "image",
+                        "source": {"type": "url", "url": "http://10.0.0.5/admin.png"}
+                    }}
+                }]},
+                {"role": "user", "content": "and now?"}
+            ]
+        });
+        let mut request = simple_request();
+        request.origin = Some(OriginBody {
+            dialect: Dialect::Anthropic,
+            body,
+        });
+        let mut local = backend(&server.uri());
+        local.is_local = true;
+        for passthrough in [true, false] {
+            let err = provider(local.clone())
+                .chat(call(request.clone(), passthrough))
+                .await
+                .err();
+            if passthrough {
+                assert!(
+                    matches!(err, Some(ProviderError::InvalidRequest(_))),
+                    "{err:?}"
+                );
+            } else {
+                assert!(err.is_none(), "the IR encoding carries no URL: {err:?}");
+            }
+        }
+        let sent = server.received_requests().await.expect("recording");
+        assert_eq!(sent.len(), 1, "only the IR request went out");
+        assert!(!String::from_utf8_lossy(&sent[0].body).contains("10.0.0.5"));
     }
 
     #[tokio::test]
