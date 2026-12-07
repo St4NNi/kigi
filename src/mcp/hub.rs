@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use super::access::{self, Denial};
-use super::names::{NameTable, definition_hash};
+use super::names::{NameTable, definition_hash, endpoint_bound_hash, qualified_name};
 use super::search::{self, SearchConfig};
 use super::stdio::{self, WorkDir};
 use super::upstream::{self, McpClient, describe};
@@ -25,8 +25,7 @@ use crate::auth::principal::Principal;
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::db::mcp::{
-    McpGrant, McpRepo, McpServer, McpSource, McpTool, McpTransport, NewServer, SyncReport,
-    ToolDefinition,
+    McpRepo, McpServer, McpSource, McpTool, McpTransport, NewServer, SyncReport, ToolDefinition,
 };
 use crate::db::{Db, SettingsRepo};
 use crate::error::AppError;
@@ -264,89 +263,15 @@ pub async fn sync_server(
     }
 }
 
-/// Servers, tools and the principal's grants, read for one request.
-struct Snapshot {
-    servers: HashMap<McpServerId, McpServer>,
-    tools: Vec<(String, McpTool)>,
-    /// Position in `tools` by exposed name.
-    index: HashMap<String, usize>,
-    names: NameTable,
-    grants: HashMap<McpServerId, McpGrant>,
-}
-
-impl Snapshot {
-    /// Every server and tool, so a blocked call gets its precise denial.
-    async fn load(repo: &McpRepo, principal: &Principal) -> Result<Self, AppError> {
-        let servers = repo.list_servers().await?;
-        let tools = repo.list_all_tools().await?;
-        Self::build(repo, principal, servers, tools).await
+/// The exposed-name table over every tool of every enabled server, read
+/// without definitions. Listing and dispatch both resolve against it, so a
+/// listed tool is callable and an ambiguous name is neither.
+async fn name_table(repo: &McpRepo) -> Result<NameTable, AppError> {
+    let mut names = NameTable::new();
+    for (server_id, slug, tool) in repo.list_tool_names().await? {
+        names.insert(&slug, &server_id, &tool);
     }
-
-    /// Only the enabled, approved tools the principal's policy grants.
-    async fn load_permitted(repo: &McpRepo, principal: &Principal) -> Result<Self, AppError> {
-        let policy = &principal.policy.id;
-        let servers = repo.list_granted_servers(policy).await?;
-        let tools = repo.list_permitted_tools_for_policy(policy).await?;
-        Self::build(repo, principal, servers, tools).await
-    }
-
-    async fn build(
-        repo: &McpRepo,
-        principal: &Principal,
-        servers: Vec<McpServer>,
-        tools: Vec<McpTool>,
-    ) -> Result<Self, AppError> {
-        let servers: HashMap<McpServerId, McpServer> = servers
-            .into_iter()
-            .map(|server| (server.id.clone(), server))
-            .collect();
-        let grants = repo
-            .grants_for_policy(&principal.policy.id)
-            .await?
-            .into_iter()
-            .map(|grant| (grant.server_id.clone(), grant))
-            .collect();
-        let mut names = NameTable::new();
-        let tools: Vec<(String, McpTool)> = tools
-            .into_iter()
-            .filter_map(|tool| {
-                let server = servers.get(&tool.server_id)?;
-                let qualified = names.insert(&server.slug, &server.id, &tool.name);
-                Some((qualified, tool))
-            })
-            .collect();
-        let index = tools
-            .iter()
-            .enumerate()
-            .map(|(position, (qualified, _))| (qualified.clone(), position))
-            .collect();
-        Ok(Self {
-            servers,
-            tools,
-            index,
-            names,
-            grants,
-        })
-    }
-
-    /// The server and tool behind an exposed name, if it is unambiguous.
-    fn resolve(&self, qualified: &str) -> Option<(&McpServer, &McpTool)> {
-        let target = self.names.resolve(qualified)?;
-        let (_, tool) = self.tools.get(*self.index.get(qualified)?)?;
-        if tool.server_id != target.server_id || tool.name != target.tool_name {
-            return None;
-        }
-        Some((self.servers.get(&target.server_id)?, tool))
-    }
-
-    fn check(
-        &self,
-        principal: &Principal,
-        server: &McpServer,
-        tool: &McpTool,
-    ) -> Result<(), Denial> {
-        access::check_tool(principal, server, self.grants.get(&server.id), tool)
-    }
+    Ok(names)
 }
 
 fn descriptor(server: &McpServer, tool: &McpTool, qualified: &str) -> ToolDescriptor {
@@ -359,7 +284,7 @@ fn descriptor(server: &McpServer, tool: &McpTool, qualified: &str) -> ToolDescri
         description: tool.description.clone(),
         input_schema: tool.input_schema.clone(),
         auto_run: tool.auto_run,
-        definition_hash: tool.definition_hash.clone(),
+        definition_hash: endpoint_bound_hash(&tool.definition_hash, server),
     }
 }
 
@@ -438,6 +363,57 @@ pub fn cap_output(output: ToolOutput, limit: usize) -> ToolOutput {
     }
 }
 
+fn redact_strings(value: Value, secret: Option<&str>) -> Value {
+    match value {
+        Value::String(text) => Value::String(upstream::redact_credentials(&text, secret)),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| redact_strings(item, secret))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| (key, redact_strings(item, secret)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Removes credentials from a failed tool's output before it is capped, so a
+/// cut cannot leave part of a secret. Structured content is checked per
+/// string and as JSON text; it is dropped if redaction breaks the JSON.
+fn redact_output(output: ToolOutput, secret: Option<&str>) -> ToolOutput {
+    let clean = |text: String| upstream::redact_credentials(&text, secret);
+    let content = output
+        .content
+        .into_iter()
+        .map(|item| match item {
+            ToolContent::Text { text } => ToolContent::Text { text: clean(text) },
+            ToolContent::Resource {
+                uri,
+                mime_type,
+                text,
+            } => ToolContent::Resource {
+                uri,
+                mime_type,
+                text: text.map(clean),
+            },
+            image => image,
+        })
+        .collect();
+    let structured = output.structured.and_then(|value| {
+        let text = clean(redact_strings(value, secret).to_string());
+        serde_json::from_str(&text).ok()
+    });
+    ToolOutput {
+        content,
+        is_error: output.is_error,
+        structured,
+    }
+}
+
 /// Runs the built-in `web_search` tool.
 async fn builtin_search(deps: &HubDeps, args: &Map<String, Value>) -> Result<ToolOutput, AppError> {
     let query = args
@@ -492,18 +468,27 @@ async fn close_slot(slot: &tokio::sync::Mutex<Slot>) {
     }
 }
 
+/// Session slots and eviction epochs, under one lock.
+#[derive(Default)]
+struct Sessions {
+    slots: HashMap<McpServerId, Arc<tokio::sync::Mutex<Slot>>>,
+    /// Bumped by every eviction; a session opened under an older value is
+    /// closed instead of cached.
+    epochs: HashMap<McpServerId, u64>,
+}
+
 /// The MCP tool hub: access checks, hash pinning, upstream sessions and the
 /// built-in web search.
 pub struct McpHub {
     deps: HubDeps,
-    slots: Mutex<HashMap<McpServerId, Arc<tokio::sync::Mutex<Slot>>>>,
+    sessions: Mutex<Sessions>,
 }
 
 impl McpHub {
     pub fn new(deps: HubDeps) -> Self {
         Self {
             deps,
-            slots: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(Sessions::default()),
         }
     }
 
@@ -526,9 +511,10 @@ impl McpHub {
     /// Closes every upstream session (stdio children exit or are killed).
     pub async fn shutdown(&self) {
         let slots: Vec<_> = self
-            .slots
+            .sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .slots
             .drain()
             .map(|(_, slot)| slot)
             .collect();
@@ -537,18 +523,37 @@ impl McpHub {
         }
     }
 
-    fn slot(&self, id: &McpServerId) -> Arc<tokio::sync::Mutex<Slot>> {
-        self.slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(id.clone())
-            .or_default()
-            .clone()
+    /// The server's slot and its current eviction epoch.
+    fn slot(&self, id: &McpServerId) -> (Arc<tokio::sync::Mutex<Slot>>, u64) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let epoch = sessions.epochs.get(id).copied().unwrap_or(0);
+        (sessions.slots.entry(id.clone()).or_default().clone(), epoch)
+    }
+
+    /// Caches a new session unless the server was evicted, disabled or changed
+    /// while it connected; then the connection is returned to be closed.
+    async fn publish(
+        &self,
+        server: &McpServer,
+        epoch: u64,
+        slot: &mut Slot,
+        wanted: String,
+        connection: Connection,
+    ) -> Option<Connection> {
+        let current = self.deps.repo().find_server(&server.id).await;
+        let unchanged =
+            matches!(&current, Ok(Some(now)) if now.enabled && fingerprint(now) == wanted);
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if !unchanged || sessions.epochs.get(&server.id).copied().unwrap_or(0) != epoch {
+            return Some(connection);
+        }
+        slot.connection = Some((wanted, connection));
+        None
     }
 
     /// A live session for `server`, connecting with backoff when needed.
     async fn peer(&self, server: &McpServer) -> Result<Peer<RoleClient>, AppError> {
-        let slot = self.slot(&server.id);
+        let (slot, epoch) = self.slot(&server.id);
         let mut slot = slot.lock().await;
         let wanted = fingerprint(server);
         if let Some((current, connection)) = &slot.connection
@@ -570,7 +575,18 @@ impl McpHub {
                 slot.failures = 0;
                 slot.retry_at = None;
                 let peer = connection.client.peer().clone();
-                slot.connection = Some((wanted, connection));
+                if let Some(mut stale) = self
+                    .publish(server, epoch, &mut slot, wanted, connection)
+                    .await
+                {
+                    let closed = stale.client.close_with_timeout(Duration::from_secs(5));
+                    if let Err(err) = closed.await {
+                        tracing::debug!(error = %err, "MCP session did not close cleanly");
+                    }
+                    return Err(AppError::Unavailable(
+                        "the MCP server changed while connecting".into(),
+                    ));
+                }
                 repo.set_status(&server.id, "connected", None, false)
                     .await?;
                 Ok(peer)
@@ -587,7 +603,7 @@ impl McpHub {
     }
 
     async fn invalidate(&self, id: &McpServerId) {
-        let slot = self.slot(id);
+        let (slot, _) = self.slot(id);
         slot.lock().await.connection = None;
     }
 
@@ -650,19 +666,42 @@ impl McpHub {
 #[async_trait]
 impl ToolHub for McpHub {
     /// A principal that may not use MCP at all (disabled user, policy without
-    /// MCP, API key without the `mcp` scope) gets an empty list.
+    /// MCP, API key without the `mcp` scope) gets an empty list. Account and
+    /// policy are read again, so a change applies to older principals.
     async fn list_tools(&self, principal: &Principal) -> Result<Vec<ToolDescriptor>, AppError> {
         if access::check_principal(principal).is_err() {
             return Ok(Vec::new());
         }
-        let snapshot = Snapshot::load_permitted(&self.deps.repo(), principal).await?;
-        Ok(snapshot
-            .tools
+        let Some(principal) = access::current_principal(&self.deps.db, principal).await? else {
+            return Ok(Vec::new());
+        };
+        if access::check_principal(&principal).is_err() {
+            return Ok(Vec::new());
+        }
+        let repo = self.deps.repo();
+        let policy = &principal.policy.id;
+        let only = access::key_servers(&principal);
+        let servers: HashMap<McpServerId, McpServer> = repo
+            .list_granted_servers(policy, only)
+            .await?
+            .into_iter()
+            .map(|server| (server.id.clone(), server))
+            .collect();
+        let tools = repo.list_permitted_tools_for_policy(policy, only).await?;
+        let grants = repo.grants_for_policy(policy).await?;
+        let names = name_table(&repo).await?;
+        Ok(tools
             .iter()
-            .filter_map(|(qualified, _)| {
-                let (server, tool) = snapshot.resolve(qualified)?;
-                snapshot.check(principal, server, tool).ok()?;
-                Some(descriptor(server, tool, qualified))
+            .filter_map(|tool| {
+                let server = servers.get(&tool.server_id)?;
+                let qualified = qualified_name(&server.slug, &tool.name);
+                let target = names.resolve(&qualified)?;
+                if target.server_id != tool.server_id || target.tool_name != tool.name {
+                    return None;
+                }
+                let grant = grants.iter().find(|grant| grant.server_id == server.id);
+                access::check_tool(&principal, server, grant, tool).ok()?;
+                Some(descriptor(server, tool, &qualified))
             })
             .collect())
     }
@@ -674,19 +713,38 @@ impl ToolHub for McpHub {
         principal: &Principal,
         invocation: ToolInvocation,
     ) -> Result<ToolOutput, AppError> {
-        if let Err(denial) = access::check_principal(principal) {
-            let details = json!({ "denied": denial.message() });
-            self.audit(principal, &invocation, AuditOutcome::Denied, details)
-                .await;
-            return Err(denial.into_error());
-        }
-        let snapshot = Snapshot::load(&self.deps.repo(), principal).await?;
-        let Some((server, tool)) = snapshot.resolve(&invocation.qualified_name) else {
+        let current = match access::check_principal(principal) {
+            Ok(()) => access::current_principal(&self.deps.db, principal)
+                .await?
+                .ok_or(Denial::UserInactive),
+            Err(denial) => Err(denial),
+        };
+        let principal = match current.and_then(|p| access::check_principal(&p).map(|()| p)) {
+            Ok(current) => current,
+            Err(denial) => {
+                let details = json!({ "denied": denial.message() });
+                self.audit(principal, &invocation, AuditOutcome::Denied, details)
+                    .await;
+                return Err(denial.into_error());
+            }
+        };
+        let principal = &principal;
+        let repo = self.deps.repo();
+        let found = match name_table(&repo).await?.resolve(&invocation.qualified_name) {
+            Some(target) => repo
+                .find_server(&target.server_id)
+                .await?
+                .zip(repo.find_tool(&target.server_id, &target.tool_name).await?),
+            None => None,
+        };
+        let Some((server, tool)) = &found else {
             let details = json!({ "denied": "unknown tool" });
             self.audit(principal, &invocation, AuditOutcome::Denied, details)
                 .await;
             return Err(AppError::not_found("MCP tool"));
         };
+        let grants = repo.grants_for_policy(&principal.policy.id).await?;
+        let grant = grants.iter().find(|grant| grant.server_id == server.id);
         let base = json!({
             "server_id": server.id,
             "server_slug": server.slug,
@@ -694,7 +752,7 @@ impl ToolHub for McpHub {
             "definition_hash": tool.definition_hash,
             "call_id": invocation.call_id,
         });
-        if let Err(denial) = snapshot.check(principal, server, tool) {
+        if let Err(denial) = access::check_tool(principal, server, grant, tool) {
             let mut details = base;
             details["denied"] = json!(denial.message());
             self.audit(principal, &invocation, AuditOutcome::Denied, details)
@@ -703,8 +761,8 @@ impl ToolHub for McpHub {
         }
         let refusal = match &invocation.expected_definition_hash {
             Some(expected)
-                if tool.definition_hash != *expected
-                    || tool.approved_hash.as_deref() != Some(expected.as_str()) =>
+                if *expected != endpoint_bound_hash(&tool.definition_hash, server)
+                    || !tool.is_pinned() =>
             {
                 Some(AppError::conflict(
                     "the tool definition changed since this call was authorized",
@@ -733,7 +791,15 @@ impl ToolHub for McpHub {
         };
         let started = Instant::now();
         let output = match self.execute(server, tool, args).await {
-            Ok(output) => cap_output(output, self.deps.config.mcp.max_tool_output_bytes),
+            Ok(output) => {
+                let output = if output.is_error {
+                    let secret = auth_secret(&self.deps, server).await;
+                    redact_output(output, secret.as_ref().map(ExposeSecret::expose_secret))
+                } else {
+                    output
+                };
+                cap_output(output, self.deps.config.mcp.max_tool_output_bytes)
+            }
             Err(err) => {
                 tracing::warn!(tool = %invocation.qualified_name, error = %err, "MCP tool call failed");
                 ToolOutput::text(failure_text(&err), true)
@@ -751,12 +817,15 @@ impl ToolHub for McpHub {
         Ok(output)
     }
 
+    /// Closes the cached session and bumps the server's epoch, so a connect
+    /// already under way is not cached either.
     async fn evict_server(&self, server_id: &McpServerId) {
-        let slot = self
-            .slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(server_id);
+        let slot = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let epoch = sessions.epochs.entry(server_id.clone()).or_default();
+            *epoch = epoch.wrapping_add(1);
+            sessions.slots.remove(server_id)
+        };
         if let Some(slot) = slot {
             close_slot(&slot).await;
         }
@@ -1096,6 +1165,17 @@ pub(crate) mod testing {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let fail = request
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("fail"))
+                .and_then(Value::as_bool);
+            if fail == Some(true) {
+                let content = ContentBlock::text(format!("Upstream failed with {text}"));
+                let mut result = CallToolResult::error(vec![content]);
+                result.structured_content = Some(json!({ "detail": text, "api_key": "k-123" }));
+                return Ok(result.into());
+            }
             Ok(CallToolResult::success(vec![ContentBlock::text(format!("echo: {text}"))]).into())
         }
     }
@@ -1112,7 +1192,33 @@ pub(crate) mod testing {
         }
     }
 
+    /// Holds upstream requests while closed and reports each one it holds.
+    #[derive(Clone)]
+    pub(crate) struct Gate {
+        pub open: Arc<tokio::sync::watch::Sender<bool>>,
+        pub held: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    impl Gate {
+        async fn pass(&self) {
+            let mut open = self.open.subscribe();
+            if !*open.borrow() {
+                let _ = self.held.send(());
+            }
+            let _ = open.wait_for(|open| *open).await;
+        }
+    }
+
     pub(crate) async fn upstream() -> Upstream {
+        serve(None).await
+    }
+
+    /// An upstream whose requests pass through `gate`.
+    pub(crate) async fn gated_upstream(gate: Gate) -> Upstream {
+        serve(Some(gate)).await
+    }
+
+    async fn serve(gate: Option<Gate>) -> Upstream {
         let description = Arc::new(Mutex::new("Echoes text back".to_owned()));
         let handler = EchoServer {
             description: description.clone(),
@@ -1128,7 +1234,18 @@ pub(crate) mod testing {
             Arc::new(NeverSessionManager::default()),
             config,
         );
-        let router = Router::new().route_service("/mcp", service);
+        let mut router = Router::new().route_service("/mcp", service);
+        if let Some(gate) = gate {
+            router = router.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let gate = gate.clone();
+                    async move {
+                        gate.pass().await;
+                        next.run(request).await
+                    }
+                },
+            ));
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1149,15 +1266,28 @@ pub(crate) mod testing {
     /// Whether the hub holds a session for the server.
     pub(crate) async fn has_session(hub: &McpHub, id: &McpServerId) -> bool {
         let slot = hub
-            .slots
+            .sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .slots
             .get(id)
             .cloned();
         match slot {
             Some(slot) => slot.lock().await.connection.is_some(),
             None => false,
         }
+    }
+
+    /// Stores the user behind the test principals (`user-1`, default policy):
+    /// the hub reads account and policy again on every list and call.
+    pub(crate) async fn add_user(harness: &Harness) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO users (id, login, created_at, updated_at) \
+             VALUES ('user-1', 'alice', 0, 0)",
+        )
+        .execute(&harness.state.db.write)
+        .await
+        .expect("user");
     }
 
     /// Registers `upstream` as an enabled HTTP server, syncs (approving) and
@@ -1202,12 +1332,21 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::testing::{add_upstream, api_key, harness, has_session, session, upstream};
+    use super::testing::{
+        Gate, Harness, add_upstream, add_user, api_key, gated_upstream, has_session, session,
+        upstream,
+    };
     use super::*;
     use crate::auth::principal::{KeyScope, UserRole};
     use crate::ids::{PolicyId, RequestId};
     use crate::mcp::search::SearchProviderKind;
     use crate::state::AuditQuery;
+
+    async fn ready() -> Harness {
+        let h = super::testing::harness().await;
+        add_user(&h).await;
+        h
+    }
 
     fn invocation(name: &str, arguments: Value) -> ToolInvocation {
         ToolInvocation {
@@ -1229,15 +1368,21 @@ mod tests {
         }
     }
 
-    async fn current_hash(h: &super::testing::Harness, server: &McpServer) -> String {
+    async fn current_hash(h: &Harness, server: &McpServer) -> String {
         h.repo().list_tools(&server.id).await.expect("tools")[0]
             .definition_hash
             .clone()
     }
 
+    /// The pin the chat stores for the server's current tool.
+    async fn current_pin(h: &Harness, server: &McpServer) -> String {
+        let server = h.repo().server(&server.id).await.expect("server");
+        endpoint_bound_hash(&current_hash(h, &server).await, &server)
+    }
+
     #[tokio::test]
     async fn approved_tools_are_listed_and_called() {
-        let h = harness().await;
+        let h = ready().await;
         let up = upstream().await;
         add_upstream(&h, &up).await;
         let user = session(UserRole::User);
@@ -1269,7 +1414,7 @@ mod tests {
 
     #[tokio::test]
     async fn rug_pull_blocks_the_tool_until_reapproved() {
-        let h = harness().await;
+        let h = ready().await;
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
         let user = session(UserRole::User);
@@ -1304,11 +1449,15 @@ mod tests {
 
     #[tokio::test]
     async fn calls_run_only_the_authorized_definition() {
-        let h = harness().await;
+        let h = ready().await;
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
         let user = session(UserRole::User);
-        let reviewed = current_hash(&h, &server).await;
+        let reviewed = current_pin(&h, &server).await;
+        assert_eq!(
+            h.hub.list_tools(&user).await.expect("list")[0].definition_hash,
+            reviewed
+        );
         h.hub
             .call_tool(&user, pinned("up__echo", &reviewed, false))
             .await
@@ -1330,8 +1479,17 @@ mod tests {
             .await
             .expect_err("authorized for the old definition only");
         assert_eq!(err.status_code(), 409);
-        h.hub
+        let raw = h
+            .hub
             .call_tool(&user, pinned("up__echo", &changed, false))
+            .await
+            .expect_err("the raw hash is not the pin");
+        assert_eq!(raw.status_code(), 409);
+        h.hub
+            .call_tool(
+                &user,
+                pinned("up__echo", &current_pin(&h, &server).await, false),
+            )
             .await
             .expect("current definition");
         let audit = h
@@ -1355,11 +1513,12 @@ mod tests {
 
     #[tokio::test]
     async fn unattended_calls_need_auto_run_at_dispatch() {
-        let h = harness().await;
+        let h = ready().await;
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
         let user = session(UserRole::User);
         let hash = current_hash(&h, &server).await;
+        let pin = current_pin(&h, &server).await;
         let repo = h.repo();
         repo.approve_tool(&server.id, "echo", &hash, None, None, Some(true))
             .await
@@ -1367,7 +1526,7 @@ mod tests {
         let listed = h.hub.list_tools(&user).await.expect("list");
         assert!(listed[0].auto_run);
         h.hub
-            .call_tool(&user, pinned("up__echo", &hash, true))
+            .call_tool(&user, pinned("up__echo", &pin, true))
             .await
             .expect("auto run call");
 
@@ -1376,20 +1535,287 @@ mod tests {
             .expect("auto run off");
         let err = h
             .hub
-            .call_tool(&user, pinned("up__echo", &hash, true))
+            .call_tool(&user, pinned("up__echo", &pin, true))
             .await
             .expect_err("the admin turned auto run off");
         assert_eq!(err.status_code(), 403);
         h.hub
-            .call_tool(&user, pinned("up__echo", &hash, false))
+            .call_tool(&user, pinned("up__echo", &pin, false))
             .await
             .expect("a chat approval still works");
         h.hub.shutdown().await;
     }
 
     #[tokio::test]
+    async fn pins_from_before_an_endpoint_change_are_refused() {
+        let h = ready().await;
+        let first = upstream().await;
+        let second = upstream().await;
+        let server = add_upstream(&h, &first).await;
+        let user = session(UserRole::User);
+        let pin = h.hub.list_tools(&user).await.expect("list")[0]
+            .definition_hash
+            .clone();
+        let reviewed = current_hash(&h, &server).await;
+
+        let mut moved = h.repo().server(&server.id).await.expect("server");
+        moved.url = Some(second.url.clone());
+        h.clock.advance(5);
+        let moved = h.repo().update_server(&moved).await.expect("move");
+        h.hub.evict_server(&server.id).await;
+        let tools = h.repo().list_tools(&server.id).await.expect("tools");
+        assert!(!tools[0].is_pinned(), "the move revoked the approval");
+        let err = h
+            .hub
+            .call_tool(&user, pinned("up__echo", &pin, false))
+            .await
+            .expect_err("unapproved after the move");
+        assert_eq!(err.status_code(), 403);
+
+        let report = sync_server(h.deps(), &moved, true, None)
+            .await
+            .expect("sync");
+        assert_eq!(report.changed, 0, "the new endpoint reports the same tool");
+        assert_eq!(current_hash(&h, &server).await, reviewed);
+        h.repo()
+            .approve_tool(&server.id, "echo", &reviewed, None, None, None)
+            .await
+            .expect("reapprove");
+        let err = h
+            .hub
+            .call_tool(&user, pinned("up__echo", &pin, false))
+            .await
+            .expect_err("the pin names the old endpoint");
+        assert_eq!(err.status_code(), 409);
+        let fresh = h.hub.list_tools(&user).await.expect("list")[0]
+            .definition_hash
+            .clone();
+        assert_ne!(fresh, pin);
+        let output = h
+            .hub
+            .call_tool(&user, pinned("up__echo", &fresh, false))
+            .await
+            .expect("a pin for the new endpoint");
+        assert_eq!(output.to_text(), "echo: x");
+        h.hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn policy_changes_apply_to_older_principals() {
+        let h = ready().await;
+        let up = upstream().await;
+        add_upstream(&h, &up).await;
+        let user = session(UserRole::User);
+        let call = || invocation("up__echo", json!({"text": "x"}));
+        h.hub.call_tool(&user, call()).await.expect("allowed");
+        let db = &h.state.db.write;
+        let run = |sql: &'static str| async move {
+            sqlx::query(sql).execute(db).await.expect(sql);
+        };
+        let blocked = |what: &'static str| {
+            let (hub, user) = (h.hub.clone(), user.clone());
+            async move {
+                assert!(
+                    hub.list_tools(&user).await.expect("list").is_empty(),
+                    "{what}"
+                );
+                let err = hub.call_tool(&user, call()).await.expect_err(what);
+                assert_eq!(err.status_code(), 403, "{what}");
+            }
+        };
+
+        run("UPDATE policies SET mcp_enabled = 0 WHERE id = 'policy_default'").await;
+        blocked("policy without MCP").await;
+        run("UPDATE policies SET mcp_enabled = 1 WHERE id = 'policy_default'").await;
+        run(
+            "INSERT INTO policies (id, name, model_patterns, created_at, updated_at) \
+             VALUES ('other', 'other', '[]', 0, 0)",
+        )
+        .await;
+        run("UPDATE users SET policy_id = 'other' WHERE id = 'user-1'").await;
+        blocked("policy without a grant").await;
+        run("UPDATE users SET policy_id = NULL, status = 'disabled' WHERE id = 'user-1'").await;
+        blocked("disabled account").await;
+        run("UPDATE users SET status = 'active' WHERE id = 'user-1'").await;
+        h.hub.call_tool(&user, call()).await.expect("allowed again");
+        h.hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn listing_and_dispatch_share_one_name_table() {
+        let h = ready().await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = closed.local_addr().expect("addr");
+        drop(closed);
+        let repo = h.repo();
+        let new_server = |slug: &str| NewServer {
+            slug: slug.into(),
+            name: slug.into(),
+            transport: McpTransport::Http,
+            url: Some(format!("http://{addr}/mcp")),
+            network_scope: NetworkScope::Loopback,
+            auth_secret_id: None,
+            headers: Default::default(),
+            config_key: None,
+            enabled: true,
+            source: McpSource::Admin,
+            tool_timeout_ms: 5_000,
+        };
+        let definition = |name: &str| {
+            let schema = json!({"type": "object"});
+            ToolDefinition {
+                name: name.into(),
+                title: None,
+                description: "d".into(),
+                definition_hash: definition_hash(name, None, "d", &schema, &json!({})),
+                input_schema: schema,
+                annotations: json!({}),
+            }
+        };
+        // `x.y` gets a hash suffix that `twin` spells out, so both expose one name.
+        let suffix = blake3::hash(b"x.y").to_hex();
+        let twin = format!("x_y_{}", &suffix.as_str()[..8]);
+        assert_eq!(qualified_name("s", "x.y"), qualified_name("s", &twin));
+        let server = repo.insert_server(new_server("s")).await.expect("server");
+        let other = repo.insert_server(new_server("o")).await.expect("server");
+        let tools = ["x.y", twin.as_str(), "plain", "hidden"].map(definition);
+        for id in [&server.id, &other.id] {
+            repo.sync_tools(id, &tools, true, None)
+                .await
+                .expect("tools");
+        }
+        let policy = PolicyId::from(crate::ids::DEFAULT_POLICY_ID);
+        let patterns = vec!["x*".into(), "plain".into()];
+        repo.replace_grants(&server.id, &[(policy.clone(), patterns)])
+            .await
+            .expect("grant");
+        repo.replace_grants(&other.id, &[(policy, vec!["*".into()])])
+            .await
+            .expect("grant");
+        // The twin is not approved, yet still makes `x.y` ambiguous for everyone.
+        sqlx::query("UPDATE mcp_tools SET approved_hash = NULL WHERE name = ?")
+            .bind(&twin)
+            .execute(&h.state.db.write)
+            .await
+            .expect("unapprove");
+        let key = api_key(&[KeyScope::Mcp], &[&server.id]);
+        let err = h
+            .hub
+            .call_tool(&key, invocation("o__plain", json!({})))
+            .await
+            .expect_err("excluded server");
+        assert_eq!(err.status_code(), 403);
+        // Definitions the key or the grant excludes cannot be decoded: SQLite
+        // accepts this nesting, serde_json refuses it.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        sqlx::query("UPDATE mcp_tools SET input_schema = ? WHERE server_id = ? OR name = 'hidden'")
+            .bind(&deep)
+            .bind(&other.id)
+            .execute(&h.state.db.write)
+            .await
+            .expect("corrupt");
+
+        let listed = h.hub.list_tools(&key).await.expect("list");
+        let names: Vec<_> = listed.iter().map(|t| t.qualified_name.as_str()).collect();
+        assert_eq!(names, ["s__plain"]);
+        for tool in &listed {
+            let output = h
+                .hub
+                .call_tool(&key, invocation(&tool.qualified_name, json!({})))
+                .await
+                .expect("a listed tool is callable");
+            assert!(output.is_error, "the server is unreachable");
+        }
+        let ambiguous = qualified_name("s", "x.y");
+        let err = h
+            .hub
+            .call_tool(&key, invocation(&ambiguous, json!({})))
+            .await
+            .expect_err("ambiguous");
+        assert_eq!(err.status_code(), 404);
+    }
+
+    #[tokio::test]
+    async fn evictions_during_a_connect_are_not_cached() {
+        let h = ready().await;
+        let (open, _) = tokio::sync::watch::channel(true);
+        let (held, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Gate {
+            open: Arc::new(open),
+            held,
+        };
+        let up = gated_upstream(gate.clone()).await;
+        let server = add_upstream(&h, &up).await;
+        gate.open.send_replace(false);
+        let connecting = tokio::spawn({
+            let (hub, server) = (h.hub.clone(), server.clone());
+            async move { hub.peer(&server).await.map(|_| ()) }
+        });
+        arrivals
+            .recv()
+            .await
+            .expect("the connect reached the upstream");
+        let evicting = tokio::spawn({
+            let (hub, id) = (h.hub.clone(), server.id.clone());
+            async move { hub.evict_server(&id).await }
+        });
+        let evicted = async {
+            while h
+                .hub
+                .sessions
+                .lock()
+                .expect("lock")
+                .slots
+                .contains_key(&server.id)
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), evicted)
+            .await
+            .expect("eviction started");
+        gate.open.send_replace(true);
+        let err = connecting
+            .await
+            .expect("join")
+            .expect_err("evicted while connecting");
+        assert_eq!(err.status_code(), 503);
+        evicting.await.expect("join");
+        assert!(!has_session(&h.hub, &server.id).await, "nothing was cached");
+
+        let user = session(UserRole::User);
+        h.hub
+            .call_tool(&user, invocation("up__echo", json!({})))
+            .await
+            .expect("the next call connects again");
+        assert!(has_session(&h.hub, &server.id).await);
+        h.hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn disabled_servers_are_not_reconnected() {
+        let h = ready().await;
+        let up = upstream().await;
+        let loaded = add_upstream(&h, &up).await;
+        h.repo()
+            .set_enabled(&loaded.id, false)
+            .await
+            .expect("disable");
+        h.hub.evict_server(&loaded.id).await;
+        let err = h
+            .hub
+            .peer(&loaded)
+            .await
+            .expect_err("a call that loaded the server before it was disabled");
+        assert_eq!(err.status_code(), 503);
+        assert!(!has_session(&h.hub, &loaded.id).await);
+    }
+
+    #[tokio::test]
     async fn evicting_a_server_closes_its_session() {
-        let h = harness().await;
+        let h = ready().await;
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
         let user = session(UserRole::User);
@@ -1403,9 +1829,68 @@ mod tests {
 
         h.hub.evict_server(&server.id).await;
         assert!(!has_session(&h.hub, &server.id).await);
-        assert!(!h.hub.slots.lock().expect("lock").contains_key(&server.id));
+        assert!(
+            !h.hub
+                .sessions
+                .lock()
+                .expect("lock")
+                .slots
+                .contains_key(&server.id)
+        );
         assert!(peer.is_transport_closed(), "the session was closed");
         h.hub.evict_server(&server.id).await;
+    }
+
+    #[tokio::test]
+    async fn tool_errors_are_redacted() {
+        let h = ready().await;
+        let up = upstream().await;
+        let server = add_upstream(&h, &up).await;
+        let secret = h
+            .state
+            .secrets
+            .put(
+                crate::state::SecretPurpose::McpCredential,
+                SecretString::from("s3cret-token".to_owned()),
+            )
+            .await
+            .expect("secret");
+        sqlx::query("UPDATE mcp_servers SET auth_secret_id = ? WHERE id = ?")
+            .bind(&secret)
+            .bind(&server.id)
+            .execute(&h.state.db.write)
+            .await
+            .expect("set secret");
+        let user = session(UserRole::User);
+        let text = "Bearer secret_xyz and s3cret-token";
+        let output = h
+            .hub
+            .call_tool(
+                &user,
+                invocation("up__echo", json!({"text": text, "fail": true})),
+            )
+            .await
+            .expect("tool error output");
+        assert!(output.is_error);
+        let shown = format!("{} {:?}", output.to_text(), output.structured);
+        for leaked in ["secret_xyz", "s3cret-token", "k-123"] {
+            assert!(!shown.contains(leaked), "{leaked}: {shown}");
+        }
+        assert!(
+            output
+                .to_text()
+                .starts_with("Upstream failed with Bearer [redacted]")
+        );
+        let structured = output.structured.expect("structured");
+        assert_eq!(structured["detail"], "Bearer [redacted] and [redacted]");
+
+        let fine = h
+            .hub
+            .call_tool(&user, invocation("up__echo", json!({"text": "keep"})))
+            .await
+            .expect("call");
+        assert_eq!(fine.to_text(), "echo: keep");
+        h.hub.shutdown().await;
     }
 
     #[test]
@@ -1426,7 +1911,7 @@ mod tests {
 
     #[tokio::test]
     async fn keys_scopes_servers_and_tool_patterns_are_enforced() {
-        let h = harness().await;
+        let h = ready().await;
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
         let call = || invocation("up__echo", json!({}));
@@ -1466,7 +1951,7 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable_servers_fail_as_tool_errors_with_backoff() {
-        let h = harness().await;
+        let h = ready().await;
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1524,7 +2009,7 @@ mod tests {
 
     #[tokio::test]
     async fn builtin_search_runs_through_the_hub() {
-        let h = harness().await;
+        let h = ready().await;
         let searx = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/search"))

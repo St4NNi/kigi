@@ -325,19 +325,27 @@ async fn update_server(
         )
         .into());
     }
-    // A new secret gets a new ID, so cached sessions with the old one reconnect.
+    // A new secret gets a new ID, so cached sessions with the old one reconnect,
+    // and the stored one stays intact until the server row names the new one.
+    let mut created = None;
     let old_secret = match body.auth_secret.as_deref() {
         None => None,
         Some("") => server.auth_secret_id.take(),
         Some(value) => {
             let new_id = new_secret(&state, value).await?;
+            created = Some(new_id.clone());
             server.auth_secret_id.replace(new_id)
         }
     };
     if body.auth_secret.is_some() {
         fields.push("auth_secret");
     }
-    repo.update_server(&server).await?;
+    if let Err(err) = repo.update_server(&server).await {
+        if let Some(id) = &created {
+            drop_secret(&state, id).await;
+        }
+        return Err(err.into());
+    }
     // Any update replaces the session on next use; close it now so a disabled
     // or moved server stops at once.
     state.tools.evict_server(&id).await;
@@ -809,7 +817,14 @@ pub(crate) mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["server"]["has_auth_secret"], true);
-        let (status, _) = send(&app, Method::PATCH, &uri, Some(json!({ "url": original }))).await;
+        let (status, body) =
+            send(&app, Method::PATCH, &uri, Some(json!({ "url": original }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let tool = &body["server"]["tools"][0];
+        assert_eq!(tool["pinned"], false, "a moved server needs a new review");
+        let approve = format!("{uri}/tools/echo/approve");
+        let review = json!({ "definition_hash": tool["definition_hash"] });
+        let (status, _) = send(&app, Method::POST, &approve, Some(review)).await;
         assert_eq!(status, StatusCode::OK);
 
         let policy = PolicyId::from(crate::ids::DEFAULT_POLICY_ID);
@@ -863,6 +878,55 @@ pub(crate) mod tests {
         let (status, body) = send(&app, Method::PATCH, &uri, Some(replaced)).await;
         assert_eq!(status, StatusCode::OK, "a new secret may move: {body}");
         h.hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_updates_keep_the_stored_secret() {
+        let h = harness().await;
+        let up = upstream().await;
+        let app = admin_app(&h, routes()).await;
+        let (status, created) = send(
+            &app,
+            Method::POST,
+            "/api/admin/mcp/servers",
+            Some(json!({ "slug": "up", "transport": "http", "url": up.url,
+                "auth_secret": "first-secret" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = McpServerId::from(created["server"]["id"].as_str().expect("id"));
+        let stored = h.repo().server(&id).await.expect("server");
+        let old = stored.auth_secret_id.clone().expect("secret");
+        let count = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM secrets")
+                .fetch_one(&h.state.db.read)
+                .await
+                .expect("count")
+        };
+        let before = count().await;
+        sqlx::query(
+            "CREATE TRIGGER refuse_update BEFORE UPDATE ON mcp_servers \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&h.state.db.write)
+        .await
+        .expect("trigger");
+        let mut moved = Url::parse(&up.url).expect("url");
+        moved.set_port(Some(9)).expect("port");
+        let uri = format!("/api/admin/mcp/servers/{id}");
+        for body in [
+            json!({ "auth_secret": "second-secret" }),
+            json!({ "url": moved, "auth_secret": "second-secret" }),
+        ] {
+            let (status, reply) = send(&app, Method::PATCH, &uri, Some(body)).await;
+            assert!(status.is_server_error(), "{status}: {reply}");
+            let server = h.repo().server(&id).await.expect("server");
+            assert_eq!(server.url, stored.url);
+            assert_eq!(server.auth_secret_id.as_ref(), Some(&old));
+            let value = h.state.secrets.get(&old).await.expect("old secret");
+            assert_eq!(secrecy::ExposeSecret::expose_secret(&value), "first-secret");
+            assert_eq!(count().await, before, "the new secret was removed");
+        }
     }
 
     #[tokio::test]

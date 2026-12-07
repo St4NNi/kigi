@@ -4,6 +4,7 @@
 //! call [`invalidate_key`] or [`invalidate_user`].
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -23,6 +24,8 @@ use crate::state::AppState;
 /// Cached entries live this long, which bounds how stale a policy can be.
 const CACHE_TTL: Duration = Duration::from_secs(30);
 const CACHE_CAPACITY: u64 = 10_000;
+/// Loads tried before failing closed while invalidations keep racing them.
+const LOAD_ATTEMPTS: usize = 3;
 
 /// Everything needed to build a principal without touching the database.
 #[derive(Debug)]
@@ -38,6 +41,9 @@ struct CachedKey {
     model_patterns: Vec<String>,
     mcp_servers: Vec<McpServerId>,
     expires_at: Option<i64>,
+    /// `CACHE_EPOCH` when the load started; any later invalidation makes the
+    /// entry stale.
+    epoch: u64,
     /// Last time `last_used_at` was written from this entry.
     last_touch: AtomicI64,
 }
@@ -50,7 +56,8 @@ static CACHE: LazyLock<Cache<[u8; 32], Arc<CachedKey>>> = LazyLock::new(|| {
 });
 
 /// Bumped by every invalidation. A cache miss stores what it loaded only when
-/// no invalidation ran since the load started.
+/// no invalidation ran since the load started, and a hit is used only while
+/// the entry's epoch is current.
 static CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// The presented key: `Authorization: Bearer` wins over `x-api-key`.
@@ -73,6 +80,7 @@ async fn load(
     state: &AppState,
     digest: &[u8; 32],
     now: i64,
+    epoch: u64,
 ) -> Result<Option<CachedKey>, AppError> {
     let Some(key) = keys::find_active_by_digest(&state.db, digest, now).await? else {
         return Ok(None);
@@ -93,6 +101,7 @@ async fn load(
         status: user.status(),
         policy: Arc::new(policy),
         expires_at: key.expires_at,
+        epoch,
         last_touch: AtomicI64::new(key.last_used_at.unwrap_or(i64::MIN)),
     }))
 }
@@ -111,6 +120,23 @@ async fn store(digest: [u8; 32], key: Arc<CachedKey>, epoch: u64) -> bool {
     true
 }
 
+/// Loads and caches a key. A load raced by an invalidation runs again, so the
+/// request sees the change; after [`LOAD_ATTEMPTS`] races it fails closed.
+async fn load_fresh<F, Fut>(digest: [u8; 32], mut load_once: F) -> Result<Arc<CachedKey>, AppError>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = Result<Option<CachedKey>, AppError>>,
+{
+    for _ in 0..LOAD_ATTEMPTS {
+        let epoch = CACHE_EPOCH.load(Ordering::Acquire);
+        let key = Arc::new(load_once(epoch).await?.ok_or(AppError::Unauthorized)?);
+        if store(digest, key.clone(), epoch).await {
+            return Ok(key);
+        }
+    }
+    Err(AppError::Unauthorized)
+}
+
 /// Authenticates an API key request. Never reads cookies.
 pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Principal, AppError> {
     let key = presented_key(headers)
@@ -119,15 +145,12 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Princ
     let digest = api_key_digest(state.keys.api_key_pepper.expose(), key);
     let now = state.clock.now_unix();
     let cached = match CACHE.get(&digest).await {
-        Some(cached) => cached,
-        None => {
-            let epoch = CACHE_EPOCH.load(Ordering::Acquire);
-            let loaded = load(state, &digest, now)
-                .await?
-                .ok_or(AppError::Unauthorized)?;
-            let loaded = Arc::new(loaded);
-            store(digest, loaded.clone(), epoch).await;
-            loaded
+        Some(cached) if cached.epoch == CACHE_EPOCH.load(Ordering::Acquire) => cached,
+        stale => {
+            if stale.is_some() {
+                CACHE.invalidate(&digest).await;
+            }
+            load_fresh(digest, |epoch| load(state, &digest, now, epoch)).await?
         }
     };
     if cached.expires_at.is_some_and(|at| at <= now) || cached.status != UserStatus::Active {
@@ -312,10 +335,6 @@ mod tests {
             .await
             .expect("revoke")
             .expect("row");
-        assert!(
-            authenticate(state, &bearer(&secret)).await.is_ok(),
-            "still cached until invalidated"
-        );
         invalidate_row(&revoked).await;
         assert!(matches!(
             authenticate(state, &bearer(&secret)).await,
@@ -331,7 +350,10 @@ mod tests {
         let (secret, row) = issue_key(state, &user.id, None).await;
         let digest = row.digest_array().expect("digest");
         let epoch = CACHE_EPOCH.load(Ordering::Acquire);
-        let loaded = load(state, &digest, T0).await.expect("load").expect("key");
+        let loaded = load(state, &digest, T0, epoch)
+            .await
+            .expect("load")
+            .expect("key");
         let revoked = keys::revoke_for_user(&state.db, &user.id, &row.id, T0)
             .await
             .expect("revoke")
@@ -346,6 +368,96 @@ mod tests {
             authenticate(state, &bearer(&secret)).await,
             Err(AppError::Unauthorized)
         ));
+    }
+
+    #[tokio::test]
+    async fn raced_loads_retry_and_see_the_change() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let user = testing::user(state, "sam", UserRole::User).await;
+        let (_, row) = issue_key(state, &user.id, None).await;
+        let digest = row.digest_array().expect("digest");
+        let (user_id, key_id) = (&user.id, &row.id);
+        let mut attempts = 0;
+        let revoked = load_fresh(digest, |epoch| {
+            attempts += 1;
+            let first = attempts == 1;
+            async move {
+                let loaded = load(state, &digest, T0, epoch).await;
+                if first {
+                    let row = keys::revoke_for_user(&state.db, user_id, key_id, T0)
+                        .await?
+                        .expect("row");
+                    invalidate_row(&row).await;
+                }
+                loaded
+            }
+        })
+        .await;
+        assert!(matches!(revoked, Err(AppError::Unauthorized)));
+        assert_eq!(attempts, 2, "the revocation is seen by the same request");
+
+        let user = testing::user(state, "tia", UserRole::User).await;
+        let (_, row) = issue_key(state, &user.id, None).await;
+        let digest = row.digest_array().expect("digest");
+        let user_id = &user.id;
+        sqlx::query(
+            "INSERT INTO policies (id, name, model_patterns, mcp_enabled, created_at, \
+             updated_at) VALUES ('narrow', 'narrow', '[]', 0, 0, 0)",
+        )
+        .execute(&state.db.write)
+        .await
+        .expect("policy");
+        let mut attempts = 0;
+        let key = load_fresh(digest, |epoch| {
+            attempts += 1;
+            let first = attempts == 1;
+            async move {
+                let loaded = load(state, &digest, T0, epoch).await;
+                if first {
+                    sqlx::query("UPDATE users SET policy_id = 'narrow' WHERE id = ?")
+                        .bind(user_id)
+                        .execute(&state.db.write)
+                        .await?;
+                    invalidate_user(&state.db, user_id).await?;
+                }
+                loaded
+            }
+        })
+        .await
+        .expect("reloaded");
+        assert_eq!(key.policy.id.as_str(), "narrow");
+        assert!(!key.policy.mcp_enabled);
+        assert!(attempts >= 2);
+    }
+
+    #[tokio::test]
+    async fn stale_cache_hits_are_reloaded() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let user = testing::user(state, "uma", UserRole::User).await;
+        let (secret, row) = issue_key(state, &user.id, None).await;
+        let digest = row.digest_array().expect("digest");
+        for _ in 0..100 {
+            authenticate(state, &bearer(&secret))
+                .await
+                .expect("warm cache");
+            if CACHE.contains_key(&digest) {
+                break;
+            }
+        }
+        keys::revoke_for_user(&state.db, &user.id, &row.id, T0)
+            .await
+            .expect("revoke")
+            .expect("row");
+        invalidate_key(&[0u8; 32]).await;
+        assert!(
+            matches!(
+                authenticate(state, &bearer(&secret)).await,
+                Err(AppError::Unauthorized)
+            ),
+            "an entry older than the last invalidation is loaded again"
+        );
     }
 
     #[tokio::test]

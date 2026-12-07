@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::db::mcp::McpServer;
 use crate::error::AppError;
 use crate::ids::McpServerId;
 
@@ -141,6 +142,25 @@ pub fn definition_hash(
         .to_string()
 }
 
+/// The hash chat approvals pin: `definition_hash` bound to the server's
+/// endpoint (ID, transport, URL, network scope, config key and headers), so
+/// an approval never carries over to a moved server.
+pub fn endpoint_bound_hash(definition_hash: &str, server: &McpServer) -> String {
+    let endpoint = serde_json::json!([
+        server.id.as_str(),
+        server.transport.as_str(),
+        server.url,
+        server.network_scope.as_str(),
+        server.config_key,
+        server.headers,
+        definition_hash,
+    ]);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kigi/mcp-pin/v1\0");
+    hasher.update(canonical_json(&endpoint).as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
 /// Where an exposed name points.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolTarget {
@@ -254,6 +274,56 @@ mod tests {
         table.insert("a", &two, "b__c");
         assert!(table.resolve("a__b__c").is_none());
         assert!(table.resolve("unknown").is_none());
+    }
+
+    #[test]
+    fn pins_bind_the_definition_to_the_endpoint() {
+        use crate::db::mcp::{McpSource, McpTransport};
+        use crate::net::NetworkScope;
+
+        let server = McpServer {
+            id: McpServerId::from("s1"),
+            slug: "s1".into(),
+            name: "s1".into(),
+            transport: McpTransport::Http,
+            url: Some("http://127.0.0.1:9/mcp".into()),
+            network_scope: NetworkScope::Loopback,
+            auth_secret_id: None,
+            headers: std::collections::BTreeMap::from([("x-team".into(), "a".into())]),
+            config_key: None,
+            enabled: true,
+            source: McpSource::Admin,
+            tool_timeout_ms: 1000,
+            status: None,
+            last_error: None,
+            last_synced_at: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let base = endpoint_bound_hash("h1", &server);
+        assert_eq!(base.len(), 64);
+        assert_ne!(base, "h1");
+        let mut same = server.clone();
+        same.name = "Renamed".into();
+        same.enabled = false;
+        same.updated_at = 5;
+        assert_eq!(endpoint_bound_hash("h1", &same), base);
+        assert_ne!(endpoint_bound_hash("h2", &server), base);
+        let edits: [fn(&mut McpServer); 6] = [
+            |s| s.id = McpServerId::from("s2"),
+            |s| s.transport = McpTransport::Stdio,
+            |s| s.url = Some("http://127.0.0.1:10/mcp".into()),
+            |s| s.network_scope = NetworkScope::Private,
+            |s| s.config_key = Some("k".into()),
+            |s| {
+                s.headers.insert("x-team".into(), "b".into());
+            },
+        ];
+        for edit in edits {
+            let mut moved = server.clone();
+            edit(&mut moved);
+            assert_ne!(endpoint_bound_hash("h1", &moved), base);
+        }
     }
 
     #[test]

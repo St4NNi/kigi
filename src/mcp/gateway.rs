@@ -183,17 +183,13 @@ fn listen_hosts(config: &Config) -> Vec<String> {
 }
 
 /// `Host` values the gateway accepts: the public URL's host and the listener
-/// hosts. Empty, which disables the check, on a wildcard bind without a
-/// public URL, where the names clients use are unknown.
+/// hosts. Never empty, since rmcp skips the check for an empty list.
 fn allowed_hosts(config: &Config) -> Vec<String> {
     let public = config
         .server
         .public_url
         .as_ref()
         .and_then(|url| url.host_str());
-    if public.is_none() && config.server.listen.ip().is_unspecified() {
-        return Vec::new();
-    }
     let mut hosts = listen_hosts(config);
     hosts.extend(public.map(str::to_owned));
     hosts
@@ -268,10 +264,11 @@ mod tests {
     use super::{allowed_hosts, routes};
     use crate::auth::principal::{KeyScope, Principal};
     use crate::config::Config;
-    use crate::mcp::hub::testing::{Harness, add_upstream, api_key, harness, upstream};
+    use crate::mcp::hub::testing::{Harness, add_upstream, add_user, api_key, harness, upstream};
 
     /// The gateway of a deployment at `https://kigi.example:8443`.
-    fn app(h: &Harness, principal: std::sync::Arc<Principal>) -> Router {
+    async fn app(h: &Harness, principal: std::sync::Arc<Principal>) -> Router {
+        add_user(h).await;
         let mut state = h.state.clone();
         let mut config = Config::clone(&state.config);
         config.server.public_url = Some("https://kigi.example:8443".parse().expect("url"));
@@ -318,7 +315,7 @@ mod tests {
         let h = harness().await;
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
-        let app = app(&h, api_key(&[KeyScope::Mcp], &[&server.id]));
+        let app = app(&h, api_key(&[KeyScope::Mcp], &[&server.id])).await;
 
         let (status, init) = post(
             &app,
@@ -370,7 +367,7 @@ mod tests {
     #[tokio::test]
     async fn keys_without_mcp_scope_get_403() {
         let h = harness().await;
-        let app = app(&h, api_key(&[KeyScope::Inference], &[]));
+        let app = app(&h, api_key(&[KeyScope::Inference], &[])).await;
         let (status, body) = post(
             &app,
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
@@ -383,7 +380,7 @@ mod tests {
     #[tokio::test]
     async fn foreign_origins_and_hosts_are_rejected() {
         let h = harness().await;
-        let app = app(&h, api_key(&[KeyScope::Mcp], &[]));
+        let app = app(&h, api_key(&[KeyScope::Mcp], &[])).await;
         let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
         let host = "kigi.example:8443";
         let (status, body) = send(&app, host, Some("https://evil.example"), list.clone()).await;
@@ -400,8 +397,28 @@ mod tests {
 
         let loopback = allowed_hosts(&Config::default());
         assert_eq!(loopback, ["localhost", "127.0.0.1", "::1"]);
-        let mut wildcard = Config::default();
-        wildcard.server.listen = "0.0.0.0:8080".parse().expect("addr");
-        assert!(allowed_hosts(&wildcard).is_empty(), "names are unknown");
+    }
+
+    #[tokio::test]
+    async fn wildcard_binds_keep_the_host_check() {
+        let h = harness().await;
+        add_user(&h).await;
+        let mut state = h.state.clone();
+        let mut config = Config::clone(&state.config);
+        config.server.listen = "0.0.0.0:8080".parse().expect("addr");
+        config.server.public_url = None;
+        assert_eq!(allowed_hosts(&config), ["localhost", "127.0.0.1", "::1"]);
+        state.config = std::sync::Arc::new(config);
+        let app = Router::new()
+            .merge(routes(&state))
+            .layer(Extension(api_key(&[KeyScope::Mcp], &[])))
+            .with_state(state);
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let (status, body) = send(&app, "evil.example", None, list.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = send(&app, "evil.example:8080", None, list.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = send(&app, "127.0.0.1:8080", None, list).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 }

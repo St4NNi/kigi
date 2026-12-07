@@ -1,9 +1,13 @@
 //! Policy and API key access checks plus definition hash pinning.
 //! Owned by the MCP hub, gateway and web search workstream.
 
-use crate::auth::principal::{KeyScope, Principal, UserStatus, matches_model_pattern};
+use std::sync::Arc;
+
+use crate::auth::principal::{AuthVia, KeyScope, Principal, UserStatus, matches_model_pattern};
 use crate::db::mcp::{McpGrant, McpServer, McpTool};
+use crate::db::{Db, users};
 use crate::error::AppError;
+use crate::ids::McpServerId;
 
 /// Why a tool is not usable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +49,32 @@ pub fn tool_allowed(patterns: &[String], tool: &str) -> bool {
     patterns
         .iter()
         .any(|pattern| matches_model_pattern(pattern, tool))
+}
+
+/// The principal with account status, role and policy read again, so a change
+/// applies to requests authenticated before it. `None` once the user is gone.
+pub async fn current_principal(
+    db: &Db,
+    principal: &Principal,
+) -> Result<Option<Principal>, AppError> {
+    let Some(user) = users::get(db, &principal.user_id).await? else {
+        return Ok(None);
+    };
+    let policy = users::load_policy(db, user.policy_id.as_ref()).await?;
+    Ok(Some(Principal {
+        status: user.status(),
+        role: user.role(),
+        policy: Arc::new(policy),
+        ..principal.clone()
+    }))
+}
+
+/// The API key's MCP server list, or `None` when every server is allowed.
+pub fn key_servers(principal: &Principal) -> Option<&[McpServerId]> {
+    match &principal.via {
+        AuthVia::ApiKey { mcp_servers, .. } if !mcp_servers.is_empty() => Some(mcp_servers),
+        _ => None,
+    }
 }
 
 /// Checks that do not depend on a server: active user, policy and key scope.
@@ -99,9 +129,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::auth::principal::{AuthVia, PolicySnapshot, UserRole};
+    use crate::auth::principal::{PolicySnapshot, UserRole};
     use crate::db::mcp::{McpSource, McpTransport};
-    use crate::ids::{ApiKeyId, McpServerId, PolicyId, UserId};
+    use crate::ids::{ApiKeyId, PolicyId, UserId};
     use crate::net::NetworkScope;
 
     fn principal(via: AuthVia) -> Principal {
@@ -272,6 +302,14 @@ mod tests {
             check_tool(&p, &server("s1"), Some(&g), &off),
             Err(Denial::ToolDisabled)
         );
+    }
+
+    #[test]
+    fn key_server_lists_are_exposed_for_queries() {
+        assert_eq!(key_servers(&principal(session())), None);
+        assert_eq!(key_servers(&principal(key(&[KeyScope::Mcp], &[]))), None);
+        let narrowed = principal(key(&[KeyScope::Mcp], &["s1"]));
+        assert_eq!(key_servers(&narrowed), Some(&[McpServerId::from("s1")][..]));
     }
 
     #[test]
