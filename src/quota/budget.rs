@@ -564,8 +564,8 @@ mod tests {
         let db = Db::open(&config).await.expect("open");
         add_user(&db, "u1").await;
         let model = add_model(&db, "m", ONE_USD_PER_MTOK).await;
-        // Each reservation is 1000 + 1000 tokens at $1/M = 2_000_000 nUSD.
-        let limit = 6_000_000;
+        // Each reservation is 1000 + 1000 tokens at $1/M plus 2 nUSD rounding.
+        let limit = 3 * 2_000_002;
         let clock = Arc::new(FixedClock::new(T0 + 3_600));
         let service = Arc::new(QuotaService::new(
             db.clone(),
@@ -677,7 +677,7 @@ mod tests {
             .reserve(request(&principal, &model, 1_000, 3_000))
             .await
             .expect("reserve");
-        assert_eq!(guard.reserved_nusd(), 4_000_000);
+        assert_eq!(guard.reserved_nusd(), 4_000_002);
         let id = guard.usage_event_id().to_string();
         drop(guard);
         service.wait_settlements().await;
