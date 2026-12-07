@@ -68,6 +68,13 @@ async fn check_issuer(state: &AppState, issuer: &str, scope: NetworkScope) -> Re
     Ok(())
 }
 
+/// Origin and path of an issuer URL; a trailing slash does not count.
+fn issuer_identity(issuer: &str) -> Option<(String, String)> {
+    let url = Url::parse(issuer).ok()?;
+    let path = url.path().trim_end_matches('/').to_owned();
+    Some((url.origin().ascii_serialization(), path))
+}
+
 async fn read(
     State(state): State<AppState>,
     RequireAdmin(_): RequireAdmin,
@@ -87,6 +94,16 @@ async fn write(
     let client_id = clean(&request.client_id, "client_id", request.enabled)?;
     if !issuer_url.is_empty() {
         check_issuer(&state, &issuer_url, request.network_scope).await?;
+    }
+    let had_secret = current.client_secret_id.is_some() || current.client_secret_env.is_some();
+    if had_secret
+        && request.client_secret.is_none()
+        && issuer_identity(&current.issuer_url) != issuer_identity(&issuer_url)
+    {
+        return Err(AppError::bad_request(
+            "changing OIDC issuer requires explicitly providing or clearing client_secret",
+        )
+        .into());
     }
     let mut scopes = clean_list(&request.scopes, "scope")?;
     if scopes
@@ -297,6 +314,37 @@ mod tests {
             Some(clear),
         )
         .await;
+        assert_eq!(cleared.json["has_client_secret"], false);
+    }
+
+    #[tokio::test]
+    async fn changing_the_issuer_needs_a_client_secret_decision() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let admin = testing::user(state, "root", UserRole::Admin).await;
+        let browser = &sign_in(state, &admin).await;
+        let put = move |body: Value| {
+            call(
+                state,
+                Method::PUT,
+                "/api/admin/oidc",
+                Some(browser),
+                Some(body),
+            )
+        };
+        let mut first = body("http://127.0.0.1:9", "loopback");
+        first["client_secret"] = json!("old-secret");
+        assert_eq!(put(first).await.status, 200);
+        let same = put(body("http://127.0.0.1:9/", "loopback")).await;
+        assert_eq!(same.status, 200, "a trailing slash is the same issuer");
+        let moved = put(body("http://127.0.0.1:10", "loopback")).await;
+        assert_eq!(moved.status, 400, "{:?}", moved.json);
+        let settings = oidc::load_settings(state).await.expect("load");
+        assert_eq!(settings.issuer_url, "http://127.0.0.1:9/");
+        let mut cleared = body("http://127.0.0.1:10", "loopback");
+        cleared["client_secret"] = json!("");
+        let cleared = put(cleared).await;
+        assert_eq!(cleared.status, 200, "{:?}", cleared.json);
         assert_eq!(cleared.json["has_client_secret"], false);
     }
 
