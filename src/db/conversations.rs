@@ -4,6 +4,8 @@
 //! (administrators included) can read or change another user's chats.
 //! Missing and foreign conversations both return `NotFound`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{Db, bool_to_int, int_to_bool};
@@ -163,6 +165,9 @@ pub struct MessageUpdate {
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub error: Option<String>,
+    /// Definition hash of each tool call's tool, by call ID, as shown to the
+    /// user for approval.
+    pub tool_call_pins: BTreeMap<String, String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -433,6 +438,27 @@ impl ConversationRepo {
         rows.into_iter().map(StoredMessage::try_from).collect()
     }
 
+    /// Definition hashes pinned for a message's tool calls, by call ID.
+    pub async fn tool_call_pins(
+        &self,
+        user: &UserId,
+        conversation: &ConversationId,
+        id: &MessageId,
+    ) -> Result<BTreeMap<String, String>, AppError> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT m.tool_call_pins FROM messages m JOIN conversations c \
+             ON c.id = m.conversation_id WHERE m.id = ? AND m.conversation_id = ? AND c.user_id = ?",
+        )
+        .bind(id.as_str())
+        .bind(conversation.as_str())
+        .bind(user.as_str())
+        .fetch_optional(&self.db.read)
+        .await?;
+        let (pins,) = row.ok_or_else(|| AppError::not_found("message"))?;
+        serde_json::from_str(&pins)
+            .map_err(|_| AppError::internal(format!("message {id}: bad tool call pins")))
+    }
+
     pub async fn message(
         &self,
         user: &UserId,
@@ -524,12 +550,13 @@ impl ConversationRepo {
         update: MessageUpdate,
     ) -> Result<(), AppError> {
         let result = sqlx::query(
-            "UPDATE messages SET content = ?, tool_calls = ?, status = ?, input_tokens = ?, \
-             output_tokens = ?, error = ? WHERE id = ? AND conversation_id = ? AND EXISTS \
-             (SELECT 1 FROM conversations c WHERE c.id = ? AND c.user_id = ?)",
+            "UPDATE messages SET content = ?, tool_calls = ?, tool_call_pins = ?, status = ?, \
+             input_tokens = ?, output_tokens = ?, error = ? WHERE id = ? AND conversation_id = ? \
+             AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = ? AND c.user_id = ?)",
         )
         .bind(serde_json::to_string(&update.content)?)
         .bind(serde_json::to_string(&update.tool_calls)?)
+        .bind(serde_json::to_string(&update.tool_call_pins)?)
         .bind(update.status.as_str())
         .bind(update.input_tokens)
         .bind(update.output_tokens)
@@ -615,6 +642,11 @@ mod tests {
         not_found(repo.messages(&bob, &chat.id).await.map(drop));
         not_found(repo.message(&bob, &chat.id, &message.id).await.map(drop));
         not_found(
+            repo.tool_call_pins(&bob, &chat.id, &message.id)
+                .await
+                .map(drop),
+        );
+        not_found(
             repo.update(&bob, &chat.id, ConversationPatch::default(), T0)
                 .await
                 .map(drop),
@@ -631,6 +663,7 @@ mod tests {
             input_tokens: None,
             output_tokens: None,
             error: None,
+            tool_call_pins: BTreeMap::new(),
         };
         not_found(
             repo.finish_message(&bob, &chat.id, &message.id, update)
@@ -693,6 +726,7 @@ mod tests {
             name: "srv__t".into(),
             arguments: "{}".into(),
         }];
+        let pins = BTreeMap::from([("c1".to_owned(), "hash-1".to_owned())]);
         let update = MessageUpdate {
             content: content.clone(),
             tool_calls: calls.clone(),
@@ -700,6 +734,7 @@ mod tests {
             input_tokens: Some(12),
             output_tokens: Some(3),
             error: None,
+            tool_call_pins: pins.clone(),
         };
         repo.finish_message(&alice, &chat.id, &assistant.id, update)
             .await
@@ -720,6 +755,11 @@ mod tests {
         assert_eq!(messages[1].tool_calls, calls);
         assert_eq!(messages[1].status, MessageStatus::PendingApproval);
         assert_eq!(messages[1].input_tokens, Some(12));
+        let stored = repo
+            .tool_call_pins(&alice, &chat.id, &assistant.id)
+            .await
+            .expect("pins");
+        assert_eq!(stored, pins);
         assert!(messages[2].to_message().is_error);
         assert_eq!(
             repo.get(&alice, &chat.id).await.expect("get").updated_at,
