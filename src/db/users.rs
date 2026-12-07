@@ -386,6 +386,7 @@ pub async fn delete(db: &Db, id: &UserId) -> Result<DeletedUser, AppError> {
 }
 
 /// Refreshes an OIDC account. Revokes its sessions when the role changes.
+/// Refuses to demote the last active admin.
 pub async fn sync_oidc(
     db: &Db,
     id: &UserId,
@@ -396,6 +397,14 @@ pub async fn sync_oidc(
     let current = get_in(&mut tx, id)
         .await?
         .ok_or_else(|| AppError::not_found("user"))?;
+    if current.is_active_admin()
+        && profile.role != UserRole::Admin
+        && other_active_admins(&mut tx, id).await? == 0
+    {
+        return Err(AppError::forbidden(
+            "cannot demote the last active administrator; use CLI recovery",
+        ));
+    }
     let sql = format!(
         "UPDATE users SET email = ?, display_name = ?, oidc_groups = ?, role = ?, policy_id = ?, \
          updated_at = ? WHERE id = ?{RETURNING_USER}"
@@ -463,30 +472,61 @@ pub async fn record_login(db: &Db, id: &UserId, now: i64) -> Result<(), AppError
     Ok(())
 }
 
-/// Stores a new password hash. `changed` bumps `password_changed_at` (a real
-/// change); `false` is a transparent rehash with new Argon2 parameters.
-pub async fn set_password_hash(
+/// Transparent rehash with new Argon2 parameters. Writes only while the
+/// stored hash is still `verified`, so it never undoes a password change.
+pub async fn rehash_password(
     db: &Db,
     id: &UserId,
-    hash: &str,
-    changed: bool,
+    verified: &str,
+    fresh: &str,
     now: i64,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let mut tx = db.begin_immediate().await?;
-    sqlx::query(
-        "UPDATE users SET password_hash = ?, \
-         password_changed_at = CASE WHEN ? THEN ? ELSE password_changed_at END, \
-         updated_at = ? WHERE id = ?",
+    let result = sqlx::query(
+        "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ?",
     )
-    .bind(hash)
-    .bind(changed)
-    .bind(now)
+    .bind(fresh)
     .bind(now)
     .bind(id.as_str())
+    .bind(verified)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
+}
+
+/// Self-service password change. Stores `fresh` only while the hash is still
+/// `verified` and revokes every other session in the same transaction.
+/// Returns the number of revoked sessions.
+pub async fn change_password(
+    db: &Db,
+    id: &UserId,
+    verified: &str,
+    fresh: &str,
+    keep_session: &[u8; 32],
+    now: i64,
+) -> Result<u64, AppError> {
+    let mut tx = db.begin_immediate().await?;
+    let result = sqlx::query(
+        "UPDATE users SET password_hash = ?, password_changed_at = ?, updated_at = ? \
+         WHERE id = ? AND password_hash = ?",
+    )
+    .bind(fresh)
+    .bind(now)
+    .bind(now)
+    .bind(id.as_str())
+    .bind(verified)
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Err(AppError::conflict(
+            "the password changed during this request, try again",
+        ));
+    }
+    let revoked = sessions::revoke_others_in(&mut tx, id, keep_session, now).await?;
+    tx.commit().await?;
+    Ok(revoked)
 }
 
 pub async fn policy_exists(db: &Db, id: &PolicyId) -> Result<bool, AppError> {
@@ -729,14 +769,22 @@ pub(crate) mod tests {
         assert_eq!(updated.user.display_name, "Dave D");
         assert_eq!(updated.user.email, None);
         assert_eq!(updated.user.password_changed_at, Some(0));
-        set_password_hash(&db, &user.id, "$argon2id$rehash", false, 9)
+        let rehashed = rehash_password(&db, &user.id, "$argon2id$fake", "$argon2id$rehash", 9)
             .await
             .expect("rehash");
+        assert!(rehashed);
         let row = get(&db, &user.id).await.expect("get").expect("user");
         assert_eq!(row.password_changed_at, Some(0));
-        set_password_hash(&db, &user.id, "$argon2id$new", true, 9)
-            .await
-            .expect("change");
+        change_password(
+            &db,
+            &user.id,
+            "$argon2id$rehash",
+            "$argon2id$new",
+            &[0; 32],
+            9,
+        )
+        .await
+        .expect("change");
         let row = get(&db, &user.id).await.expect("get").expect("user");
         assert_eq!(row.password_changed_at, Some(9));
         assert_eq!(row.password_hash.as_deref(), Some("$argon2id$new"));
@@ -754,5 +802,113 @@ pub(crate) mod tests {
             (0, None),
             "a new password clears the lockout"
         );
+    }
+
+    #[tokio::test]
+    async fn rehash_never_overwrites_a_concurrent_change() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let user = insert(&db, &new_user("fay", UserRole::User), 0)
+            .await
+            .expect("insert");
+        let reset = UserPatch {
+            password_hash: Some("$argon2id$reset".into()),
+            ..UserPatch::default()
+        };
+        update(&db, &user.id, &reset, 5).await.expect("reset");
+        let rehashed = rehash_password(&db, &user.id, "$argon2id$fake", "$argon2id$stale", 6)
+            .await
+            .expect("rehash");
+        assert!(!rehashed);
+        let row = get(&db, &user.id).await.expect("get").expect("user");
+        assert_eq!(row.password_hash.as_deref(), Some("$argon2id$reset"));
+        assert_eq!(row.password_changed_at, Some(5));
+    }
+
+    #[tokio::test]
+    async fn password_change_revokes_other_sessions_atomically() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let user = insert(&db, &new_user("gus", UserRole::User), 0)
+            .await
+            .expect("insert");
+        let (current, other) = ([1u8; 32], [2u8; 32]);
+        for hash in [&current, &other] {
+            let new = sessions::NewSession {
+                user_id: &user.id,
+                token_hash: hash,
+                csrf_token: "csrf",
+                auth_method: crate::auth::session::AuthMethod::Local,
+                ip: None,
+                user_agent: None,
+                idle_secs: 100,
+                absolute_secs: 100,
+            };
+            sessions::create(&db, &new, 0).await.expect("session");
+        }
+        let stale = change_password(
+            &db,
+            &user.id,
+            "$argon2id$moved",
+            "$argon2id$new",
+            &current,
+            1,
+        )
+        .await;
+        assert!(matches!(stale, Err(AppError::Conflict(_))));
+        let row = get(&db, &user.id).await.expect("get").expect("user");
+        assert_eq!(row.password_hash.as_deref(), Some("$argon2id$fake"));
+        assert!(
+            sessions::find_active(&db, &other, 2)
+                .await
+                .expect("find")
+                .is_some(),
+            "a refused change revokes nothing"
+        );
+        let revoked = change_password(
+            &db,
+            &user.id,
+            "$argon2id$fake",
+            "$argon2id$new",
+            &current,
+            1,
+        )
+        .await
+        .expect("change");
+        assert_eq!(revoked, 1);
+        let row = get(&db, &user.id).await.expect("get").expect("user");
+        assert_eq!(row.password_hash.as_deref(), Some("$argon2id$new"));
+        assert_eq!(row.password_changed_at, Some(1));
+        let kept = sessions::find_active(&db, &current, 2).await.expect("find");
+        let gone = sessions::find_active(&db, &other, 2).await.expect("find");
+        assert!(kept.is_some() && gone.is_none());
+    }
+
+    #[tokio::test]
+    async fn oidc_sync_keeps_the_last_admin() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let mut new = new_user("sso-admin", UserRole::Admin);
+        new.password_hash = None;
+        new.oidc = Some(OidcLink {
+            issuer: "https://idp".into(),
+            subject: "sub-1".into(),
+        });
+        let admin = insert(&db, &new, 0).await.expect("admin");
+        let profile = OidcProfile {
+            email: None,
+            display_name: "Sso Admin".into(),
+            groups: Vec::new(),
+            role: UserRole::User,
+            policy_id: None,
+        };
+        let refused = sync_oidc(&db, &admin.id, &profile, 1).await;
+        assert!(matches!(refused, Err(AppError::Forbidden(_))));
+        let row = get(&db, &admin.id).await.expect("get").expect("user");
+        assert!(row.is_active_admin(), "the refused sync changes nothing");
+        insert(&db, &new_user("root", UserRole::Admin), 0)
+            .await
+            .expect("second admin");
+        let demoted = sync_oidc(&db, &admin.id, &profile, 2)
+            .await
+            .expect("demote");
+        assert_eq!(demoted.user.role(), UserRole::User);
     }
 }

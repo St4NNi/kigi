@@ -4,7 +4,7 @@
 //! call [`invalidate_key`] or [`invalidate_user`].
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -48,6 +48,10 @@ static CACHE: LazyLock<Cache<[u8; 32], Arc<CachedKey>>> = LazyLock::new(|| {
         .time_to_live(CACHE_TTL)
         .build()
 });
+
+/// Bumped by every invalidation. A cache miss stores what it loaded only when
+/// no invalidation ran since the load started.
+static CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// The presented key: `Authorization: Bearer` wins over `x-api-key`.
 pub fn presented_key(headers: &HeaderMap) -> Option<&str> {
@@ -93,6 +97,20 @@ async fn load(
     }))
 }
 
+/// Caches a key loaded at `epoch` unless an invalidation ran since. The second
+/// check removes an entry that raced with an invalidation's eviction.
+async fn store(digest: [u8; 32], key: Arc<CachedKey>, epoch: u64) -> bool {
+    if CACHE_EPOCH.load(Ordering::Acquire) != epoch {
+        return false;
+    }
+    CACHE.insert(digest, key).await;
+    if CACHE_EPOCH.load(Ordering::Acquire) != epoch {
+        CACHE.invalidate(&digest).await;
+        return false;
+    }
+    true
+}
+
 /// Authenticates an API key request. Never reads cookies.
 pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Principal, AppError> {
     let key = presented_key(headers)
@@ -103,11 +121,12 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Princ
     let cached = match CACHE.get(&digest).await {
         Some(cached) => cached,
         None => {
+            let epoch = CACHE_EPOCH.load(Ordering::Acquire);
             let loaded = load(state, &digest, now)
                 .await?
                 .ok_or(AppError::Unauthorized)?;
             let loaded = Arc::new(loaded);
-            CACHE.insert(digest, loaded.clone()).await;
+            store(digest, loaded.clone(), epoch).await;
             loaded
         }
     };
@@ -139,16 +158,19 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Princ
 
 /// Drops one key from the cache (revoke, rotate).
 pub async fn invalidate_key(digest: &[u8; 32]) {
+    CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     CACHE.invalidate(digest).await;
 }
 
 /// Drops every cached key (a policy edit can affect many users at once).
 pub fn invalidate_all() {
+    CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     CACHE.invalidate_all();
 }
 
 /// Drops cached keys by raw digest bytes (for example from a deleted user).
 pub async fn invalidate_digests(digests: &[Vec<u8>]) {
+    CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     for digest in digests {
         if let Ok(digest) = <[u8; 32]>::try_from(digest.as_slice()) {
             invalidate_key(&digest).await;
@@ -158,6 +180,7 @@ pub async fn invalidate_digests(digests: &[Vec<u8>]) {
 
 /// Drops every cached key of a user (status, role or policy change).
 pub async fn invalidate_user(db: &Db, user_id: &UserId) -> Result<(), AppError> {
+    CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     let digests = keys::digests_for_user(db, user_id).await?;
     invalidate_digests(&digests).await;
     Ok(())
@@ -165,6 +188,7 @@ pub async fn invalidate_user(db: &Db, user_id: &UserId) -> Result<(), AppError> 
 
 /// Convenience for handlers holding a key row.
 pub async fn invalidate_row(key: &ApiKeyRow) {
+    CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     if let Some(digest) = key.digest_array() {
         invalidate_key(&digest).await;
     }
@@ -275,9 +299,15 @@ mod tests {
         let state = &ctx.state;
         let user = testing::user(state, "pia", UserRole::User).await;
         let (secret, row) = issue_key(state, &user.id, None).await;
-        authenticate(state, &bearer(&secret))
-            .await
-            .expect("warm cache");
+        let digest = row.digest_array().expect("digest");
+        for _ in 0..100 {
+            authenticate(state, &bearer(&secret))
+                .await
+                .expect("warm cache");
+            if CACHE.contains_key(&digest) {
+                break;
+            }
+        }
         let revoked = keys::revoke_for_user(&state.db, &user.id, &row.id, T0 + 1)
             .await
             .expect("revoke")
@@ -287,6 +317,31 @@ mod tests {
             "still cached until invalidated"
         );
         invalidate_row(&revoked).await;
+        assert!(matches!(
+            authenticate(state, &bearer(&secret)).await,
+            Err(AppError::Unauthorized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalidation_during_a_load_prevents_caching() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let user = testing::user(state, "rae", UserRole::User).await;
+        let (secret, row) = issue_key(state, &user.id, None).await;
+        let digest = row.digest_array().expect("digest");
+        let epoch = CACHE_EPOCH.load(Ordering::Acquire);
+        let loaded = load(state, &digest, T0).await.expect("load").expect("key");
+        let revoked = keys::revoke_for_user(&state.db, &user.id, &row.id, T0)
+            .await
+            .expect("revoke")
+            .expect("row");
+        invalidate_row(&revoked).await;
+        assert!(!store(digest, Arc::new(loaded), epoch).await);
+        assert!(
+            !CACHE.contains_key(&digest),
+            "the stale snapshot is not cached"
+        );
         assert!(matches!(
             authenticate(state, &bearer(&secret)).await,
             Err(AppError::Unauthorized)

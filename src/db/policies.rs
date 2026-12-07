@@ -323,7 +323,8 @@ pub async fn update(
     Ok(policy)
 }
 
-/// Deletes a policy that is neither the default nor assigned to any user.
+/// Deletes a policy that is not the default, not assigned to any user and
+/// not mapped to an OIDC group.
 pub async fn delete(db: &Db, id: &PolicyId) -> Result<(), AppError> {
     let mut tx = db.begin_immediate().await?;
     let policy = get(&mut *tx, id)
@@ -340,6 +341,19 @@ pub async fn delete(db: &Db, id: &PolicyId) -> Result<(), AppError> {
         return Err(AppError::conflict(format!(
             "the policy is assigned to {users} users; assign them another policy first"
         )));
+    }
+    let (mapped,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM settings, json_each(settings.value, '$.group_policies') \
+         WHERE settings.key = ? AND json_each.value = ?",
+    )
+    .bind(crate::auth::oidc::SETTINGS_KEY)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if mapped > 0 {
+        return Err(AppError::conflict(
+            "the policy is mapped to single sign-on groups; remove the mapping first",
+        ));
     }
     sqlx::query("DELETE FROM policies WHERE id = ?")
         .bind(id)
@@ -424,6 +438,29 @@ mod tests {
         .expect("user");
         let err = delete(&db, &team.id).await.expect_err("assigned");
         assert!(matches!(err, AppError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn policies_mapped_to_oidc_groups_conflict() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let team = create(&db, 1, named("team")).await.expect("create");
+        let mapped = serde_json::json!({ "group_policies": { "staff": team.id } });
+        let store = |value: String| {
+            sqlx::query(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, 0) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(crate::auth::oidc::SETTINGS_KEY)
+            .bind(value)
+            .execute(&db.write)
+        };
+        store(mapped.to_string()).await.expect("settings");
+        let err = delete(&db, &team.id).await.expect_err("mapped");
+        assert!(matches!(err, AppError::Conflict(_)));
+        store(r#"{"group_policies":{}}"#.to_owned())
+            .await
+            .expect("settings");
+        delete(&db, &team.id).await.expect("no longer mapped");
     }
 
     #[tokio::test]

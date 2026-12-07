@@ -63,6 +63,15 @@ pub async fn setup_required(db: &Db) -> Result<bool, AppError> {
     Ok(users::count(db).await? == 0)
 }
 
+/// Single sign-on waits for setup to create the first admin, so an identity
+/// provider login can never take the operator's place.
+pub async fn require_complete(db: &Db) -> Result<(), AppError> {
+    if setup_required(db).await? {
+        return Err(AppError::forbidden("first-run setup is not complete"));
+    }
+    Ok(())
+}
+
 /// Fields of `POST /auth/setup`.
 pub struct SetupInput {
     pub setup_token: SecretString,

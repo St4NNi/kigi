@@ -147,6 +147,17 @@ impl Config {
         if self.oidc.enabled && (self.oidc.issuer_url.is_none() || self.oidc.client_id.is_none()) {
             return invalid("oidc.enabled requires oidc.issuer_url and oidc.client_id");
         }
+        let cleartext_issuer = self
+            .oidc
+            .issuer_url
+            .as_ref()
+            .is_some_and(|url| url.scheme() != "https");
+        if self.oidc.enabled
+            && self.oidc.network_scope == crate::net::NetworkScope::Public
+            && cleartext_issuer
+        {
+            return invalid("oidc.issuer_url must use https when oidc.network_scope is public");
+        }
         Ok(())
     }
 
@@ -189,6 +200,19 @@ mod tests {
         let err = Config::from_toml_str("[server]\nlisten = \"0.0.0.0:8080\"\n")
             .expect_err("public plain http must be rejected");
         assert!(err.to_string().contains("allow_insecure_http"));
+    }
+
+    #[test]
+    fn rejects_a_public_cleartext_oidc_issuer() {
+        let oidc = "[oidc]\nenabled = true\nclient_id = \"kigi\"\n";
+        let public_http = format!("{oidc}issuer_url = \"http://idp.example.org\"\n");
+        let err = Config::from_toml_str(&public_http).expect_err("public http issuer");
+        assert!(err.to_string().contains("https"), "{err}");
+        let public_https = format!("{oidc}issuer_url = \"https://idp.example.org\"\n");
+        Config::from_toml_str(&public_https).expect("public https issuer");
+        let private_http =
+            format!("{oidc}issuer_url = \"http://idp.internal\"\nnetwork_scope = \"private\"\n");
+        Config::from_toml_str(&private_http).expect("private http issuer");
     }
 
     #[test]

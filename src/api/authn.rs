@@ -1,11 +1,14 @@
 //! `/healthz`, `/auth/status`, `/auth/setup`, `/auth/login`, `/auth/logout`,
 //! `/auth/oidc/*`, plus small helpers shared by the identity handlers.
 
+use std::net::IpAddr;
+
 use axum::extract::{FromRequest, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -15,12 +18,15 @@ use super::dto::identity::{
 };
 use super::errors::ApiError;
 use super::extract::RequestContext;
+use crate::auth::local::VerifiedLogin;
 use crate::auth::oidc::{self, CallbackParams};
 use crate::auth::principal::Principal;
 use crate::auth::session::{self, AuthMethod, CookiePolicy, IssuedSession};
 use crate::auth::setup::{self, SetupInput};
 use crate::auth::{csrf, local};
 use crate::crypto::pq_tls_posture;
+use crate::crypto::token::{generate_csrf_token, generate_session_token};
+use crate::db::sessions::{self, NewSession};
 use crate::db::users::{self, UserRow};
 use crate::error::AppError;
 use crate::state::{AppState, AuditActor, AuditEvent, AuditOutcome};
@@ -167,6 +173,50 @@ async fn setup_admin(
     .await
 }
 
+/// Like [`session::issue`], but the session is created only while the user
+/// is still active and still has the password state that login verified.
+async fn issue_local(
+    state: &AppState,
+    verified: &VerifiedLogin,
+    ip: Option<IpAddr>,
+    user_agent: Option<&str>,
+) -> Result<IssuedSession, AppError> {
+    let (token, hash) = generate_session_token();
+    let csrf_token = generate_csrf_token();
+    let auth = &state.config.auth;
+    let idle_secs = i64::try_from(auth.session_idle_secs).unwrap_or(i64::MAX);
+    let absolute_secs = i64::try_from(auth.session_absolute_secs).unwrap_or(i64::MAX);
+    let new = NewSession {
+        user_id: &verified.user.id,
+        token_hash: &hash,
+        csrf_token: &csrf_token,
+        auth_method: AuthMethod::Local,
+        ip: ip.map(|ip| ip.to_string()),
+        user_agent,
+        idle_secs,
+        absolute_secs,
+    };
+    let session = sessions::create_session_if_password_matches(
+        &state.db,
+        &new,
+        &verified.password_hash,
+        verified.password_changed_at,
+        state.clock.now_unix(),
+    )
+    .await?;
+    let set_cookie = CookiePolicy::from_config(&state.config).set_cookie(
+        session::SESSION_COOKIE,
+        token.expose_secret(),
+        absolute_secs,
+    );
+    Ok(IssuedSession {
+        token,
+        csrf_token,
+        set_cookie,
+        session,
+    })
+}
+
 async fn login(
     State(state): State<AppState>,
     ctx: RequestContext,
@@ -174,16 +224,10 @@ async fn login(
     ApiJson(request): ApiJson<LoginRequest>,
 ) -> Result<Response, ApiError> {
     csrf::check_origin_if_present(&headers, &state.config)?;
-    let user = local::login(&state, &request.login, &request.password, ctx.client_ip).await?;
-    let issued = session::issue(
-        &state,
-        &user,
-        AuthMethod::Local,
-        ctx.client_ip,
-        user_agent(&headers),
-    )
-    .await?;
-    session_response(&state, StatusCode::OK, &user, AuthMethod::Local, &issued).await
+    let verified = local::login(&state, &request.login, &request.password, ctx.client_ip).await?;
+    let issued = issue_local(&state, &verified, ctx.client_ip, user_agent(&headers)).await?;
+    let user = &verified.user;
+    session_response(&state, StatusCode::OK, user, AuthMethod::Local, &issued).await
 }
 
 /// Revokes the current session (CSRF required) and clears the cookie.
@@ -427,12 +471,16 @@ pub(crate) mod http_testing {
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
+    use secrecy::SecretString;
     use serde_json::json;
 
     use super::http_testing::{Browser, call};
+    use crate::auth::local;
     use crate::auth::principal::UserRole;
-    use crate::auth::session::testing::{self, PASSWORD};
+    use crate::auth::session::testing::{self, PASSWORD, T0};
     use crate::auth::setup::init_setup_token;
+    use crate::db::users;
+    use crate::error::AppError;
 
     #[tokio::test]
     async fn health_and_status_are_public() {
@@ -523,6 +571,32 @@ mod tests {
         )
         .await;
         assert_eq!(anonymous.status, 204);
+    }
+
+    #[tokio::test]
+    async fn password_reset_during_login_blocks_the_session() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let user = testing::user(state, "vic", UserRole::User).await;
+        let verified = local::login(state, "vic", &SecretString::from(PASSWORD), None)
+            .await
+            .expect("verified");
+        let fresh = SecretString::from("a password set by an admin");
+        let reset = users::UserPatch {
+            password_hash: Some(state.passwords.hash(&fresh).await.expect("hash")),
+            ..users::UserPatch::default()
+        };
+        users::update(&state.db, &user.id, &reset, T0)
+            .await
+            .expect("reset");
+        let issued = super::issue_local(state, &verified, None, None).await;
+        assert!(matches!(issued, Err(AppError::Unauthorized)));
+        let again = local::login(state, "vic", &fresh, None)
+            .await
+            .expect("new password");
+        super::issue_local(state, &again, None, None)
+            .await
+            .expect("session for the current password");
     }
 
     #[tokio::test]

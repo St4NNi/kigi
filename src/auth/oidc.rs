@@ -30,6 +30,7 @@ use url::Url;
 use super::local::MAX_LOGIN_CHARS;
 use super::principal::UserRole;
 use super::session::CookiePolicy;
+use super::{apikey, setup};
 use crate::config::{Config, OidcConfig};
 use crate::crypto::token::constant_time_eq;
 use crate::db::SettingsRepo;
@@ -292,6 +293,53 @@ fn asymmetric_algs(supported: &[CoreJwsSigningAlgorithm]) -> Vec<CoreJwsSigningA
         .collect()
 }
 
+/// Every discovered endpoint that Kigi or the browser will use.
+fn endpoints(metadata: &CoreProviderMetadata) -> Vec<(&'static str, &Url)> {
+    let mut endpoints = vec![
+        ("issuer", metadata.issuer().url()),
+        (
+            "authorization_endpoint",
+            metadata.authorization_endpoint().url(),
+        ),
+        ("jwks_uri", metadata.jwks_uri().url()),
+    ];
+    if let Some(token) = metadata.token_endpoint() {
+        endpoints.push(("token_endpoint", token.url()));
+    }
+    if let Some(userinfo) = metadata.userinfo_endpoint() {
+        endpoints.push(("userinfo_endpoint", userinfo.url()));
+    }
+    endpoints
+}
+
+/// In public scope every endpoint, including the browser redirect, must use
+/// HTTPS.
+fn require_https(scope: NetworkScope, endpoints: &[(&str, &Url)]) -> Result<(), String> {
+    match endpoints.iter().find(|(_, url)| url.scheme() != "https") {
+        Some((name, _)) if scope == NetworkScope::Public => Err(format!("{name} must use https")),
+        _ => Ok(()),
+    }
+}
+
+/// Checks the discovered endpoints before any redirect or token exchange.
+async fn check_endpoints(
+    state: &AppState,
+    scope: NetworkScope,
+    metadata: &CoreProviderMetadata,
+) -> Result<(), String> {
+    let endpoints = endpoints(metadata);
+    require_https(scope, &endpoints)?;
+    for (name, url) in endpoints {
+        state
+            .http
+            .guard()
+            .check_url(url, scope)
+            .await
+            .map_err(|err| format!("{name} is not allowed: {err}"))?;
+    }
+    Ok(())
+}
+
 async fn discover(
     state: &AppState,
     settings: &OidcSettings,
@@ -299,12 +347,18 @@ async fn discover(
     let http = state.http.oidc(settings.network_scope)?;
     let issuer = IssuerUrl::new(settings.issuer_url.clone())
         .map_err(|_| AppError::bad_request("invalid issuer URL"))?;
+    if settings.network_scope == NetworkScope::Public && issuer.url().scheme() != "https" {
+        return Err(sso_failed("discovery", "a public issuer must use https"));
+    }
     let metadata = CoreProviderMetadata::discover_async(issuer, &http)
         .await
         .map_err(|err| {
             tracing::warn!(error = %err, "OIDC discovery failed");
             AppError::Unavailable("the identity provider could not be reached".into())
         })?;
+    check_endpoints(state, settings.network_scope, &metadata)
+        .await
+        .map_err(|err| sso_failed("discovery", err))?;
     Ok((metadata, http))
 }
 
@@ -351,6 +405,7 @@ pub async fn begin_login(
     return_to: Option<&str>,
 ) -> Result<LoginRedirect, AppError> {
     let settings = configured_settings(state).await?;
+    setup::require_complete(&state.db).await?;
     let prepared = prepare(state, &settings).await?;
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let mut request = prepared
@@ -429,6 +484,7 @@ pub async fn finish_login(
         .filter(|code| !code.is_empty())
         .ok_or_else(|| AppError::bad_request("missing authorization code"))?;
     let settings = configured_settings(state).await?;
+    setup::require_complete(&state.db).await?;
     let prepared = prepare(state, &settings).await?;
     let token = prepared
         .client
@@ -567,12 +623,14 @@ pub async fn provision(
             "your groups are not allowed to use this service",
         ));
     }
-    let mut mapping = map_groups(settings, &identity.groups);
+    let mapping = map_groups(settings, &identity.groups);
     if let Some(Some(policy)) = &mapping.policy_id
         && !users::policy_exists(&state.db, policy).await?
     {
-        tracing::warn!(policy = %policy, "OIDC group policy does not exist, using the default");
-        mapping.policy_id = Some(None);
+        tracing::warn!(policy = %policy, "OIDC group policy does not exist, login refused");
+        return Err(AppError::forbidden(
+            "the policy mapped to your groups does not exist",
+        ));
     }
     let now = state.clock.now_unix();
     let existing = users::by_oidc(&state.db, &identity.issuer, &identity.subject).await?;
@@ -591,9 +649,16 @@ pub async fn provision(
                 role: mapping.role.unwrap_or(user.role()),
                 policy_id: mapping.policy_id.unwrap_or(user.policy_id.clone()),
             };
-            users::sync_oidc(&state.db, &user.id, &profile, now)
+            let synced = users::sync_oidc(&state.db, &user.id, &profile, now)
                 .await?
-                .user
+                .user;
+            if synced.role != user.role
+                || synced.status != user.status
+                || synced.policy_id != user.policy_id
+            {
+                apikey::invalidate_user(&state.db, &synced.id).await?;
+            }
+            synced
         }
         None => {
             if !settings.auto_provision {
@@ -667,15 +732,19 @@ pub async fn test_connection(state: &AppState, settings: &OidcSettings) -> Conne
         Ok(issuer) => issuer,
         Err(_) => return failed("invalid issuer URL".into()),
     };
-    match CoreProviderMetadata::discover_async(issuer, &http).await {
-        Ok(metadata) => ConnectionReport {
-            ok: true,
-            issuer: Some(metadata.issuer().as_str().to_owned()),
-            authorization_endpoint: Some(metadata.authorization_endpoint().as_str().to_owned()),
-            jwks_uri: Some(metadata.jwks_uri().as_str().to_owned()),
-            error: None,
-        },
-        Err(err) => failed(format!("discovery failed: {err}")),
+    let metadata = match CoreProviderMetadata::discover_async(issuer, &http).await {
+        Ok(metadata) => metadata,
+        Err(err) => return failed(format!("discovery failed: {err}")),
+    };
+    if let Err(err) = check_endpoints(state, settings.network_scope, &metadata).await {
+        return failed(err);
+    }
+    ConnectionReport {
+        ok: true,
+        issuer: Some(metadata.issuer().as_str().to_owned()),
+        authorization_endpoint: Some(metadata.authorization_endpoint().as_str().to_owned()),
+        jwks_uri: Some(metadata.jwks_uri().as_str().to_owned()),
+        error: None,
     }
 }
 
@@ -688,8 +757,11 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::auth::principal::KeyScope;
     use crate::auth::session::testing::{self, T0};
     use crate::auth::session::{self, AuthMethod};
+    use crate::crypto::token::generate_api_key;
+    use crate::db::keys::{self, NewApiKey};
     use crate::state::SecretPurpose;
 
     fn identity(subject: &str, groups: &[&str]) -> OidcIdentity {
@@ -863,6 +935,7 @@ mod tests {
     async fn group_changes_apply_on_every_login() {
         let ctx = testing::state().await;
         let state = &ctx.state;
+        testing::user(state, "root", UserRole::Admin).await;
         sqlx::query(
             "INSERT INTO policies (id, name, created_at, updated_at) VALUES ('p-gpu', 'gpu', 0, 0)",
         )
@@ -884,15 +957,15 @@ mod tests {
             .await
             .expect("session")
             .token;
-        let demoted = provision(state, &settings, &identity("sub-9", &["ghost"]))
+        let key = api_key(state, &admin.id).await;
+        let cached = apikey::authenticate(state, &key).await.expect("key");
+        assert_eq!(cached.role, UserRole::Admin);
+        let demoted = provision(state, &settings, &identity("sub-9", &["staff"]))
             .await
             .expect("demote");
         assert_eq!(demoted.role(), UserRole::User);
-        assert_eq!(
-            demoted.policy_id, None,
-            "unknown policies fall back to default"
-        );
-        assert_eq!(demoted.groups(), vec!["ghost".to_owned()]);
+        assert_eq!(demoted.policy_id, None, "unmapped groups get the default");
+        assert_eq!(demoted.groups(), vec!["staff".to_owned()]);
         assert!(
             session::authenticate(state, token.expose_secret())
                 .await
@@ -900,6 +973,58 @@ mod tests {
                 .is_none(),
             "a role change ends existing sessions"
         );
+        let fresh = apikey::authenticate(state, &key).await.expect("key");
+        assert_eq!(fresh.role, UserRole::User, "the key cache was invalidated");
+        let ghost = provision(state, &settings, &identity("sub-9", &["ghost"])).await;
+        assert!(
+            matches!(ghost, Err(AppError::Forbidden(_))),
+            "a missing mapped policy fails closed"
+        );
+        let stored = users::get(&state.db, &admin.id).await.expect("get");
+        assert_eq!(stored.expect("user").groups(), vec!["staff".to_owned()]);
+    }
+
+    async fn api_key(state: &AppState, user: &crate::ids::UserId) -> http::HeaderMap {
+        let generated = generate_api_key(state.keys.api_key_pepper.expose());
+        let new = NewApiKey {
+            user_id: user.clone(),
+            name: "sso".into(),
+            digest: generated.digest,
+            display_hint: generated.display_hint.clone(),
+            scopes: vec![KeyScope::Inference],
+            model_patterns: Vec::new(),
+            mcp_servers: Vec::new(),
+            rpm_limit: None,
+            tpm_limit: None,
+            daily_budget_nusd: None,
+            monthly_budget_nusd: None,
+            expires_at: None,
+        };
+        keys::create(&state.db, &new, 10, T0).await.expect("key");
+        let mut headers = http::HeaderMap::new();
+        let value = format!("Bearer {}", generated.secret.expose_secret());
+        let value = HeaderValue::from_str(&value).expect("header");
+        headers.insert(http::header::AUTHORIZATION, value);
+        headers
+    }
+
+    #[tokio::test]
+    async fn groups_cannot_demote_the_last_admin() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let mut settings = settings();
+        settings.admin_groups = vec!["admins".into()];
+        let admin = provision(state, &settings, &identity("sub-1", &["admins"]))
+            .await
+            .expect("admin");
+        assert!(admin.is_active_admin());
+        let refused = provision(state, &settings, &identity("sub-1", &[])).await;
+        assert!(
+            matches!(refused, Err(AppError::Forbidden(_))),
+            "{refused:?}"
+        );
+        let stored = users::get(&state.db, &admin.id).await.expect("get");
+        assert!(stored.expect("user").is_active_admin());
     }
 
     fn discovery(server: &MockServer, algs: &[&str]) -> Value {
@@ -967,6 +1092,7 @@ mod tests {
         ));
         let server = idp(&["RS256"]).await;
         configure(state, &server).await;
+        testing::user(state, "root", UserRole::Admin).await;
         let redirect = begin_login(state, Some("//evil.test"))
             .await
             .expect("begin");
@@ -1016,6 +1142,7 @@ mod tests {
         let state = &ctx.state;
         let server = idp(&["HS256", "RS256"]).await;
         configure(state, &server).await;
+        testing::user(state, "root", UserRole::Admin).await;
         let redirect = begin_login(state, Some("/chat")).await.expect("begin");
         let url = Url::parse(&redirect.location).expect("url");
         let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
@@ -1050,7 +1177,7 @@ mod tests {
         };
         let result = finish_login(state, &params, Some(&sealed)).await;
         assert!(matches!(result, Err(AppError::Forbidden(_))), "{result:?}");
-        assert_eq!(users::count(&state.db).await.expect("count"), 0);
+        assert_eq!(users::count(&state.db).await.expect("count"), 1);
         let requests = server.received_requests().await.expect("recorded");
         let token_call = requests
             .iter()
@@ -1058,5 +1185,111 @@ mod tests {
             .expect("token request");
         let body = String::from_utf8_lossy(&token_call.body);
         assert!(body.contains("code_verifier="), "PKCE verifier is sent");
+    }
+
+    #[tokio::test]
+    async fn login_waits_for_first_run_setup() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let server = idp(&["RS256"]).await;
+        configure(state, &server).await;
+        let early = begin_login(state, None).await;
+        assert!(matches!(early, Err(AppError::Forbidden(_))), "{early:?}");
+        let login = LoginState {
+            state: "st".into(),
+            nonce: "n".into(),
+            pkce_verifier: "v".into(),
+            return_to: "/".into(),
+            expires_at: T0 + LOGIN_TTL_SECS,
+        };
+        let sealed = seal_login(state, &login).expect("seal");
+        let params = CallbackParams {
+            code: Some("code".into()),
+            state: Some("st".into()),
+            error: None,
+        };
+        let callback = finish_login(state, &params, Some(&sealed)).await;
+        assert!(matches!(callback, Err(AppError::Forbidden(_))));
+        assert_eq!(users::count(&state.db).await.expect("count"), 0);
+        let requests = server.received_requests().await.expect("recorded");
+        assert!(requests.iter().all(|r| r.url.path() != "/token"));
+        testing::user(state, "root", UserRole::Admin).await;
+        begin_login(state, None).await.expect("after setup");
+    }
+
+    fn metadata(authorize: &str, token: &str, jwks: &str) -> CoreProviderMetadata {
+        serde_json::from_value(json!({
+            "issuer": "https://idp.example.org",
+            "authorization_endpoint": authorize,
+            "token_endpoint": token,
+            "jwks_uri": jwks,
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        }))
+        .expect("metadata")
+    }
+
+    #[test]
+    fn public_endpoints_must_use_https() {
+        let (authorize, token, jwks) = (
+            "https://idp.example.org/authorize",
+            "https://idp.example.org/token",
+            "https://idp.example.org/jwks",
+        );
+        let secure = metadata(authorize, token, jwks);
+        assert!(require_https(NetworkScope::Public, &endpoints(&secure)).is_ok());
+        let cleartext = [
+            (
+                "authorization_endpoint",
+                metadata("http://idp.example.org/a", token, jwks),
+            ),
+            (
+                "token_endpoint",
+                metadata(authorize, "http://idp.example.org/t", jwks),
+            ),
+            (
+                "jwks_uri",
+                metadata(authorize, token, "http://idp.example.org/j"),
+            ),
+        ];
+        for (name, advertised) in cleartext {
+            let found = endpoints(&advertised);
+            let err = require_https(NetworkScope::Public, &found).expect_err(name);
+            assert!(err.contains(name), "{err}");
+            assert!(require_https(NetworkScope::Private, &found).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn discovered_endpoints_must_fit_the_network_scope() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        testing::user(state, "root", UserRole::Admin).await;
+        let server = MockServer::start().await;
+        let mut document = discovery(&server, &["RS256"]);
+        document["authorization_endpoint"] = json!("http://169.254.169.254/authorize");
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(document))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "keys": [] })))
+            .mount(&server)
+            .await;
+        configure(state, &server).await;
+        let refused = begin_login(state, None).await;
+        assert!(
+            matches!(refused, Err(AppError::Forbidden(_))),
+            "{refused:?}"
+        );
+        let report = test_connection(state, &load_settings(state).await.expect("load")).await;
+        let error = report.error.unwrap_or_default();
+        assert!(
+            !report.ok && error.contains("authorization_endpoint"),
+            "{error}"
+        );
     }
 }

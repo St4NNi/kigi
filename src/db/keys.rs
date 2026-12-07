@@ -215,7 +215,22 @@ pub async fn revoke_for_user(
     Ok(row)
 }
 
-/// Replaces an active key of the user with `new` in one transaction.
+/// `max_api_keys` of the user's policy, or of the default policy.
+async fn max_keys_in(conn: &mut SqliteConnection, user_id: &UserId) -> Result<i64, AppError> {
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT p.max_api_keys FROM policies p, users u WHERE u.id = ? \
+         AND (p.id = u.policy_id OR p.is_default = 1) ORDER BY (p.id IS u.policy_id) DESC LIMIT 1",
+    )
+    .bind(user_id.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.map(|(max,)| max)
+        .ok_or_else(|| AppError::internal("no default policy"))
+}
+
+/// Replaces an active key of the user with `new` in one transaction. A key
+/// is replaced at most once. The user keeps at most `max_api_keys` current
+/// keys, and at most twice that while replaced keys are in their grace time.
 /// Returns `(new_key, old_key)`; `NotFound` for foreign or inactive keys.
 pub async fn rotate_for_user(
     db: &Db,
@@ -230,26 +245,57 @@ pub async fn rotate_for_user(
         .await?
         .filter(|key| key.is_active(now))
         .ok_or_else(|| AppError::not_found("API key"))?;
+    let (superseded,): (Option<String>,) =
+        sqlx::query_as("SELECT superseded_by FROM api_keys WHERE id = ?")
+            .bind(old.id.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+    if superseded.is_some() {
+        return Err(AppError::conflict("api key was already rotated"));
+    }
+    let (current, active): (i64, i64) = sqlx::query_as(
+        "SELECT coalesce(sum(superseded_by IS NULL), 0), count(*) FROM api_keys \
+         WHERE user_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+    )
+    .bind(user_id.as_str())
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    let max = max_keys_in(&mut tx, user_id).await?;
+    let active_after = active + i64::from(matches!(fate, OldKeyFate::ExpireAt(_)));
+    if current > max || active_after > max.saturating_mul(2) {
+        return Err(AppError::forbidden(format!(
+            "the policy allows at most {max} active API keys"
+        )));
+    }
+    let created = insert_in(&mut tx, new, now).await?;
     match fate {
         OldKeyFate::RevokeNow => {
-            sqlx::query("UPDATE api_keys SET revoked_at = ?, updated_at = ? WHERE id = ?")
-                .bind(now)
-                .bind(now)
-                .bind(old.id.as_str())
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE api_keys SET revoked_at = ?, superseded_by = ?, updated_at = ? \
+                 WHERE id = ?",
+            )
+            .bind(now)
+            .bind(created.id.as_str())
+            .bind(now)
+            .bind(old.id.as_str())
+            .execute(&mut *tx)
+            .await?;
         }
         OldKeyFate::ExpireAt(at) => {
             let at = old.expires_at.map_or(at, |current| current.min(at));
-            sqlx::query("UPDATE api_keys SET expires_at = ?, updated_at = ? WHERE id = ?")
-                .bind(at)
-                .bind(now)
-                .bind(old.id.as_str())
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE api_keys SET expires_at = ?, superseded_by = ?, updated_at = ? \
+                 WHERE id = ?",
+            )
+            .bind(at)
+            .bind(created.id.as_str())
+            .bind(now)
+            .bind(old.id.as_str())
+            .execute(&mut *tx)
+            .await?;
         }
     }
-    let created = insert_in(&mut tx, new, now).await?;
     let old = get_for_user_in(&mut tx, user_id, key_id)
         .await?
         .ok_or_else(|| AppError::not_found("API key"))?;
@@ -442,6 +488,47 @@ pub(crate) mod tests {
             digests_for_user(&db, &user).await.expect("digests").len(),
             3
         );
+    }
+
+    #[tokio::test]
+    async fn grace_rotation_keeps_one_successor_and_the_limit() {
+        let (db, user, _) = setup().await;
+        sqlx::query(
+            "INSERT INTO policies (id, name, max_api_keys, created_at, updated_at) \
+             VALUES ('p-one', 'one', 1, 0, 0)",
+        )
+        .execute(&db.write)
+        .await
+        .expect("policy");
+        sqlx::query("UPDATE users SET policy_id = 'p-one' WHERE id = ?")
+            .bind(user.as_str())
+            .execute(&db.write)
+            .await
+            .expect("assign");
+        let first = create(&db, &new_key(&user, 1), 1, 0).await.expect("key");
+        let grace = OldKeyFate::ExpireAt(1000);
+        let (second, _) = rotate_for_user(&db, &user, &first.id, &new_key(&user, 2), grace, 10)
+            .await
+            .expect("first rotation");
+        let again = rotate_for_user(&db, &user, &first.id, &new_key(&user, 3), grace, 11).await;
+        assert!(matches!(again, Err(AppError::Conflict(_))), "{again:?}");
+        let chained = rotate_for_user(&db, &user, &second.id, &new_key(&user, 4), grace, 12).await;
+        assert!(
+            matches!(chained, Err(AppError::Forbidden(_))),
+            "a third active key exceeds twice the limit"
+        );
+        rotate_for_user(
+            &db,
+            &user,
+            &second.id,
+            &new_key(&user, 5),
+            OldKeyFate::RevokeNow,
+            13,
+        )
+        .await
+        .expect("rotation without grace");
+        let keys = list_for_user(&db, &user).await.expect("list");
+        assert_eq!(keys.iter().filter(|key| key.is_active(14)).count(), 2);
     }
 
     #[tokio::test]

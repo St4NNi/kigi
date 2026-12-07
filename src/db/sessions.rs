@@ -67,14 +67,17 @@ macro_rules! select_sessions {
     };
 }
 
-pub async fn create(db: &Db, new: &NewSession<'_>, now: i64) -> Result<SessionRow, AppError> {
+async fn insert_in(
+    conn: &mut SqliteConnection,
+    new: &NewSession<'_>,
+    now: i64,
+) -> Result<SessionRow, AppError> {
     let absolute = now.saturating_add(new.absolute_secs);
     let idle = now.saturating_add(new.idle_secs).min(absolute);
     let user_agent = new
         .user_agent
         .map(|ua| ua.chars().take(MAX_USER_AGENT_CHARS).collect::<String>());
-    let mut tx = db.begin_immediate().await?;
-    let row = sqlx::query_as::<_, SessionRow>(concat!(
+    Ok(sqlx::query_as::<_, SessionRow>(concat!(
         "INSERT INTO sessions (id, token_hash, user_id, csrf_token, auth_method, ip, user_agent, ",
         "created_at, last_seen_at, idle_expires_at, absolute_expires_at) ",
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ",
@@ -92,8 +95,42 @@ pub async fn create(db: &Db, new: &NewSession<'_>, now: i64) -> Result<SessionRo
     .bind(now)
     .bind(idle)
     .bind(absolute)
-    .fetch_one(&mut *tx)
-    .await?;
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+pub async fn create(db: &Db, new: &NewSession<'_>, now: i64) -> Result<SessionRow, AppError> {
+    let mut tx = db.begin_immediate().await?;
+    let row = insert_in(&mut tx, new, now).await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+/// Creates a local login session only while the user is still active and
+/// still has the verified password hash and change time; else `Unauthorized`.
+pub async fn create_session_if_password_matches(
+    db: &Db,
+    new: &NewSession<'_>,
+    expected_hash: &str,
+    expected_changed_at: Option<i64>,
+    now: i64,
+) -> Result<SessionRow, AppError> {
+    let mut tx = db.begin_immediate().await?;
+    let current: Option<(String, Option<String>, Option<i64>)> =
+        sqlx::query_as("SELECT status, password_hash, password_changed_at FROM users WHERE id = ?")
+            .bind(new.user_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+    let unchanged = current.is_some_and(|(status, hash, changed_at)| {
+        status == "active"
+            && hash.as_deref() == Some(expected_hash)
+            && changed_at == expected_changed_at
+    });
+    if !unchanged {
+        tx.rollback().await?;
+        return Err(AppError::Unauthorized);
+    }
+    let row = insert_in(&mut tx, new, now).await?;
     tx.commit().await?;
     Ok(row)
 }
@@ -171,6 +208,24 @@ pub async fn revoke_all_for_user(db: &Db, user_id: &UserId, now: i64) -> Result<
     Ok(revoked)
 }
 
+pub async fn revoke_others_in(
+    conn: &mut SqliteConnection,
+    user_id: &UserId,
+    keep_hash: &[u8; 32],
+    now: i64,
+) -> Result<u64, AppError> {
+    let result = sqlx::query(
+        "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL \
+         AND token_hash <> ?",
+    )
+    .bind(now)
+    .bind(user_id.as_str())
+    .bind(&keep_hash[..])
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Revokes every session of a user except the one with `keep_hash`.
 pub async fn revoke_others(
     db: &Db,
@@ -179,17 +234,9 @@ pub async fn revoke_others(
     now: i64,
 ) -> Result<u64, AppError> {
     let mut tx = db.begin_immediate().await?;
-    let result = sqlx::query(
-        "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL \
-         AND token_hash <> ?",
-    )
-    .bind(now)
-    .bind(user_id.as_str())
-    .bind(&keep_hash[..])
-    .execute(&mut *tx)
-    .await?;
+    let revoked = revoke_others_in(&mut tx, user_id, keep_hash, now).await?;
     tx.commit().await?;
-    Ok(result.rows_affected())
+    Ok(revoked)
 }
 
 /// Deletes revoked and expired sessions. Returns the number removed.
@@ -265,6 +312,74 @@ mod tests {
             !touch(&db, &session.id, 1300, 100).await.expect("touch"),
             "expired sessions are not revived"
         );
+    }
+
+    #[tokio::test]
+    async fn password_reset_before_insert_blocks_the_session() {
+        let (db, user) = setup().await;
+        let (old, new) = ([1u8; 32], [2u8; 32]);
+        create_session_if_password_matches(
+            &db,
+            &new_session(&user, &old),
+            "$argon2id$fake",
+            Some(0),
+            1,
+        )
+        .await
+        .expect("unchanged password");
+        let reset = users::UserPatch {
+            password_hash: Some("$argon2id$reset".into()),
+            ..users::UserPatch::default()
+        };
+        users::update(&db, &user, &reset, 2).await.expect("reset");
+        let stale = create_session_if_password_matches(
+            &db,
+            &new_session(&user, &new),
+            "$argon2id$fake",
+            Some(0),
+            3,
+        )
+        .await;
+        assert!(matches!(stale, Err(AppError::Unauthorized)));
+        assert!(find_active(&db, &new, 4).await.expect("find").is_none());
+        assert!(find_active(&db, &old, 4).await.expect("find").is_none());
+        let moved = create_session_if_password_matches(
+            &db,
+            &new_session(&user, &new),
+            "$argon2id$reset",
+            Some(0),
+            3,
+        )
+        .await;
+        assert!(
+            matches!(moved, Err(AppError::Unauthorized)),
+            "the change time must match too"
+        );
+        create_session_if_password_matches(
+            &db,
+            &new_session(&user, &new),
+            "$argon2id$reset",
+            Some(2),
+            3,
+        )
+        .await
+        .expect("current password");
+        let disable = users::UserPatch {
+            status: Some(crate::auth::principal::UserStatus::Disabled),
+            ..users::UserPatch::default()
+        };
+        users::update(&db, &user, &disable, 5)
+            .await
+            .expect("disable");
+        let disabled = create_session_if_password_matches(
+            &db,
+            &new_session(&user, &new),
+            "$argon2id$reset",
+            Some(2),
+            6,
+        )
+        .await;
+        assert!(matches!(disabled, Err(AppError::Unauthorized)));
     }
 
     #[tokio::test]
