@@ -408,3 +408,167 @@ impl ConversationRepo {
         Ok(result.rows_affected() > 0)
     }
 }
+
+const MESSAGE_COLUMNS: &str = "SELECT m.id, m.conversation_id, m.seq, m.role, m.content, \
+     m.tool_calls, m.tool_call_id, m.status, m.model_name, m.input_tokens, m.output_tokens, \
+     m.error, m.created_at FROM messages m JOIN conversations c ON c.id = m.conversation_id";
+
+/// Message storage. Ownership is checked through the parent conversation.
+impl ConversationRepo {
+    /// All messages of a conversation in `seq` order.
+    pub async fn messages(
+        &self,
+        user: &UserId,
+        conversation: &ConversationId,
+    ) -> Result<Vec<StoredMessage>, AppError> {
+        self.get(user, conversation).await?;
+        let sql = format!(
+            "{MESSAGE_COLUMNS} WHERE m.conversation_id = ? AND c.user_id = ? ORDER BY m.seq"
+        );
+        let rows: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(conversation.as_str())
+            .bind(user.as_str())
+            .fetch_all(&self.db.read)
+            .await?;
+        rows.into_iter().map(StoredMessage::try_from).collect()
+    }
+
+    pub async fn message(
+        &self,
+        user: &UserId,
+        conversation: &ConversationId,
+        id: &MessageId,
+    ) -> Result<StoredMessage, AppError> {
+        let sql =
+            format!("{MESSAGE_COLUMNS} WHERE m.id = ? AND m.conversation_id = ? AND c.user_id = ?");
+        let row: Option<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(id.as_str())
+            .bind(conversation.as_str())
+            .bind(user.as_str())
+            .fetch_optional(&self.db.read)
+            .await?;
+        row.ok_or_else(|| AppError::not_found("message"))?
+            .try_into()
+    }
+
+    /// Appends a message with the next `seq` and touches the conversation.
+    pub async fn append(
+        &self,
+        user: &UserId,
+        conversation: &ConversationId,
+        new: NewMessage,
+        now: i64,
+    ) -> Result<StoredMessage, AppError> {
+        let content = serde_json::to_string(&new.content)?;
+        let tool_calls = serde_json::to_string(&new.tool_calls)?;
+        let mut tx = self.db.begin_immediate().await?;
+        let touched =
+            sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ? AND user_id = ?")
+                .bind(now)
+                .bind(conversation.as_str())
+                .bind(user.as_str())
+                .execute(&mut *tx)
+                .await?;
+        if touched.rows_affected() == 0 {
+            return Err(not_found());
+        }
+        let (seq,): (i64,) = sqlx::query_as(
+            "SELECT coalesce(max(seq), 0) + 1 FROM messages WHERE conversation_id = ?",
+        )
+        .bind(conversation.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        let id = MessageId::new_v7();
+        sqlx::query(
+            "INSERT INTO messages (id, conversation_id, seq, role, content, tool_calls, \
+             tool_call_id, status, model_name, error, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.as_str())
+        .bind(conversation.as_str())
+        .bind(seq)
+        .bind(role_column(new.role))
+        .bind(content)
+        .bind(tool_calls)
+        .bind(&new.tool_call_id)
+        .bind(new.status.as_str())
+        .bind(&new.model_name)
+        .bind(&new.error)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(StoredMessage {
+            id,
+            conversation_id: conversation.clone(),
+            seq,
+            role: new.role,
+            content: new.content,
+            tool_calls: new.tool_calls,
+            tool_call_id: new.tool_call_id,
+            status: new.status,
+            model_name: new.model_name,
+            input_tokens: None,
+            output_tokens: None,
+            error: new.error,
+            created_at: now,
+        })
+    }
+
+    /// Stores the final state of a streamed message.
+    pub async fn finish_message(
+        &self,
+        user: &UserId,
+        conversation: &ConversationId,
+        id: &MessageId,
+        update: MessageUpdate,
+    ) -> Result<(), AppError> {
+        let result = sqlx::query(
+            "UPDATE messages SET content = ?, tool_calls = ?, status = ?, input_tokens = ?, \
+             output_tokens = ?, error = ? WHERE id = ? AND conversation_id = ? AND EXISTS \
+             (SELECT 1 FROM conversations c WHERE c.id = ? AND c.user_id = ?)",
+        )
+        .bind(serde_json::to_string(&update.content)?)
+        .bind(serde_json::to_string(&update.tool_calls)?)
+        .bind(update.status.as_str())
+        .bind(update.input_tokens)
+        .bind(update.output_tokens)
+        .bind(&update.error)
+        .bind(id.as_str())
+        .bind(conversation.as_str())
+        .bind(conversation.as_str())
+        .bind(user.as_str())
+        .execute(&self.db.write)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(AppError::not_found("message"));
+        }
+        Ok(())
+    }
+
+    /// Moves a message from `from` to `to` atomically. False when the
+    /// message is missing, foreign or no longer in `from`.
+    pub async fn transition(
+        &self,
+        user: &UserId,
+        conversation: &ConversationId,
+        id: &MessageId,
+        from: MessageStatus,
+        to: MessageStatus,
+    ) -> Result<bool, AppError> {
+        let result = sqlx::query(
+            "UPDATE messages SET status = ? WHERE id = ? AND conversation_id = ? AND status = ? \
+             AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = ? AND c.user_id = ?)",
+        )
+        .bind(to.as_str())
+        .bind(id.as_str())
+        .bind(conversation.as_str())
+        .bind(from.as_str())
+        .bind(conversation.as_str())
+        .bind(user.as_str())
+        .execute(&self.db.write)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+}
+
