@@ -1207,3 +1207,285 @@ pub(crate) mod testkit {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use futures::stream;
+    use serde_json::json;
+
+    use super::testkit::*;
+    use super::*;
+    use crate::auth::principal::KeyScope;
+    use crate::llm::{EmbedInput, FinishReason, ToolDefinition};
+    use crate::state::{ModelPricing, PriceTier};
+
+    #[tokio::test]
+    async fn plain_chat_streams_and_settles_completed() {
+        let harness = Harness::chat(vec![text_reply("hi")], Vec::new());
+        let response = harness
+            .service()
+            .chat(
+                inference_ctx(key_principal(&[KeyScope::Inference]), McpMode::Off),
+                user_request("hello"),
+            )
+            .await
+            .expect("chat");
+        assert_eq!(response.model, "test-model");
+        assert!(!response.passthrough);
+        let events = events(response.stream).await;
+        assert!(events.contains(&ChatEvent::TextDelta { text: "hi".into() }));
+        let requests = harness.catalog.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].1.allow_passthrough);
+        assert_eq!(requests[0].0.max_tokens, None);
+        let reservations = harness.quota.reservations();
+        assert_eq!(reservations.len(), 1);
+        assert_eq!(reservations[0].max_output_tokens, 2048);
+        assert!(reservations[0].estimated_input_tokens > 0);
+        let settled = harness.quota.settled();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].status, UsageStatus::Completed);
+        assert_eq!(
+            (
+                settled[0].usage.input_tokens,
+                settled[0].usage.output_tokens
+            ),
+            (10, 5)
+        );
+        assert!(!settled[0].usage_estimated);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_rejects_client_tools() {
+        let harness = Harness::chat(vec![text_reply("hi")], Vec::new());
+        let mut request = user_request("hello");
+        request.tools = vec![ToolDefinition {
+            name: "client_tool".into(),
+            description: None,
+            parameters: json!({"type": "object"}),
+            strict: None,
+        }];
+        let err = harness
+            .service()
+            .chat(
+                inference_ctx(key_principal(&[KeyScope::Inference]), McpMode::Auto),
+                request,
+            )
+            .await
+            .expect_err("rejected");
+        assert_eq!(err.status_code(), 400);
+        assert!(harness.quota.reservations().is_empty());
+        assert!(harness.catalog.requests().is_empty());
+    }
+
+    #[test]
+    fn output_limit_clamps_and_fills() {
+        let free = testkit::model("m", ModelKind::Chat);
+        let user = key_principal(&[KeyScope::Inference]);
+        let limit = output_limit(&user, &free, Some(9000), None);
+        assert_eq!(limit.max_tokens, Some(2048));
+        let limit = output_limit(&user, &free, None, None);
+        assert_eq!((limit.max_tokens, limit.reserve_tokens), (None, 2048));
+
+        let mut capped = policy();
+        capped.max_output_tokens = Some(100);
+        let capped = principal_with("u", capped, user.via.clone());
+        assert_eq!(
+            output_limit(&capped, &free, Some(500), None).max_tokens,
+            Some(100)
+        );
+        assert_eq!(
+            output_limit(&capped, &free, None, None).max_tokens,
+            Some(100)
+        );
+
+        let mut priced = free.clone();
+        priced.max_output_tokens = None;
+        priced.pricing = ModelPricing {
+            tiers: vec![PriceTier {
+                output_micro_usd_per_mtok: 1,
+                ..PriceTier::default()
+            }],
+        };
+        let limit = output_limit(&user, &priced, None, None);
+        assert_eq!(limit.max_tokens, Some(DEFAULT_OUTPUT_TOKENS));
+        assert_eq!(limit.reserve_tokens, u64::from(DEFAULT_OUTPUT_TOKENS));
+        assert_eq!(
+            output_limit(&user, &priced, None, Some(64)).max_tokens,
+            Some(64)
+        );
+
+        let mut budget = policy();
+        budget.daily_budget_nusd = Some(1);
+        let budget = principal_with("u", budget, user.via.clone());
+        assert_eq!(
+            output_limit(&budget, &free, None, None).max_tokens,
+            Some(2048)
+        );
+    }
+
+    #[test]
+    fn passthrough_bodies_get_the_enforced_limit() {
+        let mut origin = Some(OriginBody {
+            dialect: Dialect::OpenAi,
+            body: json!({"model": "m", "max_completion_tokens": 9000}),
+        });
+        bound_origin(&mut origin, Some(100));
+        let body = &origin.as_ref().expect("kept").body;
+        assert_eq!(body["max_completion_tokens"], 100);
+        assert!(body.get("max_tokens").is_none());
+
+        let mut origin = Some(OriginBody {
+            dialect: Dialect::OpenAi,
+            body: json!({"model": "m"}),
+        });
+        bound_origin(&mut origin, Some(100));
+        assert!(origin.is_none());
+
+        let mut origin = Some(OriginBody {
+            dialect: Dialect::Ollama,
+            body: json!({"options": {"num_predict": 7}}),
+        });
+        bound_origin(&mut origin, Some(5));
+        assert_eq!(origin.expect("kept").body["options"]["num_predict"], 5);
+
+        let mut origin = Some(OriginBody {
+            dialect: Dialect::OpenAi,
+            body: json!({"model": "m"}),
+        });
+        bound_origin(&mut origin, None);
+        assert!(origin.is_some());
+    }
+
+    #[tokio::test]
+    async fn missing_upstream_usage_is_estimated() {
+        let reply = vec![
+            StreamFrame::event(ChatEvent::TextDelta {
+                text: "abcdefgh".into(),
+            }),
+            StreamFrame::event(ChatEvent::Finish {
+                reason: FinishReason::Stop,
+            }),
+        ];
+        let harness = Harness::chat(vec![reply], Vec::new());
+        let response = harness
+            .service()
+            .chat(
+                inference_ctx(key_principal(&[KeyScope::Inference]), McpMode::Off),
+                user_request("hello"),
+            )
+            .await
+            .expect("chat");
+        events(response.stream).await;
+        let settled = harness.quota.settled();
+        assert!(settled[0].usage_estimated);
+        assert_eq!(settled[0].usage.output_tokens, 2);
+        assert_eq!(
+            settled[0].usage.input_tokens,
+            harness.quota.reservations()[0].estimated_input_tokens
+        );
+    }
+
+    async fn reserve_guard(harness: &Harness, ctx: &InferenceContext) -> Box<dyn UsageGuard> {
+        let request = ReservationRequest {
+            principal: ctx.principal.clone(),
+            request_id: ctx.request_id.clone(),
+            endpoint: ctx.endpoint,
+            model: testkit::model("test-model", ModelKind::Chat),
+            estimated_input_tokens: 1,
+            max_output_tokens: 1,
+            client_ip: None,
+        };
+        harness.quota.reserve(request).await.expect("reserve")
+    }
+
+    #[tokio::test]
+    async fn stream_errors_settle_failed_and_drops_do_not_complete() {
+        let harness = Harness::chat(Vec::new(), Vec::new());
+        let ctx = inference_ctx(key_principal(&[KeyScope::Inference]), McpMode::Off);
+        let upstream: ChatStream = Box::pin(stream::iter(vec![
+            Ok(StreamFrame::event(ChatEvent::TextDelta {
+                text: "x".into(),
+            })),
+            Err(ProviderError::Timeout("idle".into())),
+        ]));
+        let meter = Meter::new(reserve_guard(&harness, &ctx).await, None, 1, Instant::now());
+        let clock: Arc<dyn Clock> = harness.clock.clone();
+        let items: Vec<_> = metered_stream(upstream, meter, AdmissionPermit::none(), clock.clone())
+            .collect()
+            .await;
+        assert!(items[1].is_err());
+        let settled = harness.quota.settled();
+        assert_eq!(settled[0].status, UsageStatus::Failed);
+        assert_eq!(settled[0].error_code.as_deref(), Some("upstream_timeout"));
+
+        let upstream: ChatStream = Box::pin(stream::iter(text_reply("x").into_iter().map(Ok)));
+        let meter = Meter::new(reserve_guard(&harness, &ctx).await, None, 1, Instant::now());
+        let mut stream = metered_stream(upstream, meter, AdmissionPermit::none(), clock);
+        assert!(stream.next().await.is_some());
+        drop(stream);
+        assert_eq!(harness.quota.settled().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn complete_embed_and_count_tokens() {
+        let mut harness = Harness::chat(vec![text_reply("done")], Vec::new());
+        Arc::get_mut(&mut harness.catalog)
+            .expect("unique")
+            .token_count = Some(42);
+        let service = harness.service();
+        let principal = key_principal(&[KeyScope::Inference]);
+        let request = CompleteRequest {
+            model: "test-model".into(),
+            prompt: "once upon".into(),
+            ..CompleteRequest::default()
+        };
+        let response = service
+            .complete(inference_ctx(principal.clone(), McpMode::Off), request)
+            .await
+            .expect("chat model serves completions");
+        assert_eq!(events(response.stream).await.len(), 4);
+
+        let embedded = service
+            .embed(
+                inference_ctx(principal.clone(), McpMode::Off),
+                EmbedRequest {
+                    model: "embed-model".into(),
+                    input: vec![EmbedInput::Text("a".into()), EmbedInput::Text("b".into())],
+                    ..EmbedRequest::default()
+                },
+            )
+            .await
+            .expect("embed");
+        assert_eq!(embedded.data.len(), 2);
+        let settled = harness.quota.settled();
+        assert_eq!(settled.len(), 2);
+        assert_eq!(settled[1].usage.input_tokens, 3);
+        assert!(!settled[1].usage_estimated);
+
+        let count = service
+            .count_tokens(
+                inference_ctx(principal.clone(), McpMode::Off),
+                user_request("hello"),
+            )
+            .await
+            .expect("count");
+        assert_eq!(
+            count,
+            TokenCount {
+                input_tokens: 42,
+                estimated: false
+            }
+        );
+        let missing = service
+            .embed(
+                inference_ctx(principal, McpMode::Off),
+                EmbedRequest {
+                    model: "test-model".into(),
+                    ..EmbedRequest::default()
+                },
+            )
+            .await
+            .expect_err("chat model is not an embedding model");
+        assert_eq!(missing.status_code(), 404);
+    }
+}
