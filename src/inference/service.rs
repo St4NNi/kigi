@@ -10,7 +10,7 @@ use futures::StreamExt;
 use serde_json::json;
 
 use super::toolloop::{self, AutoLoop, LoopServices};
-use crate::auth::principal::Principal;
+use crate::auth::principal::{KeyScope, Principal};
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::error::AppError;
@@ -490,6 +490,14 @@ impl Inference for InferenceService {
         ctx: InferenceContext,
         mut request: ChatRequest,
     ) -> Result<InferenceStream, AppError> {
+        let principal = &ctx.principal;
+        if ctx.mcp == McpMode::Auto
+            && (!principal.policy.mcp_enabled || !principal.has_scope(KeyScope::Mcp))
+        {
+            return Err(AppError::forbidden(
+                "server-side MCP tools need the mcp scope and an MCP-enabled policy",
+            ));
+        }
         if ctx.mcp == McpMode::Auto && !request.tools.is_empty() {
             return Err(AppError::bad_request(
                 "client tools cannot be combined with server-side MCP tools (X-Kigi-MCP: auto)",
@@ -1268,6 +1276,18 @@ mod tests {
             .service()
             .chat(
                 inference_ctx(key_principal(&[KeyScope::Inference]), McpMode::Auto),
+                request.clone(),
+            )
+            .await
+            .expect_err("forbidden");
+        assert_eq!(err.status_code(), 403);
+        let err = harness
+            .service()
+            .chat(
+                inference_ctx(
+                    key_principal(&[KeyScope::Inference, KeyScope::Mcp]),
+                    McpMode::Auto,
+                ),
                 request,
             )
             .await

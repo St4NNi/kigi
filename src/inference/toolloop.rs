@@ -442,7 +442,10 @@ mod tests {
         let response = harness
             .service()
             .chat(
-                inference_ctx(key_principal(&[KeyScope::Inference]), McpMode::Auto),
+                inference_ctx(
+                    key_principal(&[KeyScope::Inference, KeyScope::Mcp]),
+                    McpMode::Auto,
+                ),
                 user_request("what is new?"),
             )
             .await
@@ -611,7 +614,10 @@ mod tests {
         let response = harness
             .service()
             .chat(
-                inference_ctx(key_principal(&[KeyScope::Inference]), McpMode::Auto),
+                inference_ctx(
+                    key_principal(&[KeyScope::Inference, KeyScope::Mcp]),
+                    McpMode::Auto,
+                ),
                 user_request("hi"),
             )
             .await
