@@ -69,7 +69,7 @@ const axisLabels = computed(() => {
       <span
         v-for="item in axisLabels"
         :key="item.index"
-        class="absolute -translate-x-1/2 first:translate-x-0 last:-translate-x-full"
+        class="absolute -translate-x-1/2 whitespace-nowrap first:translate-x-0 last:-translate-x-full"
         :style="{ left: item.index === 0 ? '0%' : item.index === points.length - 1 ? '100%' : `${((item.index + 0.5) / points.length) * 100}%` }"
       >
         {{ item.label }}
