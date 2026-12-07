@@ -309,3 +309,256 @@ where
         }
     })
 }
+
+#[derive(Debug)]
+struct OpenAiCompat {
+    backend: BackendSnapshot,
+    http: GuardedHttpClient,
+    preset: PresetSpec,
+    headers: HeaderMap,
+}
+
+/// Builds the adapter for one backend.
+pub fn build(config: ProviderConfig) -> Result<Arc<dyn LlmProvider>, ProviderError> {
+    let preset = lookup_preset(config.backend.preset.as_deref());
+    let headers = base_headers(&config.backend, preset.flags.auth_style)?;
+    Ok(Arc::new(OpenAiCompat {
+        backend: config.backend,
+        http: config.http,
+        preset,
+        headers,
+    }))
+}
+
+impl OpenAiCompat {
+    fn options(&self) -> EncodeOptions<'_> {
+        EncodeOptions {
+            include_usage: self.preset.flags.supports_include_usage,
+            max_tokens_field: self.preset.flags.max_tokens_field,
+            extra_params: &self.backend.extra_params,
+        }
+    }
+
+    fn azure_url(&self, segments: &[&str]) -> Result<Url, ProviderError> {
+        let root = strip_suffix(&self.backend.base_url, &["/openai/v1", "/openai"]);
+        let mut url = endpoint(&root, segments)?;
+        let version = self.backend.api_version.as_deref();
+        url.query_pairs_mut()
+            .append_pair("api-version", version.unwrap_or(AZURE_API_VERSION));
+        Ok(url)
+    }
+
+    /// URL of an inference operation; Azure puts the model in the path.
+    fn operation_url(&self, model: &str, operation: &[&str]) -> Result<Url, ProviderError> {
+        validate_model_name(model)?;
+        if !self.preset.flags.azure_deployment_urls {
+            return endpoint(&self.backend.base_url, operation);
+        }
+        if model.contains('/') || model.chars().all(|c| c == '.') {
+            return Err(ProviderError::InvalidRequest(
+                "invalid Azure deployment name".into(),
+            ));
+        }
+        let mut segments = vec!["openai", "deployments", model];
+        segments.extend_from_slice(operation);
+        self.azure_url(&segments)
+    }
+
+    fn models_url(&self) -> Result<Url, ProviderError> {
+        if self.preset.flags.azure_deployment_urls {
+            self.azure_url(&["openai", "models"])
+        } else {
+            endpoint(&self.backend.base_url, &["models"])
+        }
+    }
+
+    async fn get(&self, url: Url) -> Result<Vec<u8>, ProviderError> {
+        let request = self.http.get(url).map_err(net_error)?;
+        let request = request
+            .headers(self.headers.clone())
+            .header(ACCEPT, "application/json");
+        let timeouts = &self.backend.timeouts;
+        fetch(
+            request,
+            &self.backend,
+            timeouts.first_byte,
+            timeouts.total,
+            MAX_JSON_BYTES,
+        )
+        .await
+    }
+
+    fn post(
+        &self,
+        url: Url,
+        body: &Value,
+        accept: &'static str,
+    ) -> Result<RequestBuilder, ProviderError> {
+        let request = self.http.post(url).map_err(net_error)?;
+        Ok(request
+            .headers(self.headers.clone())
+            .header(ACCEPT, accept)
+            .json(body))
+    }
+
+    async fn open_stream(
+        &self,
+        url: Url,
+        body: &Value,
+        limits: CallLimits,
+        decoder: StreamDecoder,
+        passthrough: bool,
+        completion: bool,
+    ) -> Result<ChatStream, ProviderError> {
+        let deadline = Instant::now() + limits.total_timeout;
+        let request = self.post(url, body, "text/event-stream")?;
+        let wait = limits.first_byte_timeout.min(limits.total_timeout);
+        let response = send(request, wait).await?;
+        if !response.status().is_success() {
+            return Err(error_from(response, &self.backend, limits.idle_timeout).await);
+        }
+        let ctx = StreamContext {
+            limits,
+            deadline,
+            decoder,
+            passthrough,
+            completion,
+        };
+        Ok(event_stream(response.bytes_stream(), ctx))
+    }
+
+    /// A llama.cpp probe (`/props`, `/slots`); disabled or failing probes give `None`.
+    async fn probe(&self, name: &str) -> Option<Value> {
+        let root = strip_suffix(&self.backend.base_url, &["/v1"]);
+        let body = self.get(endpoint(&root, &[name]).ok()?).await.ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+}
+
+#[async_trait]
+impl LlmProvider for OpenAiCompat {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenaiCompat
+    }
+
+    fn dialect(&self) -> Dialect {
+        Dialect::OpenAi
+    }
+
+    fn backend(&self) -> &BackendSnapshot {
+        &self.backend
+    }
+
+    async fn chat(&self, call: ChatCall) -> Result<ChatStream, ProviderError> {
+        let url = self.operation_url(&call.upstream_model, &["chat", "completions"])?;
+        let options = self.options();
+        let body = match &call.request.origin {
+            Some(origin) if call.passthrough && origin.dialect == Dialect::OpenAi => {
+                codec::passthrough_chat_body(&origin.body, &call.upstream_model, &options)?
+            }
+            _ => codec::encode_chat_request(&call.request, &call.upstream_model, &options),
+        };
+        let fields = self.preset.flags.reasoning_fields;
+        let id = format!("chatcmpl-{}", call.request_id);
+        let decoder = StreamDecoder::new(fields, id, call.upstream_model);
+        self.open_stream(url, &body, call.limits, decoder, call.passthrough, false)
+            .await
+    }
+
+    async fn complete(&self, call: CompleteCall) -> Result<ChatStream, ProviderError> {
+        let url = self.operation_url(&call.upstream_model, &["completions"])?;
+        let options = self.options();
+        let body = match &call.request.origin {
+            Some(origin) if call.passthrough && origin.dialect == Dialect::OpenAi => {
+                codec::passthrough_complete_body(&origin.body, &call.upstream_model, &options)?
+            }
+            _ => codec::encode_complete_request(&call.request, &call.upstream_model, &options),
+        };
+        let fields = self.preset.flags.reasoning_fields;
+        let id = format!("cmpl-{}", call.request_id);
+        let decoder = StreamDecoder::new(fields, id, call.upstream_model);
+        self.open_stream(url, &body, call.limits, decoder, call.passthrough, true)
+            .await
+    }
+
+    async fn embed(&self, call: EmbedCall) -> Result<EmbedResponse, ProviderError> {
+        let url = self.operation_url(&call.upstream_model, &["embeddings"])?;
+        let body = codec::encode_embed_request(&call.request, &call.upstream_model);
+        let request = self.post(url, &body, "application/json")?;
+        let limits = &call.limits;
+        let wait = limits.first_byte_timeout;
+        let bytes = fetch(
+            request,
+            &self.backend,
+            wait,
+            limits.total_timeout,
+            limits.max_response_bytes,
+        );
+        codec::decode_embed_response(&bytes.await?, &call.upstream_model)
+    }
+
+    /// Azure deployments cannot be listed with the data-plane key; they are configured by hand.
+    async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        if self.preset.flags.azure_deployment_urls {
+            return Ok(Vec::new());
+        }
+        codec::decode_models_list(&self.get(self.models_url()?).await?)
+    }
+
+    /// llama.cpp: the served model with the runtime context from `/props` or `/slots`.
+    async fn loaded_models(&self) -> Result<Vec<LoadedModelInfo>, ProviderError> {
+        let flags = self.preset.flags;
+        if !flags.supports_props && !flags.supports_slots {
+            return Ok(Vec::new());
+        }
+        let models = self.list_models().await?;
+        let props = if flags.supports_props {
+            self.probe("props").await
+        } else {
+            None
+        };
+        let slots = if flags.supports_slots {
+            self.probe("slots").await
+        } else {
+            None
+        };
+        let n_ctx = props
+            .as_ref()
+            .and_then(|props| props.pointer("/default_generation_settings/n_ctx"))
+            .or_else(|| slots.as_ref().and_then(|slots| slots.pointer("/0/n_ctx")))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let loaded = models.into_iter().map(|model| LoadedModelInfo {
+            context_length: n_ctx.or(model.context_window),
+            id: model.id,
+            size_vram_bytes: None,
+            expires_at: None,
+        });
+        Ok(loaded.collect())
+    }
+
+    /// `/health` where the preset has one (503 means a model is loading),
+    /// otherwise or when it is missing the model list.
+    async fn health(&self) -> Result<(), ProviderError> {
+        let path = self.preset.flags.health_path.trim_start_matches('/');
+        if !path.is_empty() {
+            let root = strip_suffix(&self.backend.base_url, &["/v1"]);
+            let segments: Vec<&str> = path.split('/').collect();
+            match self.get(endpoint(&root, &segments)?).await {
+                Ok(_) => return Ok(()),
+                Err(ProviderError::Http { status: 503, .. } | ProviderError::Overloaded(_)) => {
+                    return Err(ProviderError::Overloaded(
+                        "backend is loading a model".into(),
+                    ));
+                }
+                Err(ProviderError::Http {
+                    status: 404 | 405 | 501,
+                    ..
+                }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.get(self.models_url()?).await.map(drop)
+    }
+}
+
