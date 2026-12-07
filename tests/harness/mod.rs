@@ -160,15 +160,18 @@ impl Kigi {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await.expect("send");
-        let status = response.status();
-        let headers = response.headers().clone();
-        let text = response.text().await.expect("body");
-        Reply {
-            status,
-            headers,
-            text,
-        }
+        read(request.send().await.expect("send")).await
+    }
+
+    /// One JSON-RPC request to the `/mcp` gateway.
+    pub async fn mcp(&self, key: &str, body: Value) -> Reply {
+        let request = self
+            .client
+            .post(format!("{}/mcp", self.base))
+            .bearer_auth(key)
+            .header("accept", "application/json, text/event-stream")
+            .json(&body);
+        read(request.send().await.expect("send")).await
     }
 
     pub async fn get(&self, path: &str, auth: Auth<'_>) -> Reply {
@@ -297,6 +300,17 @@ impl Kigi {
         let path = format!("/api/admin/models/{model_id}/prices");
         let reply = self.put(&path, Auth::Session(admin), tiers).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    }
+}
+
+async fn read(response: reqwest::Response) -> Reply {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let text = response.text().await.expect("body");
+    Reply {
+        status,
+        headers,
+        text,
     }
 }
 
