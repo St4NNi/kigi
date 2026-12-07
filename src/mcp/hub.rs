@@ -468,18 +468,27 @@ async fn close_slot(slot: &tokio::sync::Mutex<Slot>) {
     }
 }
 
+/// Session slots and eviction epochs, under one lock.
+#[derive(Default)]
+struct Sessions {
+    slots: HashMap<McpServerId, Arc<tokio::sync::Mutex<Slot>>>,
+    /// Bumped by every eviction; a session opened under an older value is
+    /// closed instead of cached.
+    epochs: HashMap<McpServerId, u64>,
+}
+
 /// The MCP tool hub: access checks, hash pinning, upstream sessions and the
 /// built-in web search.
 pub struct McpHub {
     deps: HubDeps,
-    slots: Mutex<HashMap<McpServerId, Arc<tokio::sync::Mutex<Slot>>>>,
+    sessions: Mutex<Sessions>,
 }
 
 impl McpHub {
     pub fn new(deps: HubDeps) -> Self {
         Self {
             deps,
-            slots: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(Sessions::default()),
         }
     }
 
@@ -502,9 +511,10 @@ impl McpHub {
     /// Closes every upstream session (stdio children exit or are killed).
     pub async fn shutdown(&self) {
         let slots: Vec<_> = self
-            .slots
+            .sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .slots
             .drain()
             .map(|(_, slot)| slot)
             .collect();
@@ -513,18 +523,37 @@ impl McpHub {
         }
     }
 
-    fn slot(&self, id: &McpServerId) -> Arc<tokio::sync::Mutex<Slot>> {
-        self.slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(id.clone())
-            .or_default()
-            .clone()
+    /// The server's slot and its current eviction epoch.
+    fn slot(&self, id: &McpServerId) -> (Arc<tokio::sync::Mutex<Slot>>, u64) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let epoch = sessions.epochs.get(id).copied().unwrap_or(0);
+        (sessions.slots.entry(id.clone()).or_default().clone(), epoch)
+    }
+
+    /// Caches a new session unless the server was evicted, disabled or changed
+    /// while it connected; then the connection is returned to be closed.
+    async fn publish(
+        &self,
+        server: &McpServer,
+        epoch: u64,
+        slot: &mut Slot,
+        wanted: String,
+        connection: Connection,
+    ) -> Option<Connection> {
+        let current = self.deps.repo().find_server(&server.id).await;
+        let unchanged =
+            matches!(&current, Ok(Some(now)) if now.enabled && fingerprint(now) == wanted);
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if !unchanged || sessions.epochs.get(&server.id).copied().unwrap_or(0) != epoch {
+            return Some(connection);
+        }
+        slot.connection = Some((wanted, connection));
+        None
     }
 
     /// A live session for `server`, connecting with backoff when needed.
     async fn peer(&self, server: &McpServer) -> Result<Peer<RoleClient>, AppError> {
-        let slot = self.slot(&server.id);
+        let (slot, epoch) = self.slot(&server.id);
         let mut slot = slot.lock().await;
         let wanted = fingerprint(server);
         if let Some((current, connection)) = &slot.connection
@@ -546,7 +575,18 @@ impl McpHub {
                 slot.failures = 0;
                 slot.retry_at = None;
                 let peer = connection.client.peer().clone();
-                slot.connection = Some((wanted, connection));
+                if let Some(mut stale) = self
+                    .publish(server, epoch, &mut slot, wanted, connection)
+                    .await
+                {
+                    let closed = stale.client.close_with_timeout(Duration::from_secs(5));
+                    if let Err(err) = closed.await {
+                        tracing::debug!(error = %err, "MCP session did not close cleanly");
+                    }
+                    return Err(AppError::Unavailable(
+                        "the MCP server changed while connecting".into(),
+                    ));
+                }
                 repo.set_status(&server.id, "connected", None, false)
                     .await?;
                 Ok(peer)
@@ -563,7 +603,7 @@ impl McpHub {
     }
 
     async fn invalidate(&self, id: &McpServerId) {
-        let slot = self.slot(id);
+        let (slot, _) = self.slot(id);
         slot.lock().await.connection = None;
     }
 
@@ -777,12 +817,15 @@ impl ToolHub for McpHub {
         Ok(output)
     }
 
+    /// Closes the cached session and bumps the server's epoch, so a connect
+    /// already under way is not cached either.
     async fn evict_server(&self, server_id: &McpServerId) {
-        let slot = self
-            .slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(server_id);
+        let slot = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let epoch = sessions.epochs.entry(server_id.clone()).or_default();
+            *epoch = epoch.wrapping_add(1);
+            sessions.slots.remove(server_id)
+        };
         if let Some(slot) = slot {
             close_slot(&slot).await;
         }
@@ -1149,7 +1192,33 @@ pub(crate) mod testing {
         }
     }
 
+    /// Holds upstream requests while closed and reports each one it holds.
+    #[derive(Clone)]
+    pub(crate) struct Gate {
+        pub open: Arc<tokio::sync::watch::Sender<bool>>,
+        pub held: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    impl Gate {
+        async fn pass(&self) {
+            let mut open = self.open.subscribe();
+            if !*open.borrow() {
+                let _ = self.held.send(());
+            }
+            let _ = open.wait_for(|open| *open).await;
+        }
+    }
+
     pub(crate) async fn upstream() -> Upstream {
+        serve(None).await
+    }
+
+    /// An upstream whose requests pass through `gate`.
+    pub(crate) async fn gated_upstream(gate: Gate) -> Upstream {
+        serve(Some(gate)).await
+    }
+
+    async fn serve(gate: Option<Gate>) -> Upstream {
         let description = Arc::new(Mutex::new("Echoes text back".to_owned()));
         let handler = EchoServer {
             description: description.clone(),
@@ -1165,7 +1234,18 @@ pub(crate) mod testing {
             Arc::new(NeverSessionManager::default()),
             config,
         );
-        let router = Router::new().route_service("/mcp", service);
+        let mut router = Router::new().route_service("/mcp", service);
+        if let Some(gate) = gate {
+            router = router.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let gate = gate.clone();
+                    async move {
+                        gate.pass().await;
+                        next.run(request).await
+                    }
+                },
+            ));
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1186,9 +1266,10 @@ pub(crate) mod testing {
     /// Whether the hub holds a session for the server.
     pub(crate) async fn has_session(hub: &McpHub, id: &McpServerId) -> bool {
         let slot = hub
-            .slots
+            .sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .slots
             .get(id)
             .cloned();
         match slot {
@@ -1251,7 +1332,10 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::testing::{Harness, add_upstream, add_user, api_key, has_session, session, upstream};
+    use super::testing::{
+        Gate, Harness, add_upstream, add_user, api_key, gated_upstream, has_session, session,
+        upstream,
+    };
     use super::*;
     use crate::auth::principal::{KeyScope, UserRole};
     use crate::ids::{PolicyId, RequestId};
@@ -1654,6 +1738,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evictions_during_a_connect_are_not_cached() {
+        let h = ready().await;
+        let (open, _) = tokio::sync::watch::channel(true);
+        let (held, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Gate {
+            open: Arc::new(open),
+            held,
+        };
+        let up = gated_upstream(gate.clone()).await;
+        let server = add_upstream(&h, &up).await;
+        gate.open.send_replace(false);
+        let connecting = tokio::spawn({
+            let (hub, server) = (h.hub.clone(), server.clone());
+            async move { hub.peer(&server).await.map(|_| ()) }
+        });
+        arrivals
+            .recv()
+            .await
+            .expect("the connect reached the upstream");
+        let evicting = tokio::spawn({
+            let (hub, id) = (h.hub.clone(), server.id.clone());
+            async move { hub.evict_server(&id).await }
+        });
+        let evicted = async {
+            while h
+                .hub
+                .sessions
+                .lock()
+                .expect("lock")
+                .slots
+                .contains_key(&server.id)
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), evicted)
+            .await
+            .expect("eviction started");
+        gate.open.send_replace(true);
+        let err = connecting
+            .await
+            .expect("join")
+            .expect_err("evicted while connecting");
+        assert_eq!(err.status_code(), 503);
+        evicting.await.expect("join");
+        assert!(!has_session(&h.hub, &server.id).await, "nothing was cached");
+
+        let user = session(UserRole::User);
+        h.hub
+            .call_tool(&user, invocation("up__echo", json!({})))
+            .await
+            .expect("the next call connects again");
+        assert!(has_session(&h.hub, &server.id).await);
+        h.hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn disabled_servers_are_not_reconnected() {
+        let h = ready().await;
+        let up = upstream().await;
+        let loaded = add_upstream(&h, &up).await;
+        h.repo()
+            .set_enabled(&loaded.id, false)
+            .await
+            .expect("disable");
+        h.hub.evict_server(&loaded.id).await;
+        let err = h
+            .hub
+            .peer(&loaded)
+            .await
+            .expect_err("a call that loaded the server before it was disabled");
+        assert_eq!(err.status_code(), 503);
+        assert!(!has_session(&h.hub, &loaded.id).await);
+    }
+
+    #[tokio::test]
     async fn evicting_a_server_closes_its_session() {
         let h = ready().await;
         let up = upstream().await;
@@ -1669,7 +1829,14 @@ mod tests {
 
         h.hub.evict_server(&server.id).await;
         assert!(!has_session(&h.hub, &server.id).await);
-        assert!(!h.hub.slots.lock().expect("lock").contains_key(&server.id));
+        assert!(
+            !h.hub
+                .sessions
+                .lock()
+                .expect("lock")
+                .slots
+                .contains_key(&server.id)
+        );
         assert!(peer.is_transport_closed(), "the session was closed");
         h.hub.evict_server(&server.id).await;
     }
