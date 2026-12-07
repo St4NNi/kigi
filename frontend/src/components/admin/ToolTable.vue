@@ -2,8 +2,8 @@
 import { LoaderCircle, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-vue-next'
 import { ref } from 'vue'
 
-import { api, seg } from '../../api/client'
-import type { McpServer, McpTool } from '../../api/types'
+import { ApiError, api, seg } from '../../api/client'
+import type { ApproveToolRequest, McpServer, McpTool } from '../../api/types'
 import { formatDateTime, shortHash } from '../../lib/format'
 import { useToastStore } from '../../stores/toast'
 import Badge from '../ui/Badge.vue'
@@ -11,7 +11,7 @@ import Modal from '../ui/Modal.vue'
 import Toggle from '../ui/Toggle.vue'
 
 const props = defineProps<{ server: McpServer }>()
-const emit = defineEmits<{ updated: [tool: McpTool] }>()
+const emit = defineEmits<{ updated: [tool: McpTool]; stale: [] }>()
 const toast = useToastStore()
 
 const busy = ref<string | null>(null)
@@ -32,14 +32,19 @@ const pins = {
 async function approve(tool: McpTool, enabled: boolean, autoRun: boolean): Promise<void> {
   busy.value = tool.name
   try {
+    const body: ApproveToolRequest = { definition_hash: tool.definition_hash, enabled, auto_run: autoRun }
     const result = await api.post<{ tool: McpTool }>(
       `/api/admin/mcp/servers/${seg(props.server.id)}/tools/${seg(tool.name)}/approve`,
-      { enabled, auto_run: autoRun },
+      body,
     )
     emit('updated', result.tool)
     reviewing.value = null
   } catch (err) {
     toast.error(err, 'Could not update the tool')
+    if (err instanceof ApiError && err.status === 409) {
+      reviewing.value = null
+      emit('stale')
+    }
   } finally {
     busy.value = null
   }

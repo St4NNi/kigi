@@ -4,7 +4,7 @@
 //! Lite Chat, which adds approval pauses; [`run_auto_tool_loop`] drives the
 //! unattended loop behind `X-Kigi-MCP: auto`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -123,6 +123,18 @@ impl LoopGuard {
     }
 }
 
+/// How the tool calls of one model turn were authorized. The hub checks the
+/// stored tool against it when each call runs.
+#[derive(Debug, Clone, Copy)]
+pub enum CallApproval<'a> {
+    /// No one approved the calls: each tool must still be `auto_run` with
+    /// the definition the model was shown.
+    AutoRun,
+    /// The user approved the calls: each runs only the definition pinned
+    /// for its call ID when the approval was requested.
+    UserApproved(&'a BTreeMap<String, String>),
+}
+
 fn parse_arguments(arguments: &str) -> Result<Value, String> {
     if arguments.trim().is_empty() {
         return Ok(Value::Object(serde_json::Map::new()));
@@ -140,10 +152,20 @@ async fn execute_one(
     request_id: &RequestId,
     call: &ToolCall,
     known: &HashMap<String, ToolDescriptor>,
+    approval: CallApproval<'_>,
 ) -> ToolResult {
-    if !known.contains_key(&call.name) {
+    let Some(descriptor) = known.get(&call.name) else {
         return ToolResult::error(call, format!("tool {} is not available", call.name));
-    }
+    };
+    let (expected, require_auto_run) = match approval {
+        CallApproval::AutoRun => (descriptor.definition_hash.clone(), true),
+        CallApproval::UserApproved(pins) => match pins.get(&call.id) {
+            Some(hash) => (hash.clone(), false),
+            None => {
+                return ToolResult::error(call, format!("tool {} was not approved", call.name));
+            }
+        },
+    };
     let arguments = match parse_arguments(&call.arguments) {
         Ok(arguments) => arguments,
         Err(message) => return ToolResult::error(call, message),
@@ -153,6 +175,8 @@ async fn execute_one(
         arguments,
         request_id: request_id.clone(),
         call_id: Some(call.id.clone()),
+        expected_definition_hash: Some(expected),
+        require_auto_run,
     };
     match hub.call_tool(principal, invocation).await {
         Ok(output) => ToolResult {
@@ -173,6 +197,7 @@ pub async fn execute_tool_calls(
     request_id: &RequestId,
     calls: &[ToolCall],
     known: &HashMap<String, ToolDescriptor>,
+    approval: CallApproval<'_>,
 ) -> Vec<ToolResult> {
     // Boxed up front: a lazily mapped stream trips higher-ranked `Send` checks.
     let pending: Vec<BoxFuture<'_, ToolResult>> = calls
@@ -186,7 +211,7 @@ pub async fn execute_tool_calls(
                         format!("not run: more than {MAX_CALLS_PER_TURN} tool calls in one turn"),
                     )
                 } else {
-                    execute_one(hub, principal, request_id, call, known).await
+                    execute_one(hub, principal, request_id, call, known, approval).await
                 }
             }
             .boxed()
@@ -371,6 +396,7 @@ pub async fn run_auto_tool_loop(
                 &ctx.request_id,
                 &chat.tool_calls,
                 &tools,
+                CallApproval::AutoRun,
             )
             .await;
             request.messages.push(chat.to_message());
@@ -495,6 +521,8 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].arguments, serde_json::json!({"q": "x"}));
         assert_eq!(calls[0].call_id.as_deref(), Some("c1"));
+        assert_eq!(calls[0].expected_definition_hash.as_deref(), Some("hash"));
+        assert!(calls[0].require_auto_run, "unattended calls need auto_run");
 
         let requests = harness.catalog.requests();
         assert_eq!(requests.len(), 2);
@@ -651,6 +679,7 @@ mod tests {
             &RequestId::from("r"),
             &calls,
             &known,
+            CallApproval::AutoRun,
         )
         .await;
         assert_eq!(results.len(), calls.len());
@@ -664,5 +693,37 @@ mod tests {
             ..InferenceConfig::default()
         };
         assert_eq!(max_iterations(&huge), MAX_TOOL_ITERATIONS);
+    }
+
+    #[tokio::test]
+    async fn approved_calls_run_only_their_pinned_definition() {
+        let tools = RecordingTools::new(vec![tool("t", false)]);
+        let known = permitted_tools(&tools, &key_principal(&[]))
+            .await
+            .expect("tools");
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "t".into(),
+            arguments: String::new(),
+        };
+        let pins = BTreeMap::from([("c1".to_owned(), "shown-hash".to_owned())]);
+        let results = execute_tool_calls(
+            &tools,
+            &key_principal(&[]),
+            &RequestId::from("r"),
+            &[call("c1"), call("c2")],
+            &known,
+            CallApproval::UserApproved(&pins),
+        )
+        .await;
+        assert!(!results[0].is_error);
+        assert!(results[1].is_error, "no pin, no call");
+        let calls = tools.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].expected_definition_hash.as_deref(),
+            Some("shown-hash")
+        );
+        assert!(!calls[0].require_auto_run);
     }
 }

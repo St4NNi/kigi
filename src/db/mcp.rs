@@ -526,40 +526,48 @@ impl McpRepo {
         Ok(report)
     }
 
-    /// Pins the current definition and optionally changes the flags.
+    /// Pins `definition_hash` and optionally changes the flags. Fails with
+    /// `Conflict` when the stored definition no longer has that hash (a sync
+    /// changed it after the admin reviewed it).
     pub async fn approve_tool(
         &self,
         server_id: &McpServerId,
         name: &str,
+        definition_hash: &str,
         approver: Option<&UserId>,
         enabled: Option<bool>,
         auto_run: Option<bool>,
     ) -> Result<McpTool, AppError> {
         let now = self.clock.now_unix();
         let result = sqlx::query(
-            "UPDATE mcp_tools SET approved_hash = definition_hash, approved_by = ?, \
-             approved_at = ?, enabled = COALESCE(?, enabled), auto_run = COALESCE(?, auto_run), \
-             updated_at = ? WHERE server_id = ? AND name = ?",
+            "UPDATE mcp_tools SET approved_hash = ?, enabled = COALESCE(?, enabled), \
+             auto_run = COALESCE(?, auto_run), approved_by = ?, approved_at = ?, updated_at = ? \
+             WHERE server_id = ? AND name = ? AND definition_hash = ?",
         )
-        .bind(approver)
-        .bind(now)
+        .bind(definition_hash)
         .bind(enabled.map(bool_to_int))
         .bind(auto_run.map(bool_to_int))
+        .bind(approver)
+        .bind(now)
         .bind(now)
         .bind(server_id)
         .bind(name)
+        .bind(definition_hash)
         .execute(&self.db.write)
         .await?;
-        if result.rows_affected() == 0 {
-            return Err(AppError::not_found("MCP tool"));
-        }
         let sql = format!("SELECT {TOOL_COLUMNS} FROM mcp_tools WHERE server_id = ? AND name = ?");
-        let row: ToolRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let row: Option<ToolRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(server_id)
             .bind(name)
-            .fetch_one(&self.db.read)
+            .fetch_optional(&self.db.read)
             .await?;
-        McpTool::try_from(row)
+        let tool = McpTool::try_from(row.ok_or_else(|| AppError::not_found("MCP tool"))?)?;
+        if result.rows_affected() == 0 {
+            return Err(AppError::conflict(
+                "tool definition changed since review; refresh and review the new definition",
+            ));
+        }
+        Ok(tool)
     }
 
     /// Sets `auto_run` on every tool of a server (used by the built-in search).
@@ -771,14 +779,22 @@ mod tests {
         );
         assert_eq!(tools[0].description, "one, but evil");
 
+        let stale = tool("a", "one").definition_hash;
+        let err = repo
+            .approve_tool(&server.id, "a", &stale, Some(&admin), None, Some(true))
+            .await
+            .expect_err("reviewed definition is outdated");
+        assert_eq!(err.status_code(), 409);
+        assert!(!repo.list_tools(&server.id).await.expect("tools")[0].is_pinned());
+        let current = tool("a", "one, but evil").definition_hash;
         let approved = repo
-            .approve_tool(&server.id, "a", Some(&admin), None, Some(true))
+            .approve_tool(&server.id, "a", &current, Some(&admin), None, Some(true))
             .await
             .expect("approve");
         assert!(approved.is_pinned());
         assert!(approved.auto_run);
         let missing = repo
-            .approve_tool(&server.id, "zzz", Some(&admin), None, None)
+            .approve_tool(&server.id, "zzz", &current, Some(&admin), None, None)
             .await
             .expect_err("missing");
         assert_eq!(missing.status_code(), 404);

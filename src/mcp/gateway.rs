@@ -152,6 +152,9 @@ impl ServerHandler for GatewayHandler {
             arguments: Value::Object(request.arguments.unwrap_or_default()),
             request_id,
             call_id: None,
+            // The API key holder calls the tool directly; no chat approval applies.
+            expected_definition_hash: None,
+            require_auto_run: false,
         };
         let output = self
             .tools

@@ -454,6 +454,14 @@ export interface McpTool {
   approved_at: number | null
 }
 
+/** `POST /api/admin/mcp/servers/{id}/tools/{tool}/approve`. */
+export interface ApproveToolRequest {
+  /** The definition the admin reviewed; a changed tool gives HTTP 409. */
+  definition_hash: string
+  enabled?: boolean
+  auto_run?: boolean
+}
+
 export interface McpGrant {
   policy_id: string
   allowed_tools: string[]

@@ -421,6 +421,7 @@ async fn approve_tool(
         .approve_tool(
             &id,
             &tool,
+            &body.definition_hash,
             Some(&admin.user_id),
             body.enabled,
             body.auto_run,
@@ -635,6 +636,7 @@ pub(crate) mod tests {
         assert_eq!(server["tools"][0]["qualified_name"], "up__echo");
         assert_eq!(server["tools"][0]["pinned"], true);
         let id = server["id"].as_str().expect("id").to_owned();
+        let reviewed = server["tools"][0]["definition_hash"].clone();
 
         *up.description.lock().expect("lock") = "changed".into();
         let (status, synced) = send(
@@ -648,13 +650,25 @@ pub(crate) mod tests {
         assert_eq!(synced["tools_changed"], 1);
         assert_eq!(synced["server"]["tools"][0]["pinned"], false);
 
-        let (status, approved) = send(
+        let approve = format!("/api/admin/mcp/servers/{id}/tools/echo/approve");
+        let (status, _) = send(
             &app,
             Method::POST,
-            &format!("/api/admin/mcp/servers/{id}/tools/echo/approve"),
+            &approve,
             Some(json!({ "auto_run": true })),
         )
         .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "the reviewed hash is required"
+        );
+        let stale = json!({ "definition_hash": reviewed, "auto_run": true });
+        let (status, conflict) = send(&app, Method::POST, &approve, Some(stale)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        let current = synced["server"]["tools"][0]["definition_hash"].clone();
+        let body = json!({ "definition_hash": current, "auto_run": true });
+        let (status, approved) = send(&app, Method::POST, &approve, Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{approved}");
         assert_eq!(approved["tool"]["pinned"], true);
         assert_eq!(approved["tool"]["auto_run"], true);

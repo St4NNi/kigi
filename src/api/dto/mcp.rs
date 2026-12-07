@@ -183,9 +183,12 @@ pub struct SyncResponse {
     pub tools_changed: u64,
 }
 
+/// `POST .../tools/{tool}/approve`. `definition_hash` is the definition the
+/// admin reviewed; the request fails with 409 when the tool changed since.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApproveToolRequest {
+    pub definition_hash: String,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]

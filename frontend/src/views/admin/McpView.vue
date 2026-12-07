@@ -175,7 +175,7 @@ onMounted(load)
           </template>
         </div>
         <div v-if="expanded.has(server.id)" class="border-t border-line">
-          <ToolTable :server="server" @updated="(tool) => onToolUpdated(server, tool)" />
+          <ToolTable :server="server" @updated="(tool) => onToolUpdated(server, tool)" @stale="load" />
         </div>
       </article>
     </div>

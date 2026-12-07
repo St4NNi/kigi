@@ -44,6 +44,14 @@ pub struct ToolInvocation {
     pub request_id: RequestId,
     /// The model's tool call ID, if any.
     pub call_id: Option<String>,
+    /// The definition the caller authorized; the call fails when the stored
+    /// definition or its approval differs.
+    #[serde(default)]
+    pub expected_definition_hash: Option<String>,
+    /// The call runs without a chat approval, so the tool must still be
+    /// `auto_run`.
+    #[serde(default)]
+    pub require_auto_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,6 +127,9 @@ pub trait ToolHub: Send + Sync {
         principal: &Principal,
         invocation: ToolInvocation,
     ) -> Result<ToolOutput, AppError>;
+
+    /// Closes the cached upstream session of a server (a stdio child stops).
+    async fn evict_server(&self, _server_id: &McpServerId) {}
 }
 
 #[cfg(test)]
