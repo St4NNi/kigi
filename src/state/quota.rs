@@ -130,13 +130,18 @@ pub struct SettledUsage {
 }
 
 /// A pending reservation. Settle it exactly once. Dropping it unsettled
-/// schedules settlement as `cancelled` (charging the input estimate).
+/// schedules settlement as `cancelled`, charging the last recorded progress
+/// or, before any progress, the input estimate.
 #[async_trait]
 pub trait UsageGuard: Send + Sync {
     fn usage_event_id(&self) -> &UsageEventId;
 
     /// Reserved amount in nano-USD.
     fn reserved_nusd(&self) -> i64;
+
+    /// Usage delivered so far, charged if the guard is dropped unsettled.
+    fn record_progress(&self, _usage: Usage, _usage_estimated: bool, _target: Option<RouteTarget>) {
+    }
 
     async fn settle(self: Box<Self>, outcome: UsageOutcome) -> Result<SettledUsage, AppError>;
 }

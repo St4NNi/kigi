@@ -161,7 +161,10 @@ impl Meter {
         self.started
     }
 
+    /// Counts a frame before it is delivered and records the usage so far on
+    /// the guard, so a consumer that disconnects is still charged for it.
     pub(crate) fn observe(&mut self, frame: &StreamFrame) {
+        let mut metered = false;
         for event in &frame.events {
             match event {
                 ChatEvent::Usage(usage) => self.usage.merge_cumulative(usage),
@@ -170,9 +173,26 @@ impl Meter {
                 }
                 ChatEvent::ToolCallStart { name, .. } => self.output_bytes += name.len(),
                 ChatEvent::ToolCallDelta { arguments, .. } => self.output_bytes += arguments.len(),
-                _ => {}
+                _ => continue,
             }
+            metered = true;
         }
+        if let (true, Some(guard)) = (metered, &self.guard) {
+            let (usage, estimated) = self.progress_usage();
+            guard.record_progress(usage, estimated, self.target.clone());
+        }
+    }
+
+    /// Usage delivered so far. Streams report output totals late, so the
+    /// local output estimate applies when it is the larger count.
+    fn progress_usage(&self) -> (Usage, bool) {
+        let (mut usage, mut estimated) = self.final_usage();
+        let local = estimate_text_tokens(self.output_bytes);
+        if local > usage.output_tokens {
+            usage.output_tokens = local;
+            estimated = true;
+        }
+        (usage, estimated)
     }
 
     /// Reported usage, with local estimates where the upstream reported none.
@@ -1444,6 +1464,67 @@ mod tests {
         assert!(stream.next().await.is_some());
         drop(stream);
         assert_eq!(harness.quota.settled().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dropped_streams_charge_the_delivered_output() {
+        use crate::error::{QuotaPeriod, QuotaScope};
+        use crate::quota::budget::{QuotaService, testing as quota};
+
+        let db = crate::db::Db::in_memory_for_tests().await.expect("db");
+        quota::add_user(&db, "u1").await;
+        let model = quota::add_model(&db, "m", quota::ONE_USD_PER_MTOK).await;
+        let clock = Arc::new(crate::clock::FixedClock::new(quota::T0));
+        let config = crate::config::QuotaConfig::default();
+        let service = QuotaService::new(db.clone(), clock.clone(), &config);
+        let principal = quota::principal("u1", None, Some(100_000_000));
+        let guard = service
+            .reserve(quota::request(&principal, &model, 1_000, 4_000))
+            .await
+            .expect("reserve");
+        let id = guard.usage_event_id().to_string();
+        // Anthropic-style streams report one output token up front.
+        let started = Usage {
+            input_tokens: 900,
+            output_tokens: 1,
+            ..Usage::default()
+        };
+        let frames = vec![
+            Ok(StreamFrame::event(ChatEvent::Usage(started))),
+            Ok(StreamFrame::event(ChatEvent::TextDelta {
+                text: "x".repeat(400),
+            })),
+            Ok(StreamFrame::event(ChatEvent::TextDelta {
+                text: "y".repeat(400),
+            })),
+        ];
+        let upstream: ChatStream = Box::pin(stream::iter(frames).chain(stream::pending()));
+        let meter = Meter::new(guard, Some(target(&model)), 1_000, Instant::now());
+        let mut stream = metered_stream(upstream, meter, AdmissionPermit::none(), clock);
+        for _ in 0..3 {
+            assert!(stream.next().await.is_some());
+        }
+        drop(stream);
+        service.wait_settlements().await;
+
+        // 800 delivered bytes estimate 200 output tokens; the input is reported.
+        let (status, cost, input, estimated) = quota::event_status(&db, &id).await;
+        assert_eq!(
+            (status.as_str(), input, estimated),
+            ("cancelled", 900, true)
+        );
+        let output: (i64, Option<String>) =
+            sqlx::query_as("SELECT output_tokens, upstream_model FROM usage_events WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&db.read)
+                .await
+                .expect("event");
+        assert_eq!(output, (200, Some("upstream-m".to_owned())));
+        assert_eq!(cost, 1_100_000);
+        let day = quota::window(&db, QuotaScope::User, "u1", QuotaPeriod::Day, quota::T0)
+            .await
+            .expect("day");
+        assert_eq!((day.spent_nusd, day.reserved_nusd), (1_100_000, 0));
     }
 
     #[tokio::test]
