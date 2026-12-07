@@ -991,6 +991,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn passthrough_sends_done_once() {
+        let mut reply = with_raw(text_reply("x"));
+        reply.push(StreamFrame::default().with_raw(RawFrame {
+            dialect: Dialect::OpenAi,
+            event: None,
+            data: Bytes::from_static(b"[DONE]"),
+        }));
+        let mut harness = Harness::chat(vec![reply], Vec::new());
+        Arc::get_mut(&mut harness.catalog)
+            .expect("unique")
+            .passthrough = true;
+        let app = harness_app(&harness, &[KeyScope::Inference]).await;
+        let (status, _, bytes) =
+            post_body(&app, "/v1/chat/completions", body(json!({"stream": true}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let data = sse_data(&bytes);
+        assert_eq!(data.iter().filter(|d| d.as_str() == "[DONE]").count(), 1);
+        assert_eq!(data.last().map(String::as_str), Some("[DONE]"));
+    }
+
+    #[tokio::test]
     async fn rejects_n_above_one_and_bad_bodies() {
         let harness = Harness::chat(vec![text_reply("x")], Vec::new());
         let app = harness_app(&harness, &[KeyScope::Inference]).await;
