@@ -359,3 +359,229 @@ impl NetGuard {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().expect("ip literal")
+    }
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).expect("url")
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_is_unwrapped() {
+        assert_eq!(classify_ip(ip("::ffff:169.254.169.254")), IpClass::Metadata);
+        assert_eq!(classify_ip(ip("::ffff:127.0.0.1")), IpClass::Loopback);
+        assert_eq!(classify_ip(ip("::ffff:10.1.2.3")), IpClass::Private);
+        assert!(validate_ip(ip("::ffff:127.0.0.1"), NetworkScope::Public).is_err());
+        assert!(validate_ip(ip("::ffff:127.0.0.1"), NetworkScope::Loopback).is_ok());
+        for scope in [
+            NetworkScope::Loopback,
+            NetworkScope::Private,
+            NetworkScope::Public,
+        ] {
+            assert!(validate_ip(ip("::ffff:169.254.169.254"), scope).is_err());
+        }
+    }
+
+    #[test]
+    fn metadata_and_link_local_always_blocked() {
+        let always_blocked = [
+            "169.254.169.254",
+            "169.254.1.1",
+            "fe80::1",
+            "fd00:ec2::254",
+            "100.100.100.200",
+            "168.63.129.16",
+            "0.0.0.0",
+            "::",
+            "255.255.255.255",
+            "224.0.0.1",
+            "ff02::1",
+            "192.0.2.10",
+            "198.51.100.1",
+            "203.0.113.9",
+            "2001:db8::1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+            "2001::1",
+            "::127.0.0.1",
+        ];
+        for text in always_blocked {
+            for scope in [
+                NetworkScope::Loopback,
+                NetworkScope::Private,
+                NetworkScope::Public,
+            ] {
+                assert!(
+                    validate_ip(ip(text), scope).is_err(),
+                    "{text} must be blocked in {scope:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scopes_are_enforced() {
+        let loopback = ["127.0.0.1", "127.8.9.10", "::1"];
+        let private = [
+            "10.0.0.1",
+            "172.16.5.4",
+            "192.168.1.1",
+            "100.64.0.1",
+            "fd12::1",
+            "fc00::5",
+        ];
+        let public = ["1.1.1.1", "8.8.8.8", "2606:4700::1111", "64:ff9b::808:808"];
+        for text in loopback {
+            assert!(
+                validate_ip(ip(text), NetworkScope::Loopback).is_ok(),
+                "{text}"
+            );
+            assert!(
+                validate_ip(ip(text), NetworkScope::Private).is_ok(),
+                "{text}"
+            );
+            assert!(
+                validate_ip(ip(text), NetworkScope::Public).is_err(),
+                "{text}"
+            );
+        }
+        for text in private {
+            assert!(
+                validate_ip(ip(text), NetworkScope::Loopback).is_err(),
+                "{text}"
+            );
+            assert!(
+                validate_ip(ip(text), NetworkScope::Private).is_ok(),
+                "{text}"
+            );
+            assert!(
+                validate_ip(ip(text), NetworkScope::Public).is_err(),
+                "{text}"
+            );
+        }
+        for text in public {
+            assert!(
+                validate_ip(ip(text), NetworkScope::Loopback).is_err(),
+                "{text}"
+            );
+            assert!(
+                validate_ip(ip(text), NetworkScope::Private).is_err(),
+                "{text}"
+            );
+            assert!(
+                validate_ip(ip(text), NetworkScope::Public).is_ok(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn self_listener_is_blocked() {
+        let own = vec![SocketAddr::from(([127, 0, 0, 1], 8080))];
+        let guard = NetGuard::new(own);
+        assert!(
+            guard
+                .validate_url(&url("http://127.0.0.1:8080/v1"), NetworkScope::Loopback)
+                .is_err()
+        );
+        assert!(
+            guard
+                .validate_url(
+                    &url("http://[::ffff:127.0.0.1]:8080/"),
+                    NetworkScope::Loopback
+                )
+                .is_err()
+        );
+        assert!(
+            guard
+                .validate_url(&url("http://127.0.0.1:11434/"), NetworkScope::Loopback)
+                .is_ok()
+        );
+
+        let wildcard = NetGuard::new(vec![SocketAddr::from(([0, 0, 0, 0], 9000))]);
+        assert!(
+            wildcard
+                .validate_url(&url("http://127.0.0.2:9000/"), NetworkScope::Loopback)
+                .is_err()
+        );
+        assert!(
+            wildcard
+                .validate_url(&url("http://10.0.0.8:9000/"), NetworkScope::Private)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn url_checks() {
+        let guard = NetGuard::default();
+        assert!(
+            guard
+                .validate_url(&url("ftp://example.com/"), NetworkScope::Public)
+                .is_err()
+        );
+        assert!(
+            guard
+                .validate_url(&url("file:///etc/passwd"), NetworkScope::Public)
+                .is_err()
+        );
+        assert!(
+            guard
+                .validate_url(&url("https://user:pw@example.com/"), NetworkScope::Public)
+                .is_err()
+        );
+        assert!(
+            guard
+                .validate_url(&url("http://localhost:11434/"), NetworkScope::Public)
+                .is_err()
+        );
+        assert!(
+            guard
+                .validate_url(&url("http://localhost:11434/"), NetworkScope::Loopback)
+                .is_ok()
+        );
+        assert!(
+            guard
+                .validate_url(&url("https://api.example.com/v1"), NetworkScope::Public)
+                .is_ok()
+        );
+        assert!(
+            guard
+                .validate_url(&url("http://169.254.169.254/latest"), NetworkScope::Public)
+                .is_err()
+        );
+        assert!(
+            guard
+                .validate_url(&url("http://[fe80::1]/"), NetworkScope::Private)
+                .is_err()
+        );
+        assert!(
+            guard
+                .validate_url(&url("http://0x7f000001/"), NetworkScope::Public)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_url_resolves_names() {
+        let guard = NetGuard::new(vec![SocketAddr::from(([127, 0, 0, 1], 8080))]);
+        assert!(
+            guard
+                .check_url(&url("http://localhost:9/"), NetworkScope::Loopback)
+                .await
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_url(&url("http://localhost:8080/"), NetworkScope::Loopback)
+                .await
+                .is_err()
+        );
+    }
+}
