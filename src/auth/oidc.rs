@@ -30,6 +30,7 @@ use url::Url;
 use super::local::MAX_LOGIN_CHARS;
 use super::principal::UserRole;
 use super::session::CookiePolicy;
+use super::setup;
 use crate::config::{Config, OidcConfig};
 use crate::crypto::token::constant_time_eq;
 use crate::db::SettingsRepo;
@@ -404,6 +405,7 @@ pub async fn begin_login(
     return_to: Option<&str>,
 ) -> Result<LoginRedirect, AppError> {
     let settings = configured_settings(state).await?;
+    setup::require_complete(&state.db).await?;
     let prepared = prepare(state, &settings).await?;
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let mut request = prepared
@@ -482,6 +484,7 @@ pub async fn finish_login(
         .filter(|code| !code.is_empty())
         .ok_or_else(|| AppError::bad_request("missing authorization code"))?;
     let settings = configured_settings(state).await?;
+    setup::require_complete(&state.db).await?;
     let prepared = prepare(state, &settings).await?;
     let token = prepared
         .client
@@ -920,6 +923,7 @@ mod tests {
     async fn group_changes_apply_on_every_login() {
         let ctx = testing::state().await;
         let state = &ctx.state;
+        testing::user(state, "root", UserRole::Admin).await;
         sqlx::query(
             "INSERT INTO policies (id, name, created_at, updated_at) VALUES ('p-gpu', 'gpu', 0, 0)",
         )
@@ -957,6 +961,25 @@ mod tests {
                 .is_none(),
             "a role change ends existing sessions"
         );
+    }
+
+    #[tokio::test]
+    async fn groups_cannot_demote_the_last_admin() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let mut settings = settings();
+        settings.admin_groups = vec!["admins".into()];
+        let admin = provision(state, &settings, &identity("sub-1", &["admins"]))
+            .await
+            .expect("admin");
+        assert!(admin.is_active_admin());
+        let refused = provision(state, &settings, &identity("sub-1", &[])).await;
+        assert!(
+            matches!(refused, Err(AppError::Forbidden(_))),
+            "{refused:?}"
+        );
+        let stored = users::get(&state.db, &admin.id).await.expect("get");
+        assert!(stored.expect("user").is_active_admin());
     }
 
     fn discovery(server: &MockServer, algs: &[&str]) -> Value {
@@ -1024,6 +1047,7 @@ mod tests {
         ));
         let server = idp(&["RS256"]).await;
         configure(state, &server).await;
+        testing::user(state, "root", UserRole::Admin).await;
         let redirect = begin_login(state, Some("//evil.test"))
             .await
             .expect("begin");
@@ -1073,6 +1097,7 @@ mod tests {
         let state = &ctx.state;
         let server = idp(&["HS256", "RS256"]).await;
         configure(state, &server).await;
+        testing::user(state, "root", UserRole::Admin).await;
         let redirect = begin_login(state, Some("/chat")).await.expect("begin");
         let url = Url::parse(&redirect.location).expect("url");
         let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
@@ -1107,7 +1132,7 @@ mod tests {
         };
         let result = finish_login(state, &params, Some(&sealed)).await;
         assert!(matches!(result, Err(AppError::Forbidden(_))), "{result:?}");
-        assert_eq!(users::count(&state.db).await.expect("count"), 0);
+        assert_eq!(users::count(&state.db).await.expect("count"), 1);
         let requests = server.received_requests().await.expect("recorded");
         let token_call = requests
             .iter()
@@ -1115,6 +1140,36 @@ mod tests {
             .expect("token request");
         let body = String::from_utf8_lossy(&token_call.body);
         assert!(body.contains("code_verifier="), "PKCE verifier is sent");
+    }
+
+    #[tokio::test]
+    async fn login_waits_for_first_run_setup() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let server = idp(&["RS256"]).await;
+        configure(state, &server).await;
+        let early = begin_login(state, None).await;
+        assert!(matches!(early, Err(AppError::Forbidden(_))), "{early:?}");
+        let login = LoginState {
+            state: "st".into(),
+            nonce: "n".into(),
+            pkce_verifier: "v".into(),
+            return_to: "/".into(),
+            expires_at: T0 + LOGIN_TTL_SECS,
+        };
+        let sealed = seal_login(state, &login).expect("seal");
+        let params = CallbackParams {
+            code: Some("code".into()),
+            state: Some("st".into()),
+            error: None,
+        };
+        let callback = finish_login(state, &params, Some(&sealed)).await;
+        assert!(matches!(callback, Err(AppError::Forbidden(_))));
+        assert_eq!(users::count(&state.db).await.expect("count"), 0);
+        let requests = server.received_requests().await.expect("recorded");
+        assert!(requests.iter().all(|r| r.url.path() != "/token"));
+        testing::user(state, "root", UserRole::Admin).await;
+        begin_login(state, None).await.expect("after setup");
     }
 
     fn metadata(authorize: &str, token: &str, jwks: &str) -> CoreProviderMetadata {

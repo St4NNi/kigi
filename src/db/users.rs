@@ -386,6 +386,7 @@ pub async fn delete(db: &Db, id: &UserId) -> Result<DeletedUser, AppError> {
 }
 
 /// Refreshes an OIDC account. Revokes its sessions when the role changes.
+/// Refuses to demote the last active admin.
 pub async fn sync_oidc(
     db: &Db,
     id: &UserId,
@@ -396,6 +397,14 @@ pub async fn sync_oidc(
     let current = get_in(&mut tx, id)
         .await?
         .ok_or_else(|| AppError::not_found("user"))?;
+    if current.is_active_admin()
+        && profile.role != UserRole::Admin
+        && other_active_admins(&mut tx, id).await? == 0
+    {
+        return Err(AppError::forbidden(
+            "cannot demote the last active administrator; use CLI recovery",
+        ));
+    }
     let sql = format!(
         "UPDATE users SET email = ?, display_name = ?, oidc_groups = ?, role = ?, policy_id = ?, \
          updated_at = ? WHERE id = ?{RETURNING_USER}"
@@ -871,5 +880,35 @@ pub(crate) mod tests {
         let kept = sessions::find_active(&db, &current, 2).await.expect("find");
         let gone = sessions::find_active(&db, &other, 2).await.expect("find");
         assert!(kept.is_some() && gone.is_none());
+    }
+
+    #[tokio::test]
+    async fn oidc_sync_keeps_the_last_admin() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let mut new = new_user("sso-admin", UserRole::Admin);
+        new.password_hash = None;
+        new.oidc = Some(OidcLink {
+            issuer: "https://idp".into(),
+            subject: "sub-1".into(),
+        });
+        let admin = insert(&db, &new, 0).await.expect("admin");
+        let profile = OidcProfile {
+            email: None,
+            display_name: "Sso Admin".into(),
+            groups: Vec::new(),
+            role: UserRole::User,
+            policy_id: None,
+        };
+        let refused = sync_oidc(&db, &admin.id, &profile, 1).await;
+        assert!(matches!(refused, Err(AppError::Forbidden(_))));
+        let row = get(&db, &admin.id).await.expect("get").expect("user");
+        assert!(row.is_active_admin(), "the refused sync changes nothing");
+        insert(&db, &new_user("root", UserRole::Admin), 0)
+            .await
+            .expect("second admin");
+        let demoted = sync_oidc(&db, &admin.id, &profile, 2)
+            .await
+            .expect("demote");
+        assert_eq!(demoted.user.role(), UserRole::User);
     }
 }
