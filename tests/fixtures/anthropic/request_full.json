@@ -1,0 +1,65 @@
+{
+  "model": "claude-opus-5-5",
+  "max_tokens": 2048,
+  "stream": true,
+  "stop_sequences": ["END"],
+  "metadata": {"user_id": "user-42"},
+  "service_tier": "auto",
+  "system": [
+    {"type": "text", "text": "You are a weather assistant."},
+    {"type": "text", "text": "Use metric units.", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+  ],
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "input_schema": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"]
+      }
+    },
+    {"type": "web_search_20250305", "name": "web_search", "max_uses": 3}
+  ],
+  "tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
+  "thinking": {"type": "adaptive", "display": "summarized"},
+  "output_config": {
+    "effort": "high",
+    "format": {
+      "type": "json_schema",
+      "schema": {
+        "type": "object",
+        "properties": {"summary": {"type": "string"}},
+        "required": ["summary"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "Weather in Paris and Atlantis?"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {"type": "thinking", "thinking": "The user wants weather for two cities.", "signature": "sig-abc"},
+        {"type": "redacted_thinking", "data": "opaque-redacted"},
+        {"type": "text", "text": "Checking both cities."},
+        {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+        {"type": "tool_use", "id": "toolu_2", "name": "get_weather", "input": {"city": "Atlantis"}}
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"},
+        {"type": "tool_result", "tool_use_id": "toolu_2", "content": [{"type": "text", "text": "city not found"}], "is_error": true},
+        {"type": "text", "text": "Summarize both."}
+      ]
+    }
+  ]
+}
