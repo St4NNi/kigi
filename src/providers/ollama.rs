@@ -343,3 +343,337 @@ where
         yield Err(ProviderError::Decode("upstream stream ended early".into()));
     })
 }
+
+#[derive(Deserialize)]
+struct EmbedWire {
+    #[serde(default)]
+    model: Option<String>,
+    embeddings: Vec<Vec<f32>>,
+    #[serde(default)]
+    prompt_eval_count: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct LegacyEmbed {
+    embedding: Vec<f32>,
+}
+
+fn invalid_embeddings() -> ProviderError {
+    ProviderError::Decode("invalid embeddings response".into())
+}
+
+/// One `/api/tags` entry, with `/api/show` details when they were available.
+fn discovered(entry: &Value, show: Option<&Value>) -> Option<DiscoveredModel> {
+    let id = entry["model"].as_str().or_else(|| entry["name"].as_str())?;
+    let listed: Vec<&str> = show
+        .and_then(|show| show["capabilities"].as_array())
+        .map(|caps| caps.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let family = entry["details"]["family"].as_str().unwrap_or("");
+    let embedding = if listed.is_empty() {
+        family.contains("bert") || id.contains("embed")
+    } else {
+        listed.contains(&"embedding") && !listed.contains(&"completion")
+    };
+    let mut capabilities = Vec::new();
+    for (name, capability) in [
+        ("tools", ModelCapability::Tools),
+        ("vision", ModelCapability::Vision),
+        ("thinking", ModelCapability::Reasoning),
+    ] {
+        if listed.contains(&name) {
+            capabilities.push(capability);
+        }
+    }
+    if listed.contains(&"completion") {
+        capabilities.extend([ModelCapability::JsonMode, ModelCapability::JsonSchema]);
+    }
+    let info = show.and_then(|show| show["model_info"].as_object());
+    let context = info.and_then(|info| {
+        let (_, value) = info
+            .iter()
+            .find(|(key, _)| key.ends_with(".context_length"))?;
+        u32::try_from(value.as_u64()?).ok()
+    });
+    Some(DiscoveredModel {
+        id: id.to_owned(),
+        display_name: None,
+        kind: if embedding {
+            ModelKind::Embedding
+        } else {
+            ModelKind::Chat
+        },
+        capabilities,
+        context_window: context,
+        max_output_tokens: None,
+        owned_by: None,
+    })
+}
+
+#[derive(Debug)]
+struct OllamaProvider {
+    backend: BackendSnapshot,
+    http: GuardedHttpClient,
+    headers: HeaderMap,
+    root: Url,
+}
+
+/// Builds the adapter for one backend.
+pub fn build(config: ProviderConfig) -> Result<Arc<dyn LlmProvider>, ProviderError> {
+    let headers = base_headers(&config.backend, AuthStyle::Bearer)?;
+    let root = strip_suffix(&config.backend.base_url, &["/v1", "/api"]);
+    Ok(Arc::new(OllamaProvider {
+        backend: config.backend,
+        http: config.http,
+        headers,
+        root,
+    }))
+}
+
+impl OllamaProvider {
+    fn url(&self, name: &str) -> Result<Url, ProviderError> {
+        endpoint(&self.root, &["api", name])
+    }
+
+    fn post(
+        &self,
+        name: &str,
+        body: &Value,
+        accept: &str,
+    ) -> Result<RequestBuilder, ProviderError> {
+        let request = self.http.post(self.url(name)?).map_err(net_error)?;
+        Ok(request
+            .headers(self.headers.clone())
+            .header(ACCEPT, accept)
+            .json(body))
+    }
+
+    async fn get(&self, name: &str) -> Result<Value, ProviderError> {
+        let request = self.http.get(self.url(name)?).map_err(net_error)?;
+        let request = request
+            .headers(self.headers.clone())
+            .header(ACCEPT, "application/json");
+        let timeouts = &self.backend.timeouts;
+        let body = fetch(
+            request,
+            &self.backend,
+            timeouts.first_byte,
+            timeouts.total,
+            MAX_JSON_BYTES,
+        );
+        serde_json::from_slice(&body.await?)
+            .map_err(|_| ProviderError::Decode(format!("invalid /api/{name} response")))
+    }
+
+    async fn post_json(
+        &self,
+        name: &str,
+        body: &Value,
+        limits: &CallLimits,
+    ) -> Result<Vec<u8>, ProviderError> {
+        let request = self.post(name, body, "application/json")?;
+        let wait = limits.first_byte_timeout;
+        fetch(
+            request,
+            &self.backend,
+            wait,
+            limits.total_timeout,
+            limits.max_response_bytes,
+        )
+        .await
+    }
+
+    async fn open_stream(
+        &self,
+        name: &str,
+        body: &Value,
+        limits: CallLimits,
+        decoder: LineDecoder,
+    ) -> Result<ChatStream, ProviderError> {
+        let deadline = Instant::now() + limits.total_timeout;
+        let request = self.post(name, body, "application/x-ndjson")?;
+        let response = send(request, limits.first_byte_timeout.min(limits.total_timeout)).await?;
+        if !response.status().is_success() {
+            return Err(error_from(response, &self.backend, limits.idle_timeout).await);
+        }
+        Ok(line_stream(
+            response.bytes_stream(),
+            limits,
+            deadline,
+            decoder,
+        ))
+    }
+
+    /// `/api/show` for one model; failures leave the model with tag details only.
+    async fn show(&self, model: &str) -> Option<Value> {
+        validate_model_name(model).ok()?;
+        let limits = CallLimits {
+            max_response_bytes: MAX_JSON_BYTES,
+            ..CallLimits::from_backend(&self.backend.timeouts, &Default::default())
+        };
+        let body = self
+            .post_json("show", &json!({ "model": model }), &limits)
+            .await;
+        serde_json::from_slice(&body.ok()?).ok()
+    }
+
+    /// Pre-`/api/embed` servers: one `/api/embeddings` call per input.
+    async fn legacy_embed(
+        &self,
+        texts: &[&str],
+        model: &str,
+        limits: &CallLimits,
+    ) -> Result<EmbedResponse, ProviderError> {
+        let mut data = Vec::with_capacity(texts.len());
+        for (index, text) in texts.iter().enumerate() {
+            let body = json!({ "model": model, "prompt": text });
+            let bytes = self.post_json("embeddings", &body, limits).await?;
+            let wire: LegacyEmbed =
+                serde_json::from_slice(&bytes).map_err(|_| invalid_embeddings())?;
+            data.push(Embedding {
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                vector: wire.embedding,
+            });
+        }
+        Ok(EmbedResponse {
+            model: model.to_owned(),
+            data,
+            usage: Usage::default(),
+        })
+    }
+}
+
+#[async_trait]
+impl LlmProvider for OllamaProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Ollama
+    }
+
+    fn dialect(&self) -> Dialect {
+        Dialect::Ollama
+    }
+
+    fn backend(&self) -> &BackendSnapshot {
+        &self.backend
+    }
+
+    async fn chat(&self, call: ChatCall) -> Result<ChatStream, ProviderError> {
+        validate_model_name(&call.upstream_model)?;
+        let body = encode_chat(
+            &call.request,
+            &call.upstream_model,
+            &self.backend.extra_params,
+        )?;
+        let decoder = LineDecoder {
+            id: format!("chatcmpl-{}", call.request_id),
+            model: call.upstream_model,
+            generate: false,
+            started: false,
+            tool_calls: 0,
+        };
+        self.open_stream("chat", &body, call.limits, decoder).await
+    }
+
+    async fn complete(&self, call: CompleteCall) -> Result<ChatStream, ProviderError> {
+        validate_model_name(&call.upstream_model)?;
+        let body = encode_generate(
+            &call.request,
+            &call.upstream_model,
+            &self.backend.extra_params,
+        )?;
+        let decoder = LineDecoder {
+            id: format!("cmpl-{}", call.request_id),
+            model: call.upstream_model,
+            generate: true,
+            started: false,
+            tool_calls: 0,
+        };
+        self.open_stream("generate", &body, call.limits, decoder)
+            .await
+    }
+
+    async fn embed(&self, call: EmbedCall) -> Result<EmbedResponse, ProviderError> {
+        let model = call.upstream_model.as_str();
+        validate_model_name(model)?;
+        let mut texts = Vec::with_capacity(call.request.input.len());
+        for input in &call.request.input {
+            match input {
+                EmbedInput::Text(text) => texts.push(text.as_str()),
+                EmbedInput::Tokens(_) => {
+                    return Err(ProviderError::Unsupported(
+                        "token inputs with Ollama".into(),
+                    ));
+                }
+            }
+        }
+        let mut body = json!({ "model": model, "input": texts });
+        if let Some(dimensions) = call.request.dimensions {
+            body["dimensions"] = dimensions.into();
+        }
+        let bytes = match self.post_json("embed", &body, &call.limits).await {
+            Err(ProviderError::Http { status: 404, .. }) => {
+                return self.legacy_embed(&texts, model, &call.limits).await;
+            }
+            other => other?,
+        };
+        let wire: EmbedWire = serde_json::from_slice(&bytes).map_err(|_| invalid_embeddings())?;
+        let data = wire
+            .embeddings
+            .into_iter()
+            .enumerate()
+            .map(|(index, vector)| Embedding {
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                vector,
+            });
+        Ok(EmbedResponse {
+            model: wire.model.unwrap_or_else(|| model.to_owned()),
+            data: data.collect(),
+            usage: Usage {
+                input_tokens: wire.prompt_eval_count.unwrap_or(0),
+                ..Usage::default()
+            },
+        })
+    }
+
+    /// `/api/tags`, enriched with `/api/show` capabilities and context length.
+    async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        let tags = self.get("tags").await?;
+        let entries: Vec<&Value> = tags["models"].as_array().into_iter().flatten().collect();
+        let names: Vec<Option<String>> = entries
+            .iter()
+            .map(|e| e["model"].as_str().or_else(|| e["name"].as_str()))
+            .map(|name| name.map(str::to_owned))
+            .collect();
+        let shows: Vec<Option<Value>> = futures::stream::iter(names)
+            .map(|name: Option<String>| async move { self.show(&name?).await })
+            .buffered(SHOW_CONCURRENCY)
+            .collect()
+            .await;
+        let models = entries.iter().zip(&shows);
+        Ok(models
+            .filter_map(|(entry, show)| discovered(entry, show.as_ref()))
+            .collect())
+    }
+
+    /// `/api/ps`: loaded models with VRAM use, context length and unload time.
+    async fn loaded_models(&self) -> Result<Vec<LoadedModelInfo>, ProviderError> {
+        let running = self.get("ps").await?;
+        let entries = running["models"].as_array().into_iter().flatten();
+        let loaded = entries.filter_map(|entry| {
+            let id = entry["model"].as_str().or_else(|| entry["name"].as_str())?;
+            Some(LoadedModelInfo {
+                id: id.to_owned(),
+                size_vram_bytes: entry["size_vram"].as_u64(),
+                context_length: entry["context_length"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok()),
+                expires_at: unix_time(&entry["expires_at"]),
+            })
+        });
+        Ok(loaded.collect())
+    }
+
+    async fn health(&self) -> Result<(), ProviderError> {
+        self.get("version").await.map(drop)
+    }
+}
