@@ -415,3 +415,248 @@ pub async fn run_auto_tool_loop(
     };
     Ok((Box::pin(stream), target))
 }
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+
+    use super::*;
+    use crate::auth::principal::KeyScope;
+    use crate::config::Config;
+    use crate::inference::service::testkit::*;
+    use crate::llm::{Role, StreamFrame};
+    use crate::state::{Inference, McpMode};
+
+    fn harness(replies: Vec<Vec<StreamFrame>>, max_iterations: u32) -> Harness {
+        let mut harness = Harness::chat(
+            replies,
+            vec![tool("srv__search", true), tool("srv__write", false)],
+        );
+        let mut config = Config::default();
+        config.inference.max_tool_iterations = max_iterations;
+        harness.config = Arc::new(config);
+        harness
+    }
+
+    async fn run(harness: &Harness) -> Vec<ChatEvent> {
+        let response = harness
+            .service()
+            .chat(
+                inference_ctx(key_principal(&[KeyScope::Inference]), McpMode::Auto),
+                user_request("what is new?"),
+            )
+            .await
+            .expect("chat");
+        assert!(!response.passthrough);
+        events(response.stream).await
+    }
+
+    fn finish(events: &[ChatEvent]) -> Option<&FinishReason> {
+        events.iter().rev().find_map(|event| match event {
+            ChatEvent::Finish { reason } => Some(reason),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn runs_auto_tools_then_answers() {
+        let harness = harness(
+            vec![
+                tool_reply(&[("c1", "srv__search", "{\"q\":\"x\"}")]),
+                text_reply("done"),
+            ],
+            8,
+        );
+        let events = run(&harness).await;
+        let starts = events
+            .iter()
+            .filter(|e| matches!(e, ChatEvent::Start { .. }))
+            .count();
+        assert_eq!(starts, 1);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ChatEvent::ToolCallStart { .. }))
+        );
+        assert!(events.contains(&ChatEvent::TextDelta {
+            text: "done".into()
+        }));
+        assert!(events.contains(&ChatEvent::Usage(Usage {
+            input_tokens: 30,
+            output_tokens: 13,
+            ..Usage::default()
+        })));
+        assert_eq!(finish(&events), Some(&FinishReason::Stop));
+
+        let calls = harness.tools.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, serde_json::json!({"q": "x"}));
+        assert_eq!(calls[0].call_id.as_deref(), Some("c1"));
+
+        let requests = harness.catalog.requests();
+        assert_eq!(requests.len(), 2);
+        let names: Vec<_> = requests[0]
+            .0
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(names, ["srv__search"]);
+        assert!(!requests[0].1.allow_passthrough && requests[0].0.origin.is_none());
+        let history = &requests[1].0.messages;
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1].tool_calls[0].id, "c1");
+        assert_eq!(history[2].role, Role::Tool);
+        assert_eq!(history[2].text_content(), "result of srv__search");
+
+        assert_eq!(harness.quota.reservations().len(), 2);
+        let settled = harness.quota.settled();
+        assert_eq!(settled.len(), 2);
+        assert!(settled.iter().all(|o| o.status == UsageStatus::Completed));
+    }
+
+    #[tokio::test]
+    async fn iteration_limit_stops_the_loop() {
+        let harness = harness(
+            vec![
+                tool_reply(&[("c1", "srv__search", "{\"q\":1}")]),
+                tool_reply(&[("c2", "srv__search", "{\"q\":2}")]),
+                tool_reply(&[("c3", "srv__search", "{\"q\":3}")]),
+            ],
+            3,
+        );
+        let events = run(&harness).await;
+        assert_eq!(finish(&events), Some(&FinishReason::Stop));
+        assert_eq!(harness.tools.calls().len(), 2);
+        let requests = harness.catalog.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].0.tool_choice, Some(ToolChoice::None));
+        assert_eq!(harness.quota.settled().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn loop_guard_stops_repeated_calls() {
+        let harness = harness(
+            vec![tool_reply(&[("c1", "srv__search", "{\"a\":1,\"b\":2}")])],
+            8,
+        );
+        let events = run(&harness).await;
+        assert_eq!(finish(&events), Some(&FinishReason::Stop));
+        assert_eq!(harness.catalog.requests().len(), 3);
+        assert_eq!(harness.tools.calls().len(), 2);
+
+        let mut guard = LoopGuard::default();
+        let call = |arguments: &str| ToolCall {
+            id: "c".into(),
+            name: "t".into(),
+            arguments: arguments.into(),
+        };
+        assert!(!guard.record(&[call("{\"a\":1,\"b\":2}")]));
+        assert!(!guard.record(&[call("{ \"b\": 2, \"a\": 1 }"), call("{\"a\":2}")]));
+        assert!(guard.record(&[call("{\"b\":2,\"a\":1}")]));
+    }
+
+    #[tokio::test]
+    async fn truncated_turns_never_run_tools() {
+        let mut reply = tool_reply(&[("c1", "srv__search", "{\"q\":")]);
+        let last = reply.len() - 1;
+        reply[last] = StreamFrame::event(ChatEvent::Finish {
+            reason: FinishReason::Length,
+        });
+        let harness = harness(vec![reply], 8);
+        let events = run(&harness).await;
+        assert_eq!(finish(&events), Some(&FinishReason::Length));
+        assert!(harness.tools.calls().is_empty());
+        assert_eq!(harness.catalog.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tool_failures_become_error_results() {
+        let mut harness = harness(
+            vec![
+                tool_reply(&[
+                    ("c1", "srv__search", "{}"),
+                    ("c2", "srv__write", "{}"),
+                    ("c3", "srv__search", "[1]"),
+                ]),
+                text_reply("sorry"),
+            ],
+            8,
+        );
+        Arc::get_mut(&mut harness.tools)
+            .expect("unique")
+            .failing
+            .insert("srv__search".into());
+        run(&harness).await;
+        let requests = harness.catalog.requests();
+        let results: Vec<_> = requests[1].0.messages[2..]
+            .iter()
+            .map(|m| (m.is_error, m.text_content()))
+            .collect();
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|(is_error, _)| *is_error));
+        assert!(results[0].1.contains("tool server down"));
+        assert!(results[1].1.contains("not available"));
+        assert!(results[2].1.contains("JSON object"));
+        assert_eq!(harness.tools.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refused_follow_up_reservation_ends_the_stream() {
+        let mut harness = harness(
+            vec![tool_reply(&[("c1", "srv__search", "{}")]), text_reply("x")],
+            8,
+        );
+        Arc::get_mut(&mut harness.quota).expect("unique").limit = Some(1);
+        let response = harness
+            .service()
+            .chat(
+                inference_ctx(key_principal(&[KeyScope::Inference]), McpMode::Auto),
+                user_request("hi"),
+            )
+            .await
+            .expect("first iteration is admitted");
+        let items: Vec<_> = response.stream.collect().await;
+        let err = items
+            .last()
+            .and_then(|item| item.as_ref().err())
+            .expect("stream error");
+        assert_eq!(err.code(), "upstream_rate_limited");
+        assert_eq!(harness.quota.settled().len(), 1);
+        assert_eq!(harness.catalog.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn calls_beyond_the_turn_limit_are_not_run() {
+        let tools = RecordingTools::new(vec![tool("t", true)]);
+        let known = permitted_tools(&tools, &key_principal(&[]))
+            .await
+            .expect("tools");
+        let calls: Vec<ToolCall> = (0..MAX_CALLS_PER_TURN + 2)
+            .map(|index| ToolCall {
+                id: format!("c{index}"),
+                name: "t".into(),
+                arguments: String::new(),
+            })
+            .collect();
+        let results = execute_tool_calls(
+            &tools,
+            &key_principal(&[]),
+            &RequestId::from("r"),
+            &calls,
+            &known,
+        )
+        .await;
+        assert_eq!(results.len(), calls.len());
+        assert_eq!(tools.calls().len(), MAX_CALLS_PER_TURN);
+        assert_eq!(results[3].call_id, "c3");
+        assert!(!results[3].is_error);
+        assert!(results[MAX_CALLS_PER_TURN].is_error);
+        assert_eq!(max_iterations(&InferenceConfig::default()), 8);
+        let huge = InferenceConfig {
+            max_tool_iterations: 1000,
+            ..InferenceConfig::default()
+        };
+        assert_eq!(max_iterations(&huge), MAX_TOOL_ITERATIONS);
+    }
+}
