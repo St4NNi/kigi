@@ -2,16 +2,23 @@
 //!
 //! entry_hash = BLAKE3(prev_hash || canonical_json(row)), with 32 zero bytes
 //! as the genesis `prev_hash`. Rows are written inside `BEGIN IMMEDIATE`, so
-//! the chain is strictly linear. Truncating the newest rows cannot be detected
-//! from the chain alone; anchor `head_hash` externally if that matters.
+//! the chain is strictly linear. An HMAC keyed from the master key covers the
+//! verifying keys and the ID ranges written while signing was on. For a file
+//! database, `<db>.audit-head` holds an HMAC-protected copy of the newest
+//! entry, so truncating the newest rows is detected.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::RwLock;
+use sha2::Sha256;
+use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
 use super::Db;
 use super::settings::{get_json_in, keys, set_json_in};
@@ -28,6 +35,9 @@ use crate::state::{
 };
 
 const GENESIS: [u8; 32] = [0u8; 32];
+/// HMAC-protected signing periods; the HMAC also covers the verifying keys.
+const PQ_AUDIT_POLICY: &str = "crypto.pq_audit_policy";
+const CHECKPOINT_SUFFIX: &str = ".audit-head";
 const VERIFY_PAGE: i64 = 500;
 const DEFAULT_LIST_LIMIT: u32 = 100;
 const MAX_LIST_LIMIT: u32 = 1000;
@@ -55,6 +65,138 @@ struct StoredAuditKey {
 
 /// Key ID -> base64 encoded verifying key.
 type VerifyingKeys = BTreeMap<String, String>;
+
+/// Audit IDs written while signing was on; `to_id` is open while it still is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SigningPeriod {
+    from_id: i64,
+    to_id: Option<i64>,
+}
+
+impl SigningPeriod {
+    fn covers(&self, id: i64) -> bool {
+        id >= self.from_id && self.to_id.is_none_or(|to| id <= to)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredPolicy {
+    periods: Vec<SigningPeriod>,
+    /// Hex HMAC-SHA-256 over the verifying keys and `periods`.
+    mac: String,
+}
+
+/// Keys and periods whose HMAC verified when the sink opened.
+#[derive(Debug, Default)]
+struct AuditTrust {
+    keys: BTreeMap<String, Vec<u8>>,
+    periods: Vec<SigningPeriod>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredHead {
+    last_id: i64,
+    head_hash: String,
+    mac: String,
+}
+
+/// The head checkpoint file next to a file database.
+struct HeadFile {
+    path: PathBuf,
+    mac_key: Zeroizing<[u8; 32]>,
+    /// The entry last written to the file. `None` keeps a missing or rejected
+    /// file untouched, as evidence for verification.
+    written: Mutex<Option<(i64, [u8; 32])>>,
+}
+
+fn new_mac(key: &[u8]) -> Hmac<Sha256> {
+    <Hmac<Sha256> as KeyInit>::new_from_slice(key)
+        .unwrap_or_else(|_| unreachable!("HMAC accepts keys of any length"))
+}
+
+/// HMAC key for the policy and the checkpoint, separate from the AES key that
+/// seals the signing seed.
+fn audit_mac_key(seal: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut mac = new_mac(seal);
+    mac.update(b"kigi/audit-mac-key/v1");
+    Zeroizing::new(mac.finalize().into_bytes().into())
+}
+
+/// HMAC over a label and length-prefixed parts.
+fn audit_mac(key: &[u8; 32], label: &[u8], parts: &[&[u8]]) -> Hmac<Sha256> {
+    let mut mac = new_mac(key);
+    mac.update(label);
+    for part in parts {
+        mac.update(&(part.len() as u64).to_be_bytes());
+        mac.update(part);
+    }
+    mac
+}
+
+fn policy_mac(
+    key: &[u8; 32],
+    known: &VerifyingKeys,
+    periods: &[SigningPeriod],
+) -> Result<Hmac<Sha256>, AppError> {
+    let keys_json = serde_json::to_vec(known)?;
+    let periods_json = serde_json::to_vec(periods)?;
+    Ok(audit_mac(
+        key,
+        b"kigi/audit-policy/v1",
+        &[&keys_json, &periods_json],
+    ))
+}
+
+fn head_mac(key: &[u8; 32], last_id: i64, head: &[u8; 32]) -> Hmac<Sha256> {
+    audit_mac(key, b"kigi/audit-head/v1", &[&last_id.to_be_bytes(), head])
+}
+
+/// Replaces the checkpoint atomically: a fresh 0600 file, synced, renamed.
+fn write_head(path: &Path, key: &[u8; 32], last_id: i64, head: &[u8; 32]) -> std::io::Result<()> {
+    let record = StoredHead {
+        last_id,
+        head_hash: hex::encode(head),
+        mac: hex::encode(head_mac(key, last_id, head).finalize().into_bytes()),
+    };
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    match std::fs::remove_file(&tmp) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(&serde_json::to_vec(&record).map_err(std::io::Error::other)?)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+/// The authenticated checkpoint, or `None` when the file does not exist.
+fn read_head(path: &Path, key: &[u8; 32]) -> Result<Option<(i64, [u8; 32])>, String> {
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot read the audit head checkpoint: {err}")),
+    };
+    let malformed = || "the audit head checkpoint is malformed".to_owned();
+    let record: StoredHead = serde_json::from_slice(&text).map_err(|_| malformed())?;
+    let head: [u8; 32] = hex::decode(&record.head_hash)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(malformed)?;
+    let mac = hex::decode(&record.mac).map_err(|_| malformed())?;
+    head_mac(key, record.last_id, &head)
+        .verify_slice(&mac)
+        .map_err(|_| "the audit head checkpoint failed authentication".to_owned())?;
+    Ok(Some((record.last_id, head)))
+}
 
 fn seed_aad(key_id: &str) -> Vec<u8> {
     format!("kigi/pq-audit-key/v1|{key_id}").into_bytes()
@@ -182,7 +324,9 @@ pub struct DbAuditSink {
     db: Db,
     clock: Arc<dyn Clock>,
     signer: Option<Arc<PqAuditSigner>>,
-    verifying_keys: RwLock<BTreeMap<String, Vec<u8>>>,
+    /// The reason verification must fail when the policy HMAC did not verify.
+    trust: Result<AuditTrust, String>,
+    head: Option<HeadFile>,
 }
 
 impl std::fmt::Debug for DbAuditSink {
@@ -209,8 +353,76 @@ fn decode_keys(stored: &VerifyingKeys) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// True when entry `id` still has `hash`, so the chain still reaches it.
+async fn still_in_chain(db: &Db, id: i64, hash: &[u8; 32]) -> Result<bool, AppError> {
+    if id == 0 {
+        return Ok(*hash == GENESIS);
+    }
+    let row: Option<(Option<Vec<u8>>,)> =
+        sqlx::query_as("SELECT entry_hash FROM audit_log WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&db.read)
+            .await?;
+    Ok(row.and_then(|(stored,)| stored).as_deref() == Some(hash.as_slice()))
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, AppError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| AppError::Internal(format!("audit head task failed: {e}")))
+}
+
+/// Opens `<db>.audit-head`. A missing file is created only for an empty chain
+/// or on first start; a file that no longer matches the chain is kept as is.
+async fn open_head(
+    db: &Db,
+    db_file: &str,
+    mac_key: Zeroizing<[u8; 32]>,
+    fresh: bool,
+) -> Result<HeadFile, AppError> {
+    let mut path = std::ffi::OsString::from(db_file);
+    path.push(CHECKPOINT_SUFFIX);
+    let path = PathBuf::from(path);
+    let (file, key) = (path.clone(), mac_key.clone());
+    let written = match blocking(move || read_head(&file, &key)).await? {
+        Ok(Some((id, hash))) if still_in_chain(db, id, &hash).await? => Some((id, hash)),
+        Ok(None) => {
+            let newest: Option<(i64, Option<Vec<u8>>)> =
+                sqlx::query_as("SELECT id, entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
+                    .fetch_optional(&db.read)
+                    .await?;
+            let head = match newest {
+                None => Some((0, GENESIS)),
+                Some((id, Some(hash))) if fresh => {
+                    let hash = <[u8; 32]>::try_from(hash.as_slice())
+                        .map_err(|_| AppError::Internal("corrupt audit chain head".into()))?;
+                    Some((id, hash))
+                }
+                Some(_) => None,
+            };
+            if let Some((id, hash)) = head {
+                let (file, key) = (path.clone(), mac_key.clone());
+                blocking(move || write_head(&file, &key, id, &hash))
+                    .await?
+                    .map_err(|e| AppError::Internal(format!("writing {}: {e}", path.display())))?;
+            }
+            head
+        }
+        Ok(Some(_)) | Err(_) => None,
+    };
+    Ok(HeadFile {
+        path,
+        mac_key,
+        written: Mutex::new(written),
+    })
+}
+
 impl DbAuditSink {
-    /// Loads (or on first use creates and seals) the ML-DSA-65 signing key.
+    /// Loads (or on first use creates and seals) the ML-DSA-65 signing key,
+    /// authenticates the verifying keys and signing periods, and records
+    /// whether signing is on from the next entry.
     pub async fn open(
         db: Db,
         keys_: &KeyRing,
@@ -219,20 +431,36 @@ impl DbAuditSink {
     ) -> Result<Self, AppError> {
         use base64::Engine as _;
         let sealer = Sealer::new(keys_.pq_audit_seal.expose());
+        let mac_key = audit_mac_key(keys_.pq_audit_seal.expose());
         let mut tx = db.begin_immediate().await?;
         let mut known: VerifyingKeys = get_json_in(&mut tx, keys::PQ_AUDIT_VERIFYING_KEYS)
             .await?
             .unwrap_or_default();
+        let policy: Option<StoredPolicy> = get_json_in(&mut tx, PQ_AUDIT_POLICY).await?;
+        let stored: Option<StoredAuditKey> = get_json_in(&mut tx, keys::PQ_AUDIT_KEY).await?;
+        let fresh = policy.is_none() && known.is_empty() && stored.is_none();
+        let mut periods = match policy {
+            Some(policy) => {
+                let mac = hex::decode(&policy.mac).unwrap_or_default();
+                match policy_mac(&mac_key, &known, &policy.periods)?.verify_slice(&mac) {
+                    Ok(()) => Ok(policy.periods),
+                    Err(_) => Err("the audit signing keys or periods failed authentication"),
+                }
+            }
+            None if fresh => Ok(Vec::new()),
+            None => Err("the audit signing policy is missing"),
+        };
+        let mut changed = fresh;
         let mut signer = None;
         if crypto.pq_audit_signing {
-            let stored: Option<StoredAuditKey> = get_json_in(&mut tx, keys::PQ_AUDIT_KEY).await?;
             let loaded = match stored {
                 Some(stored) => {
                     let sealed = SealedBox::from_bytes(&stored.sealed_seed)?;
                     let seed = sealer.open(&sealed, &seed_aad(&stored.key_id))?;
-                    let seed: [u8; 32] = seed.as_slice().try_into().map_err(|_| {
-                        AppError::Crypto(CryptoError::InvalidKey("audit seed length".into()))
-                    })?;
+                    let seed: Zeroizing<[u8; 32]> =
+                        Zeroizing::new(seed.as_slice().try_into().map_err(|_| {
+                            AppError::Crypto(CryptoError::InvalidKey("audit seed length".into()))
+                        })?);
                     let signer = PqAuditSigner::from_seed(&seed);
                     if signer.key_id() != stored.key_id {
                         return Err(AppError::Crypto(CryptoError::InvalidKey(
@@ -258,27 +486,75 @@ impl DbAuditSink {
                     signer
                 }
             };
-            if !known.contains_key(loaded.key_id()) {
+            // An unauthenticated registry is left as it is, as evidence.
+            if periods.is_ok() && !known.contains_key(loaded.key_id()) {
                 known.insert(
                     loaded.key_id().to_owned(),
                     base64::engine::general_purpose::STANDARD.encode(loaded.verifying_key()),
                 );
-                set_json_in(
-                    &mut tx,
-                    keys::PQ_AUDIT_VERIFYING_KEYS,
-                    &known,
-                    clock.now_unix(),
-                )
-                .await?;
+                changed = true;
             }
             signer = Some(Arc::new(loaded));
         }
+        let (last_id,): (i64,) = sqlx::query_as("SELECT coalesce(max(id), 0) FROM audit_log")
+            .fetch_one(&mut *tx)
+            .await?;
+        if let Ok(periods) = &mut periods {
+            let open = periods.last().is_some_and(|p| p.to_id.is_none());
+            if signer.is_some() && !open {
+                periods.push(SigningPeriod {
+                    from_id: last_id + 1,
+                    to_id: None,
+                });
+                changed = true;
+            } else if signer.is_none()
+                && open
+                && let Some(period) = periods.last_mut()
+            {
+                period.to_id = Some(last_id);
+                changed = true;
+            }
+            if changed {
+                let now = clock.now_unix();
+                let mac = policy_mac(&mac_key, &known, periods)?
+                    .finalize()
+                    .into_bytes();
+                let record = StoredPolicy {
+                    periods: periods.clone(),
+                    mac: hex::encode(mac),
+                };
+                set_json_in(&mut tx, keys::PQ_AUDIT_VERIFYING_KEYS, &known, now).await?;
+                set_json_in(&mut tx, PQ_AUDIT_POLICY, &record, now).await?;
+            }
+        }
+        let databases: Vec<(i64, String, String)> = sqlx::query_as("PRAGMA database_list")
+            .fetch_all(&mut *tx)
+            .await?;
         tx.commit().await?;
+        let db_file = databases
+            .into_iter()
+            .find(|(_, name, _)| name == "main")
+            .map(|(_, _, file)| file)
+            .filter(|file| !file.is_empty());
+        let head = match db_file {
+            Some(file) => Some(open_head(&db, &file, mac_key, fresh).await?),
+            None => None,
+        };
+        let trust = periods
+            .map(|periods| AuditTrust {
+                keys: decode_keys(&known),
+                periods,
+            })
+            .map_err(str::to_owned);
+        if let Err(reason) = &trust {
+            tracing::error!(reason, "audit verification will fail");
+        }
         Ok(Self {
             db,
             clock,
             signer,
-            verifying_keys: RwLock::new(decode_keys(&known)),
+            trust,
+            head,
         })
     }
 
@@ -298,6 +574,53 @@ impl DbAuditSink {
             entries_total: u64::try_from(total).unwrap_or(0),
             entries_signed: u64::try_from(signed).unwrap_or(0),
         })
+    }
+
+    /// Moves the head checkpoint forward to a committed entry, unless the
+    /// entry it holds has left the chain. A failed write only leaves the
+    /// checkpoint behind, which verification accepts.
+    async fn advance_head(&self, id: i64, entry_hash: [u8; 32]) {
+        let Some(head) = &self.head else {
+            return;
+        };
+        let mut written = head.written.lock().await;
+        let Some((last_id, last_hash)) = *written else {
+            return;
+        };
+        if id <= last_id {
+            return;
+        }
+        match still_in_chain(&self.db, last_id, &last_hash).await {
+            Ok(true) => {}
+            Ok(false) => {
+                *written = None;
+                tracing::error!(last_id, "audit entries below the head checkpoint changed");
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not check the audit head checkpoint");
+                return;
+            }
+        }
+        let (path, key) = (head.path.clone(), head.mac_key.clone());
+        let done = blocking(move || write_head(&path, &key, id, &entry_hash)).await;
+        match done
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
+        {
+            Ok(()) => *written = Some((id, entry_hash)),
+            Err(error) => tracing::warn!(error, "could not write the audit head checkpoint"),
+        }
+    }
+
+    async fn load_head(&self) -> Result<Option<(i64, [u8; 32])>, String> {
+        let Some(head) = &self.head else {
+            return Ok(None);
+        };
+        let (path, key) = (head.path.clone(), head.mac_key.clone());
+        blocking(move || read_head(&path, &key))
+            .await
+            .map_err(|e| e.to_string())?
     }
 }
 
@@ -371,6 +694,7 @@ impl AuditSink for DbAuditSink {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.advance_head(id, entry_hash).await;
         Ok(id)
     }
 
@@ -410,7 +734,6 @@ impl AuditSink for DbAuditSink {
     }
 
     async fn verify_chain(&self) -> Result<AuditVerificationReport, AppError> {
-        let keys_ = self.verifying_keys.read().await.clone();
         let mut report = AuditVerificationReport {
             valid: true,
             entries_checked: 0,
@@ -421,6 +744,15 @@ impl AuditSink for DbAuditSink {
             head_hash: None,
             verified_at: self.clock.now_unix(),
         };
+        let trust = match &self.trust {
+            Ok(trust) => trust,
+            Err(reason) => return Ok(failed(report, None, reason.clone())),
+        };
+        let checkpoint = match self.load_head().await {
+            Ok(checkpoint) => checkpoint,
+            Err(reason) => return Ok(failed(report, None, reason)),
+        };
+        let mut checkpoint_seen = false;
         let mut expected_prev = GENESIS;
         let mut after_id = 0i64;
         let sql = format!("{SELECT_COLUMNS} WHERE id > ? ORDER BY id ASC LIMIT ?");
@@ -435,11 +767,8 @@ impl AuditSink for DbAuditSink {
             }
             for row in &rows {
                 after_id = row.id;
-                if let Err(reason) = check_row(row, &expected_prev, &keys_, &mut report) {
-                    report.valid = false;
-                    report.first_invalid_id = Some(row.id);
-                    report.failure = Some(reason);
-                    return Ok(report);
+                if let Err(reason) = check_row(row, &expected_prev, trust, &mut report) {
+                    return Ok(failed(report, Some(row.id), reason));
                 }
                 report.entries_checked += 1;
                 if let Some(hash) = row
@@ -449,7 +778,30 @@ impl AuditSink for DbAuditSink {
                 {
                     expected_prev = hash;
                 }
+                if let Some((last_id, head)) = checkpoint
+                    && last_id == row.id
+                {
+                    if head != expected_prev {
+                        let reason = "entry does not match the audit head checkpoint".to_owned();
+                        return Ok(failed(report, Some(row.id), reason));
+                    }
+                    checkpoint_seen = true;
+                }
             }
+        }
+        match checkpoint {
+            Some((last_id, _)) if last_id > 0 && !checkpoint_seen => {
+                let reason = format!(
+                    "truncated audit log: the head checkpoint expects entry {last_id}, \
+                     the chain ends at entry {after_id}"
+                );
+                return Ok(failed(report, None, reason));
+            }
+            None if self.head.is_some() && report.entries_checked > 0 => {
+                let reason = "the audit head checkpoint is missing".to_owned();
+                return Ok(failed(report, None, reason));
+            }
+            _ => {}
         }
         if report.entries_checked > 0 {
             report.head_hash = Some(hex::encode(expected_prev));
@@ -458,10 +810,21 @@ impl AuditSink for DbAuditSink {
     }
 }
 
+fn failed(
+    mut report: AuditVerificationReport,
+    id: Option<i64>,
+    reason: String,
+) -> AuditVerificationReport {
+    report.valid = false;
+    report.first_invalid_id = id;
+    report.failure = Some(reason);
+    report
+}
+
 fn check_row(
     row: &AuditRow,
     expected_prev: &[u8; 32],
-    keys_: &BTreeMap<String, Vec<u8>>,
+    trust: &AuditTrust,
     report: &mut AuditVerificationReport,
 ) -> Result<(), String> {
     if row.prev_hash.as_deref() != Some(expected_prev.as_slice()) {
@@ -473,7 +836,7 @@ fn check_row(
     }
     match (&row.pq_sig, &row.pq_key_id) {
         (Some(signature), Some(key_id)) => {
-            let Some(public) = keys_.get(key_id) else {
+            let Some(public) = trust.keys.get(key_id) else {
                 return Err(format!("unknown signing key {key_id}"));
             };
             if key_id_for(public) != *key_id {
@@ -483,6 +846,9 @@ fn check_row(
                 return Err("ML-DSA-65 signature is invalid".into());
             }
             report.signatures_verified += 1;
+        }
+        (None, None) if trust.periods.iter().any(|p| p.covers(row.id)) => {
+            return Err("entry is unsigned, but it was written while signing was on".into());
         }
         (None, None) => report.unsigned_entries += 1,
         _ => return Err("signature and key id must be present together".into()),
@@ -615,12 +981,186 @@ mod tests {
         }
         let report = sink.verify_chain().await.expect("verify");
         assert!(report.valid && report.unsigned_entries == 3);
+        let blocked = sqlx::query("DELETE FROM audit_log WHERE id = 2")
+            .execute(&db.write)
+            .await
+            .expect_err("delete trigger");
+        assert!(
+            blocked.to_string().contains("cannot be deleted"),
+            "{blocked}"
+        );
+        sqlx::query("DROP TRIGGER audit_log_no_delete")
+            .execute(&db.write)
+            .await
+            .expect("drop trigger");
         sqlx::query("DELETE FROM audit_log WHERE id = 2")
             .execute(&db.write)
             .await
             .expect("delete");
         let report = sink.verify_chain().await.expect("verify");
         assert_eq!(report.first_invalid_id, Some(3));
+    }
+
+    async fn drop_triggers(db: &Db) {
+        for trigger in ["audit_log_immutable", "audit_log_no_delete"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
+                .execute(&db.write)
+                .await
+                .expect("drop trigger");
+        }
+    }
+
+    #[tokio::test]
+    async fn stripped_signatures_fail_verification() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let signed = sink(&db, true).await;
+        for i in 0..3 {
+            signed
+                .record(event(&format!("key.create.{i}")))
+                .await
+                .expect("record");
+        }
+        drop(signed);
+        let unsigned = sink(&db, false).await;
+        unsigned
+            .record(event("key.create.3"))
+            .await
+            .expect("record");
+        let report = unsigned.verify_chain().await.expect("verify");
+        assert!(report.valid, "{report:?}");
+        assert_eq!(
+            (report.signatures_verified, report.unsigned_entries),
+            (3, 1)
+        );
+
+        drop_triggers(&db).await;
+        sqlx::query("UPDATE audit_log SET pq_sig = NULL, pq_key_id = NULL WHERE id = 2")
+            .execute(&db.write)
+            .await
+            .expect("strip");
+        let report = unsigned.verify_chain().await.expect("verify");
+        assert!(!report.valid);
+        assert_eq!(report.first_invalid_id, Some(2));
+        assert!(
+            report
+                .failure
+                .as_deref()
+                .is_some_and(|f| f.contains("unsigned"))
+        );
+    }
+
+    #[tokio::test]
+    async fn rogue_verifying_key_is_rejected() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let first = sink(&db, true).await;
+        first.record(event("user.create")).await.expect("record");
+        drop(first);
+        let rogue = PqAuditSigner::generate();
+        let settings = crate::db::SettingsRepo::new(db.clone(), Arc::new(FixedClock::at_default()));
+        let mut known: VerifyingKeys = settings
+            .get_json(keys::PQ_AUDIT_VERIFYING_KEYS)
+            .await
+            .expect("get")
+            .expect("registry");
+        use base64::Engine as _;
+        known.insert(
+            rogue.key_id().to_owned(),
+            base64::engine::general_purpose::STANDARD.encode(rogue.verifying_key()),
+        );
+        settings
+            .set_json(keys::PQ_AUDIT_VERIFYING_KEYS, &known)
+            .await
+            .expect("inject");
+        let reopened = sink(&db, true).await;
+        let report = reopened.verify_chain().await.expect("verify");
+        assert!(!report.valid);
+        assert!(
+            report
+                .failure
+                .as_deref()
+                .is_some_and(|f| f.contains("authentication"))
+        );
+
+        settings
+            .delete(PQ_AUDIT_POLICY)
+            .await
+            .expect("delete policy");
+        let reopened = sink(&db, true).await;
+        let report = reopened.verify_chain().await.expect("verify");
+        assert!(
+            report
+                .failure
+                .as_deref()
+                .is_some_and(|f| f.contains("missing"))
+        );
+    }
+
+    #[tokio::test]
+    async fn head_checkpoint_detects_truncation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = crate::config::DatabaseConfig {
+            path: dir.path().join("kigi.db"),
+            read_pool_size: 2,
+        };
+        let db = Db::open(&config).await.expect("db");
+        let sink = sink(&db, true).await;
+        for i in 0..3 {
+            sink.record(event(&format!("backend.create.{i}")))
+                .await
+                .expect("record");
+        }
+        assert!(sink.verify_chain().await.expect("verify").valid);
+        let head = dir.path().join("kigi.db.audit-head");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&head)
+                .expect("checkpoint")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        drop_triggers(&db).await;
+        sqlx::query("DELETE FROM audit_log WHERE id = 3")
+            .execute(&db.write)
+            .await
+            .expect("truncate");
+        let report = sink.verify_chain().await.expect("verify");
+        assert!(!report.valid);
+        assert!(
+            report
+                .failure
+                .as_deref()
+                .is_some_and(|f| f.contains("truncated")),
+            "{report:?}"
+        );
+
+        // A new entry must not move the checkpoint past the missing one.
+        sink.record(event("backend.create.4"))
+            .await
+            .expect("record");
+        let report = sink.verify_chain().await.expect("verify");
+        assert!(!report.valid, "{report:?}");
+
+        let text = std::fs::read_to_string(&head).expect("read");
+        std::fs::write(&head, text.replace("\"last_id\":3", "\"last_id\":2")).expect("edit");
+        let report = sink.verify_chain().await.expect("verify");
+        assert!(
+            report
+                .failure
+                .as_deref()
+                .is_some_and(|f| f.contains("authentication"))
+        );
+        std::fs::remove_file(&head).expect("remove");
+        let report = sink.verify_chain().await.expect("verify");
+        assert!(
+            report
+                .failure
+                .as_deref()
+                .is_some_and(|f| f.contains("missing"))
+        );
+        db.close().await;
     }
 
     #[tokio::test]

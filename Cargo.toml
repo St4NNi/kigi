@@ -40,6 +40,8 @@ async-trait = "0.1.92"
 # HTTP client and network
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "stream", "gzip", "brotli", "zstd", "http2", "query", "form", "charset"] }
 url = { version = "2.5.9", features = ["serde"] }
+hyper-util = { version = "0.1.21", features = ["client-legacy", "tokio"] }
+libc = "0.2.191"
 ipnet = { version = "2.12.3", features = ["serde"] }
 
 # TLS and post-quantum crypto
@@ -48,8 +50,8 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 rustls-pki-types = "1.16.0"
 rustls-native-certs = "0.8.5"
 webpki-roots = "1.0.12"
-ml-kem = "0.3.4"
-ml-dsa = "0.1.2"
+ml-kem = { version = "0.3.4", features = ["zeroize"] }
+ml-dsa = { version = "0.1.2", features = ["zeroize"] }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 hkdf = "0.13.0"

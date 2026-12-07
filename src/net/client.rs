@@ -1,13 +1,16 @@
 //! Guarded outbound HTTP: PQ-TLS rustls config, DNS answers filtered through
-//! [`NetGuard`] at connect time (defeats DNS rebinding), redirects disabled
-//! and environment proxies ignored.
+//! [`NetGuard`] at connect time (defeats DNS rebinding), the connected peer
+//! checked against Kigi's own listeners, redirects disabled and environment
+//! proxies ignored.
 
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use hyper_util::client::legacy::connect::{Connection, HttpInfo};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Method, RequestBuilder, Response};
 use url::Url;
@@ -39,6 +42,67 @@ impl Resolve for GuardedResolver {
             }
             let addrs: Addrs = Box::new(allowed.into_iter());
             Ok(addrs)
+        })
+    }
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Checks the peer of every new connection, after DNS and port selection, so
+/// a rebound host name cannot reach Kigi's own listeners.
+#[derive(Debug, Clone)]
+struct PeerCheckLayer {
+    scope: NetworkScope,
+    guard: Arc<NetGuard>,
+}
+
+impl<S> tower::Layer<S> for PeerCheckLayer {
+    type Service = PeerCheck<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        PeerCheck {
+            inner,
+            scope: self.scope,
+            guard: self.guard.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PeerCheck<S> {
+    inner: S,
+    scope: NetworkScope,
+    guard: Arc<NetGuard>,
+}
+
+impl<S, R> tower::Service<R> for PeerCheck<S>
+where
+    S: tower::Service<R>,
+    S::Response: Connection + Send + 'static,
+    S::Error: Into<BoxError>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<S::Response, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, request: R) -> Self::Future {
+        let connecting = self.inner.call(request);
+        let (scope, guard) = (self.scope, self.guard.clone());
+        Box::pin(async move {
+            let conn = connecting.await.map_err(Into::into)?;
+            let mut extensions = http::Extensions::new();
+            conn.connected().get_extras(&mut extensions);
+            let peer = extensions
+                .get::<HttpInfo>()
+                .map(HttpInfo::remote_addr)
+                .ok_or_else(|| NetError::Blocked("connection has no peer address".into()))?;
+            guard.validate_socket_addr(peer, scope)?;
+            Ok(conn)
         })
     }
 }
@@ -87,6 +151,10 @@ impl GuardedHttpClient {
             .dns_resolver(Arc::new(GuardedResolver {
                 scope: options.scope,
             }))
+            .connector_layer(PeerCheckLayer {
+                scope: options.scope,
+                guard: guard.clone(),
+            })
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(options.connect_timeout)
@@ -335,6 +403,46 @@ mod tests {
         let name = Name::from_str("localhost").expect("name");
         let addrs: Vec<SocketAddr> = loopback.resolve(name).await.expect("resolves").collect();
         assert!(addrs.iter().all(|a| a.ip().is_loopback()) && !addrs.is_empty());
+    }
+
+    fn error_chain(err: &dyn std::error::Error) -> String {
+        let mut text = err.to_string();
+        let mut source = err.source();
+        while let Some(cause) = source {
+            text = format!("{text}: {cause}");
+            source = cause.source();
+        }
+        text
+    }
+
+    #[tokio::test]
+    async fn own_listener_is_blocked_at_connect_time() {
+        let first = tokio::net::lookup_host(("localhost", 0))
+            .await
+            .expect("resolve")
+            .next()
+            .expect("localhost address");
+        let listener = tokio::net::TcpListener::bind(first).await.expect("bind");
+        let own = listener.local_addr().expect("addr");
+        let mut options = HttpClientOptions::new(NetworkScope::Loopback);
+        options.request_timeout = Some(Duration::from_secs(30));
+        let client = factory(vec![own]).build(&options).expect("client");
+        // A host name passes the static checks; only the connection shows
+        // which address and port were reached.
+        let url = Url::parse(&format!("http://localhost:{}/", own.port())).expect("url");
+        client.validate(&url).expect("names pass the static checks");
+        let err = client.inner().get(url).send().await.expect_err("blocked");
+        assert!(error_chain(&err).contains("own listener"), "{err:?}");
+
+        let other = tokio::net::TcpListener::bind(first).await.expect("bind");
+        let url = Url::parse(&format!(
+            "http://localhost:{}/",
+            other.local_addr().expect("addr").port()
+        ))
+        .expect("url");
+        let server = tokio::spawn(async move { other.accept().await.map(|_| ()) });
+        let reached = client.inner().get(url).send().await;
+        assert!(server.await.expect("join").is_ok(), "{reached:?}");
     }
 
     #[tokio::test]

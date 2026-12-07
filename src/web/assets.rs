@@ -2,6 +2,7 @@
 //! Owned by the web UI and static serving workstream.
 
 use std::borrow::Cow;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use axum::http::{Method, StatusCode, Uri, header};
@@ -50,16 +51,51 @@ impl AssetSource {
         match self {
             Self::Embedded => Assets::get(relative).map(|file| file.data),
             Self::Directory(root) => {
-                // Canonicalizing resolves symlinks, so the prefix check also
-                // catches links that point outside the root.
-                let path = tokio::fs::canonicalize(root.join(relative)).await.ok()?;
-                if !path.starts_with(root) || !tokio::fs::metadata(&path).await.ok()?.is_file() {
-                    return None;
-                }
-                tokio::fs::read(&path).await.ok().map(Cow::Owned)
+                let (root, relative) = (root.clone(), relative.to_owned());
+                tokio::task::spawn_blocking(move || read_confined(&root, &relative))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Cow::Owned)
             }
         }
     }
+}
+
+/// Opens `relative` below `root` once and validates the opened descriptor, so
+/// a concurrent rename or symlink swap cannot redirect the read.
+fn read_confined(root: &Path, relative: &str) -> Option<Vec<u8>> {
+    if Path::new(relative).is_absolute() {
+        return None;
+    }
+    let path = root.join(relative);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO must not block the open; regular files ignore the flag.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(&path).ok()?;
+    if !file.metadata().ok()?.is_file() || !opened_path(&file, &path)?.starts_with(root) {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).ok()?;
+    Some(data)
+}
+
+/// Where the opened descriptor really points, after every symlink.
+#[cfg(target_os = "linux")]
+fn opened_path(file: &std::fs::File, _path: &Path) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn opened_path(_file: &std::fs::File, path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
 }
 
 /// True for paths the API owns (`/api`, `/api/...`, but not `/apis`).
@@ -175,6 +211,33 @@ mod tests {
         for path in ["/", "/apis", "/chat/1", "/mcpx", "/admin/mcp", "/keys"] {
             assert!(!is_api_path(path), "{path}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_read_checks_the_opened_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("web");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("assets/app.js"), "app").unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(root.join("assets/app.js"), root.join("alias.js")).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        assert_eq!(
+            read_confined(&root, "assets/app.js").as_deref(),
+            Some(&b"app"[..])
+        );
+        assert_eq!(
+            read_confined(&root, "alias.js").as_deref(),
+            Some(&b"app"[..])
+        );
+        assert_eq!(read_confined(&root, "escape/secret.txt"), None);
+        assert_eq!(read_confined(&root, "assets"), None);
+        let absolute = outside.join("secret.txt");
+        assert_eq!(read_confined(&root, absolute.to_str().unwrap()), None);
     }
 
     #[test]

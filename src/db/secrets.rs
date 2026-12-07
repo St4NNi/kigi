@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use zeroize::Zeroizing;
 
 use super::Db;
@@ -98,7 +98,9 @@ pub struct DbSecretStore {
     pq_enabled: bool,
     kem_level: PqKemLevel,
     kek_sealer: Sealer,
-    keyring: RwLock<Keyring>,
+    keyring: Arc<RwLock<Keyring>>,
+    /// Serializes rotations. The rotation task owns the guard until it ends.
+    rotation: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for DbSecretStore {
@@ -149,13 +151,14 @@ impl DbSecretStore {
             pq_enabled: crypto.pq_envelope,
             kem_level: crypto.kem_level,
             kek_sealer,
-            keyring: RwLock::new(Keyring {
+            keyring: Arc::new(RwLock::new(Keyring {
                 active_version: CLASSICAL_VERSION,
                 sealers: BTreeMap::new(),
                 algorithms: BTreeMap::new(),
                 kek: None,
                 dek_created_at: None,
-            }),
+            })),
+            rotation: Arc::new(Mutex::new(())),
         };
 
         let mut tx = store.db.begin_immediate().await?;
@@ -179,7 +182,7 @@ impl DbSecretStore {
             }
             (None, None) if store.pq_enabled => {
                 let fresh = store.new_keys(1, store.kem_level)?;
-                store.persist_keys(&mut tx, &fresh).await?;
+                persist_keys(&mut tx, &fresh, store.clock.now_unix()).await?;
                 keyring.sealers.insert(1, fresh.sealer);
                 keyring.algorithms.insert(1, pq_algorithm(store.kem_level));
                 keyring.active_version = 1;
@@ -270,17 +273,6 @@ impl DbSecretStore {
         })
     }
 
-    async fn persist_keys(
-        &self,
-        conn: &mut SqliteConnection,
-        keys_: &NewKeys,
-    ) -> Result<(), AppError> {
-        let now = self.clock.now_unix();
-        set_json_in(conn, keys::PQ_KEK, &keys_.kek, now).await?;
-        set_json_in(conn, keys::DEK_ENVELOPE, &keys_.dek, now).await?;
-        Ok(())
-    }
-
     /// Envelope status for the Admin UI.
     pub async fn pq_status(&self) -> Result<PqEnvelopeStatus, AppError> {
         let keyring = self.keyring.read().await;
@@ -305,57 +297,74 @@ impl DbSecretStore {
     }
 
     /// Generates a new KEK (at the configured level) and DEK, re-encrypts every
-    /// secret and swaps the envelope, all in one transaction.
+    /// secret and swaps the envelope, all in one transaction. The commit and the
+    /// switch to the new DEK run in their own task, so a cancelled caller cannot
+    /// leave the process on a key whose envelope is already replaced.
     pub async fn rotate_dek(&self) -> Result<DekRotationReport, AppError> {
         if !self.pq_enabled {
             return Err(AppError::BadRequest(
                 "crypto.pq_envelope is disabled".into(),
             ));
         }
-        let mut keyring = self.keyring.write().await;
-        let previous = keyring.active_version;
+        let guard = Arc::clone(&self.rotation).lock_owned().await;
+        let previous = self.keyring.read().await.active_version;
         let next = previous
             .checked_add(1)
             .ok_or_else(|| AppError::Internal("key version overflow".into()))?;
         let fresh = self.new_keys(next, self.kem_level)?;
-        let mut staged = Keyring {
-            active_version: next,
-            sealers: keyring.sealers.clone(),
-            algorithms: keyring.algorithms.clone(),
-            kek: None,
-            dek_created_at: Some(fresh.dek.created_at),
-        };
-        staged.sealers.insert(next, fresh.sealer.clone());
-        staged.algorithms.insert(next, pq_algorithm(self.kem_level));
-
+        let (db, keyring, level) = (self.db.clone(), Arc::clone(&self.keyring), self.kem_level);
         let now = self.clock.now_unix();
-        let mut tx = self.db.begin_immediate().await?;
-        let count = reseal_rows(&mut tx, &staged, next, now).await?;
-        self.persist_keys(&mut tx, &fresh).await?;
-        tx.commit().await?;
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            let mut keyring = keyring.write().await;
+            let mut staged = Keyring {
+                active_version: next,
+                sealers: keyring.sealers.clone(),
+                algorithms: keyring.algorithms.clone(),
+                kek: None,
+                dek_created_at: Some(fresh.dek.created_at),
+            };
+            staged.sealers.insert(next, fresh.sealer.clone());
+            staged.algorithms.insert(next, pq_algorithm(level));
 
-        keyring
-            .sealers
-            .retain(|version, _| *version == CLASSICAL_VERSION);
-        keyring.sealers.insert(next, fresh.sealer);
-        keyring
-            .algorithms
-            .insert(next, pq_algorithm(self.kem_level));
-        keyring.active_version = next;
-        keyring.dek_created_at = Some(fresh.dek.created_at);
-        keyring.kek = Some(ActiveKek {
-            level: fresh.kek.level,
-            fingerprint: fresh.kek.fingerprint.clone(),
+            let mut tx = db.begin_immediate().await?;
+            let count = reseal_rows(&mut tx, &staged, next, now).await?;
+            persist_keys(&mut tx, &fresh, now).await?;
+            tx.commit().await?;
+
+            keyring
+                .sealers
+                .retain(|version, _| *version == CLASSICAL_VERSION);
+            keyring.sealers.insert(next, fresh.sealer);
+            keyring.algorithms.insert(next, pq_algorithm(level));
+            keyring.active_version = next;
+            keyring.dek_created_at = Some(fresh.dek.created_at);
+            keyring.kek = Some(ActiveKek {
+                level: fresh.kek.level,
+                fingerprint: fresh.kek.fingerprint.clone(),
+            });
+            Ok(DekRotationReport {
+                previous_version: previous,
+                new_version: next,
+                kek_fingerprint: fresh.kek.fingerprint,
+                kem_level: level,
+                secrets_rewrapped: count,
+                rotated_at: now,
+            })
         });
-        Ok(DekRotationReport {
-            previous_version: previous,
-            new_version: next,
-            kek_fingerprint: fresh.kek.fingerprint,
-            kem_level: self.kem_level,
-            secrets_rewrapped: count,
-            rotated_at: now,
-        })
+        task.await
+            .map_err(|e| AppError::Internal(format!("key rotation task failed: {e}")))?
     }
+}
+
+async fn persist_keys(
+    conn: &mut SqliteConnection,
+    keys_: &NewKeys,
+    now: i64,
+) -> Result<(), AppError> {
+    set_json_in(conn, keys::PQ_KEK, &keys_.kek, now).await?;
+    set_json_in(conn, keys::DEK_ENVELOPE, &keys_.dek, now).await?;
+    Ok(())
 }
 
 /// Re-encrypts every row whose key version differs from `target`.
@@ -630,6 +639,37 @@ mod tests {
             wrong_master.is_err(),
             "a different master key must not unwrap the KEK"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_rotation_still_completes() {
+        use futures::FutureExt as _;
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let secrets = store(&db, true).await;
+        let before = secrets
+            .put(SecretPurpose::Generic, SecretString::from("before"))
+            .await
+            .expect("put");
+        // An in-flight reader keeps the rotation task waiting for the keyring.
+        let reader = secrets.keyring.read().await;
+        assert!(
+            secrets.rotate_dek().now_or_never().is_none(),
+            "rotation waits"
+        );
+        drop(reader);
+        drop(secrets.rotation.lock().await);
+
+        assert_eq!(secrets.pq_status().await.expect("status").dek_version, 2);
+        let after = secrets
+            .put(SecretPurpose::Generic, SecretString::from("after"))
+            .await
+            .expect("put");
+        let reopened = store(&db, true).await;
+        assert_eq!(reopened.pq_status().await.expect("status").dek_version, 2);
+        for (id, value) in [(&before, "before"), (&after, "after")] {
+            assert_eq!(secrets.get(id).await.expect("get").expose_secret(), value);
+            assert_eq!(reopened.get(id).await.expect("get").expose_secret(), value);
+        }
     }
 
     #[tokio::test]

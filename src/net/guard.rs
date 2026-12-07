@@ -236,14 +236,77 @@ pub fn validate_ip(ip: IpAddr, scope: NetworkScope) -> Result<(), NetError> {
 }
 
 fn is_self(addr: SocketAddr, self_addrs: &[SocketAddr]) -> bool {
+    is_self_with(addr, self_addrs, local_interface_ips)
+}
+
+/// A wildcard listener (`0.0.0.0` or `[::]`) also answers on every loopback
+/// and local interface address, so those count as Kigi itself on its port.
+fn is_self_with(
+    addr: SocketAddr,
+    self_addrs: &[SocketAddr],
+    local_ips: impl Fn() -> Vec<IpAddr>,
+) -> bool {
     let target = canonical_ip(addr.ip());
-    self_addrs.iter().any(|own| {
-        if own.port() != addr.port() {
-            return false;
+    let mut local: Option<Vec<IpAddr>> = None;
+    self_addrs
+        .iter()
+        .filter(|own| own.port() == addr.port())
+        .any(|own| {
+            let own_ip = canonical_ip(own.ip());
+            if own_ip == target {
+                return true;
+            }
+            own_ip.is_unspecified()
+                && (classify_ip(target) == IpClass::Loopback
+                    || local.get_or_insert_with(&local_ips).contains(&target))
+        })
+}
+
+/// Addresses assigned to this host's interfaces. Read on demand, because
+/// interfaces change while Kigi runs.
+#[cfg(target_os = "linux")]
+fn local_interface_ips() -> Vec<IpAddr> {
+    let mut ips = std::fs::read_to_string("/proc/net/fib_trie")
+        .map(|text| parse_fib_trie(&text))
+        .unwrap_or_default();
+    if let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") {
+        ips.extend(parse_if_inet6(&text));
+    }
+    ips
+}
+
+#[cfg(not(target_os = "linux"))]
+fn local_interface_ips() -> Vec<IpAddr> {
+    Vec::new()
+}
+
+/// IPv4 addresses with a `/32 host LOCAL` route in `/proc/net/fib_trie`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_fib_trie(text: &str) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    let mut leaf: Option<Ipv4Addr> = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(addr) = line.strip_prefix("|-- ") {
+            leaf = addr.parse().ok();
+        } else if line.starts_with("/32 host LOCAL")
+            && let Some(ip) = leaf
+            && !ips.contains(&IpAddr::V4(ip))
+        {
+            ips.push(IpAddr::V4(ip));
         }
-        let own_ip = canonical_ip(own.ip());
-        own_ip == target || (own_ip.is_unspecified() && classify_ip(target) == IpClass::Loopback)
-    })
+    }
+    ips
+}
+
+/// The first column of `/proc/net/if_inet6`: 32 hex digits per address.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_if_inet6(text: &str) -> Vec<IpAddr> {
+    text.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|hex| hex.len() == 32)
+        .filter_map(|hex| u128::from_str_radix(hex, 16).ok())
+        .map(|bits| IpAddr::V6(Ipv6Addr::from(bits)))
+        .collect()
 }
 
 /// Checks a socket address, including Kigi's own listeners.
@@ -317,6 +380,11 @@ impl NetGuard {
 
     pub fn self_addrs(&self) -> &[SocketAddr] {
         &self.self_addrs
+    }
+
+    /// True when `addr` reaches one of Kigi's own listeners.
+    pub fn is_self_listener(&self, addr: SocketAddr) -> bool {
+        is_self(addr, &self.self_addrs)
     }
 
     pub fn validate_ip(&self, ip: IpAddr, scope: NetworkScope) -> Result<(), NetError> {
@@ -515,6 +583,41 @@ mod tests {
             wildcard
                 .validate_url(&url("http://10.0.0.8:9000/"), NetworkScope::Private)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn wildcard_listener_covers_local_interfaces() {
+        let local = || vec![ip("10.1.2.3"), ip("fd00::5")];
+        let addr = |text: &str, port| SocketAddr::new(ip(text), port);
+        for any in ["0.0.0.0", "::"] {
+            let own = [addr(any, 9000)];
+            assert!(is_self_with(addr("10.1.2.3", 9000), &own, local), "{any}");
+            assert!(is_self_with(addr("::ffff:10.1.2.3", 9000), &own, local));
+            assert!(is_self_with(addr("fd00::5", 9000), &own, local));
+            assert!(is_self_with(addr("127.0.0.9", 9000), &own, local));
+            assert!(!is_self_with(addr("10.1.2.4", 9000), &own, local));
+            assert!(!is_self_with(addr("10.1.2.3", 9001), &own, local));
+        }
+        let specific = [addr("10.1.2.3", 9000)];
+        assert!(!is_self_with(addr("127.0.0.1", 9000), &specific, local));
+    }
+
+    #[test]
+    fn parses_local_interface_tables() {
+        let fib = "Main:\n  +-- 0.0.0.0/0 3 0 4\n     |-- 127.0.0.0\n        /8 host LOCAL\n     \
+                   |-- 127.0.0.1\n        /32 host LOCAL\n     |-- 192.168.1.255\n        \
+                   /32 link BROADCAST\n     |-- 192.168.1.23\n        /32 host LOCAL\n\
+                   Local:\n     |-- 192.168.1.23\n        /32 host LOCAL\n";
+        assert_eq!(
+            parse_fib_trie(fib),
+            vec![ip("127.0.0.1"), ip("192.168.1.23")]
+        );
+        let inet6 = "00000000000000000000000000000001 01 80 10 80       lo\n\
+                     fd9be52fdd37ecf5334741e3c907b465 03 40 00 00    wlan0\n";
+        assert_eq!(
+            parse_if_inet6(inet6),
+            vec![ip("::1"), ip("fd9b:e52f:dd37:ecf5:3347:41e3:c907:b465")]
         );
     }
 

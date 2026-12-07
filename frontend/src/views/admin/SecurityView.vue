@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowRight, CircleCheck, CircleX, KeyRound, LoaderCircle, Lock, RotateCw, ScrollText, ShieldCheck } from 'lucide-vue-next'
+import { ArrowRight, CircleAlert, CircleCheck, CircleX, KeyRound, LoaderCircle, Lock, RotateCw, ScrollText, ShieldCheck } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
 
 import { api } from '../../api/client'
@@ -22,6 +22,15 @@ const isPqGroup = (group: string) => /MLKEM|KYBER/i.test(group)
 const signedRatio = computed(() => {
   const audit = status.value?.audit
   return audit && audit.entries_total ? (audit.entries_signed / audit.entries_total) * 100 : 0
+})
+// A valid chain with unsigned entries is not shown as fully signed.
+const verdict = computed(() => {
+  const report = verification.value
+  if (!report?.valid) return { icon: CircleX, label: 'Verification failed', box: 'border-danger/30 bg-danger/5', text: 'text-danger' }
+  if (report.unsigned_entries > 0) {
+    return { icon: CircleAlert, label: 'Chain valid, some entries unsigned', box: 'border-warn/40 bg-warn/5', text: 'text-warn' }
+  }
+  return { icon: CircleCheck, label: 'Chain and signatures valid', box: 'border-accent/30 bg-accent/5', text: 'text-accent' }
 })
 const modes = { prefer: 'Prefer hybrid PQ', strict_tls13: 'Strict TLS 1.3 + PQ only', classical: 'Classical only' }
 
@@ -167,10 +176,13 @@ onMounted(load)
           <button type="button" class="btn w-full" :disabled="verifying" @click="verify">
             <component :is="verifying ? LoaderCircle : ShieldCheck" :size="14" :class="verifying ? 'animate-spin' : ''" /> Verify audit chain
           </button>
-          <div v-if="verification" class="rounded-lg border px-3 py-2.5 text-xs" :class="verification.valid ? 'border-accent/30 bg-accent/5' : 'border-danger/30 bg-danger/5'">
-            <p class="flex items-center gap-1.5 font-medium" :class="verification.valid ? 'text-accent' : 'text-danger'">
-              <component :is="verification.valid ? CircleCheck : CircleX" :size="14" />
-              {{ verification.valid ? 'Chain and signatures valid' : 'Verification failed' }}
+          <div v-if="verification" class="rounded-lg border px-3 py-2.5 text-xs" :class="verdict.box">
+            <p class="flex items-center gap-1.5 font-medium" :class="verdict.text">
+              <component :is="verdict.icon" :size="14" />
+              {{ verdict.label }}
+            </p>
+            <p v-if="verification.valid && verification.unsigned_entries > 0" class="mt-1 text-warn">
+              Some entries were written while signing was off. The hash chain covers them, but no signature does.
             </p>
             <dl class="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5">
               <dt class="text-faint">Entries</dt><dd class="num">{{ formatNumber(verification.entries_checked) }}</dd>
