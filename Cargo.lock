@@ -2344,6 +2344,7 @@ dependencies = [
  "http",
  "http-body-util",
  "ipnet",
+ "libc",
  "metrics",
  "metrics-exporter-prometheus",
  "mime_guess",

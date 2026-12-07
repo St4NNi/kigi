@@ -108,10 +108,7 @@ impl MasterKey {
         if let Some(value) = env_value.filter(|v| !v.trim().is_empty()) {
             return Ok((Self::parse(value)?, MasterKeySource::Environment));
         }
-        if file.exists() {
-            warn_on_loose_permissions(file);
-            let mut text = Zeroizing::new(String::new());
-            std::fs::File::open(file)?.read_to_string(&mut text)?;
+        if let Some(text) = read_key_file(file)? {
             return Ok((Self::parse(&text)?, MasterKeySource::ExistingFile));
         }
         let key = Self::generate();
@@ -170,21 +167,76 @@ pub struct KeyRing {
     pub pq_audit_seal: SubKey,
 }
 
-#[cfg(unix)]
-fn warn_on_loose_permissions(file: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::metadata(file)
-        && meta.permissions().mode() & 0o077 != 0
+/// Reads an existing key file, or `None` when it does not exist. The checks
+/// run on the opened descriptor, so the file cannot be swapped after them.
+fn read_key_file(file: &Path) -> Result<Option<Zeroizing<String>>, CryptoError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
     {
-        tracing::warn!(
-            path = %file.display(),
-            "master key file is readable by group or others; run chmod 600"
-        );
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    let mut handle = match options.open(file) {
+        Ok(handle) => handle,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CryptoError::MasterKey(format!(
+                "{} is a symbolic link; point crypto.master_key_file at the key file itself",
+                file.display()
+            )));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    check_key_file(&handle.metadata()?, file)?;
+    let mut text = Zeroizing::new(String::new());
+    handle.read_to_string(&mut text)?;
+    Ok(Some(text))
 }
 
-#[cfg(not(unix))]
-fn warn_on_loose_permissions(_file: &Path) {}
+fn check_key_file(meta: &std::fs::Metadata, file: &Path) -> Result<(), CryptoError> {
+    if !meta.is_file() {
+        return Err(CryptoError::MasterKey(format!(
+            "{} is not a regular file",
+            file.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o077 != 0 {
+            return Err(CryptoError::MasterKey(format!(
+                "{} is accessible by group or others; run chmod 600 {}",
+                file.display(),
+                file.display()
+            )));
+        }
+        if let Some(uid) = effective_uid()
+            && meta.uid() != uid
+        {
+            return Err(CryptoError::MasterKey(format!(
+                "{} is owned by uid {}, but Kigi runs as uid {uid}",
+                file.display(),
+                meta.uid()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The effective user ID from `/proc/self/status`, where available.
+#[cfg(unix)]
+fn effective_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_effective_uid(&status)
+}
+
+#[cfg(unix)]
+fn parse_effective_uid(status: &str) -> Option<u32> {
+    let ids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+    ids.split_whitespace().nth(1)?.parse().ok()
+}
 
 #[cfg(test)]
 mod tests {
@@ -243,6 +295,36 @@ mod tests {
         let (third, source) = MasterKey::load_or_generate(Some(&env_key), &path).expect("env");
         assert_eq!(source, MasterKeySource::Environment);
         assert_eq!(*third.0, [0x11u8; 32]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_unsafe_key_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("master.key");
+        MasterKey::load_or_generate(None, &path).expect("generate");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let err = MasterKey::load_or_generate(None, &path).expect_err("0644 is refused");
+        assert!(err.to_string().contains("chmod 600"), "{err}");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&path, &link).expect("symlink");
+        let err = MasterKey::load_or_generate(None, &link).expect_err("symlink is refused");
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+
+        let err = MasterKey::load_or_generate(None, dir.path()).expect_err("directory");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parses_effective_uid() {
+        let status = "Name:\tkigi\nUid:\t1000\t1001\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_effective_uid(status), Some(1001));
+        assert_eq!(parse_effective_uid("Name:\tkigi\n"), None);
     }
 
     #[test]
