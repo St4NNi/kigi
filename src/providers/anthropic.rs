@@ -13,11 +13,13 @@ use serde_json::Value;
 use tokio::time::{Instant, timeout};
 use url::Url;
 
+use super::openai_compat::redact_errors;
 use super::{BackendSnapshot, CallLimits, ChatCall, LlmProvider, ProviderConfig, ProviderKind};
 use crate::dialect::anthropic::{
     self, DEFAULT_API_VERSION, EncodeOptions, StreamDecoder, short_message, upstream_error,
 };
 use crate::dialect::sse::sse_stream;
+use crate::llm::error::redact_secret;
 use crate::llm::{ChatStream, Dialect, DiscoveredModel, ModelCapability, ModelKind, ProviderError};
 use crate::net::client::read_limited;
 use crate::net::{GuardedHttpClient, NetError};
@@ -238,9 +240,10 @@ impl AnthropicProvider {
         let kind = error
             .and_then(|error| error["type"].as_str())
             .unwrap_or_default();
+        let key = self.backend.api_key.as_ref().map(|key| key.expose_secret());
         let message = error
             .and_then(|error| error["message"].as_str())
-            .map(|message| self.redact(message))
+            .map(|message| redact_secret(message, key))
             .unwrap_or_else(|| format!("HTTP {status}"));
         match status {
             401 | 403 => ProviderError::Auth(format!("HTTP {status}")),
@@ -260,16 +263,6 @@ impl AnthropicProvider {
                 status,
                 message: short_message(&message),
             },
-        }
-    }
-
-    /// Removes the backend's API key should an upstream message echo it.
-    fn redact(&self, message: &str) -> String {
-        match &self.backend.api_key {
-            Some(key) if !key.expose_secret().is_empty() => {
-                message.replace(key.expose_secret(), "[redacted]")
-            }
-            _ => message.to_owned(),
         }
     }
 }
@@ -425,7 +418,8 @@ impl LlmProvider for AnthropicProvider {
             .first_byte_timeout
             .min(call.limits.total_timeout);
         let response = self.send(request, wait).await?;
-        Ok(event_stream(response, call.limits, started, passthrough))
+        let stream = event_stream(response, call.limits, started, passthrough);
+        Ok(redact_errors(stream, &self.backend))
     }
 
     async fn count_tokens(&self, call: ChatCall) -> Result<Option<u64>, ProviderError> {
@@ -811,6 +805,39 @@ mod tests {
             frames.as_slice(),
             [Err(ProviderError::Overloaded(_))]
         ));
+    }
+
+    #[tokio::test]
+    async fn stream_errors_never_carry_the_key() {
+        const PLAIN: &str = "plain-secret-0123456789";
+        for kind in ["authentication_error", "api_error", "invalid_request_error"] {
+            let server = MockServer::start().await;
+            let error = json!({"type": "error", "error": {"type": kind,
+                "message": format!("upstream saw x-api-key: {PLAIN} and {PLAIN}")}});
+            Mock::given(path("/v1/messages"))
+                .respond_with(sse(&format!("event: error\ndata: {error}\n\n")))
+                .mount(&server)
+                .await;
+            let mut snapshot = backend(&server.uri());
+            snapshot.api_key = Some(SecretString::from(PLAIN));
+            let stream = provider(snapshot)
+                .chat(call(simple_request(), false))
+                .await
+                .expect("stream");
+            let frames = collect(stream).await;
+            let Some(Err(err)) = frames.last() else {
+                panic!("expected a stream error: {frames:?}");
+            };
+            let json = serde_json::to_string(err).expect("json");
+            for text in [
+                err.to_string(),
+                format!("{err:?}"),
+                err.public_message(),
+                json,
+            ] {
+                assert!(!text.contains(PLAIN), "{text}");
+            }
+        }
     }
 
     #[tokio::test]

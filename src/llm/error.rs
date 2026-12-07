@@ -2,6 +2,89 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Replaces removed credentials in upstream messages.
+const REDACTED: &str = "[redacted]";
+
+/// Names whose `:` or `=` value is a credential, longest first.
+const KEY_NAMES: [&str; 4] = ["x-api-key", "api-key", "api_key", "apikey"];
+
+/// Removes `secret` (the backend's API key) and common credential shapes
+/// (`Bearer` tokens, `sk-` keys, `api-key` values) from an upstream message.
+pub fn redact_secret(message: &str, secret: Option<&str>) -> String {
+    match secret.filter(|secret| !secret.is_empty()) {
+        Some(secret) => scrub_credentials(&message.replace(secret, REDACTED)),
+        None => scrub_credentials(message),
+    }
+}
+
+fn token_len(bytes: &[u8], start: usize) -> usize {
+    let token = |b: &&u8| b.is_ascii_alphanumeric() || b"-_.~+/=".contains(*b);
+    bytes
+        .get(start..)
+        .map_or(0, |rest| rest.iter().take_while(token).count())
+}
+
+fn starts_with_word(bytes: &[u8], at: usize, word: &str) -> bool {
+    bytes
+        .get(at..at + word.len())
+        .is_some_and(|found| found.eq_ignore_ascii_case(word.as_bytes()))
+}
+
+/// A credential starting at `at`: bytes kept before the placeholder and the
+/// bytes it covers in total.
+fn credential_at(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+    if starts_with_word(bytes, at, "bearer") {
+        let rest = bytes.get(at + 6..)?;
+        let gap = rest
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        let token = token_len(bytes, at + 6 + gap);
+        return (gap > 0 && token > 0).then_some((6 + gap, 6 + gap + token));
+    }
+    if starts_with_word(bytes, at, "sk-") {
+        let token = token_len(bytes, at + 3);
+        return (token > 0).then_some((0, 3 + token));
+    }
+    let name = KEY_NAMES
+        .iter()
+        .find(|name| starts_with_word(bytes, at, name))?;
+    let mut end = at + name.len();
+    let mut separated = false;
+    while let Some(&byte) = bytes.get(end) {
+        match byte {
+            b'"' | b'\'' | b' ' | b'\t' => {}
+            b':' | b'=' if !separated => separated = true,
+            _ => break,
+        }
+        end += 1;
+    }
+    let token = token_len(bytes, end);
+    (separated && token > 0).then_some((end - at, end - at + token))
+}
+
+fn scrub_credentials(message: &str) -> String {
+    let bytes = message.as_bytes();
+    let mut out = String::with_capacity(message.len());
+    let (mut at, mut copied) = (0, 0);
+    while at < bytes.len() {
+        let boundary = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+        match credential_at(bytes, at).filter(|_| boundary) {
+            Some((keep, covered)) => {
+                // Credentials start and end on ASCII bytes, so these are
+                // character boundaries.
+                out.push_str(&message[copied..at + keep]);
+                out.push_str(REDACTED);
+                at += covered;
+                copied = at;
+            }
+            None => at += 1,
+        }
+    }
+    out.push_str(&message[copied..]);
+    out
+}
+
 /// Errors from a backend call. Messages are short summaries; they must never
 /// contain request bodies, API keys or full upstream responses.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -122,13 +205,52 @@ impl ProviderError {
         }
     }
 
-    /// Client-facing message. Backend credential and internal details stay out.
+    /// Client-facing message. Backend credentials, internal details and
+    /// upstream server error bodies stay out.
     pub fn public_message(&self) -> String {
         match self {
             Self::Auth(_) => "upstream authentication failed".to_owned(),
             Self::Internal(_) => "internal provider error".to_owned(),
             Self::Blocked(_) => "upstream destination blocked by network policy".to_owned(),
-            other => other.to_string(),
+            Self::Overloaded(_) => "upstream overloaded".to_owned(),
+            Self::Http { status, .. } if *status >= 500 => {
+                format!("upstream returned HTTP {status}")
+            }
+            other => redact_secret(&other.to_string(), None),
+        }
+    }
+
+    /// The same error with `secret` and credential shapes removed from its
+    /// message. Applied to every error an upstream call returns.
+    pub fn redacted(self, secret: Option<&str>) -> Self {
+        let clean = |message: String| redact_secret(&message, secret);
+        match self {
+            Self::Connect(message) => Self::Connect(clean(message)),
+            Self::Timeout(message) => Self::Timeout(clean(message)),
+            Self::Blocked(message) => Self::Blocked(clean(message)),
+            Self::Http { status, message } => Self::Http {
+                status,
+                message: clean(message),
+            },
+            Self::RateLimited {
+                retry_after_secs,
+                message,
+            } => Self::RateLimited {
+                retry_after_secs,
+                message: clean(message),
+            },
+            Self::Overloaded(message) => Self::Overloaded(clean(message)),
+            Self::Auth(message) => Self::Auth(clean(message)),
+            Self::InvalidRequest(message) => Self::InvalidRequest(clean(message)),
+            Self::ContextLength(message) => Self::ContextLength(clean(message)),
+            Self::ModelNotFound(message) => Self::ModelNotFound(clean(message)),
+            Self::ContentFilter(message) => Self::ContentFilter(clean(message)),
+            Self::Unsupported(message) => Self::Unsupported(clean(message)),
+            Self::Decode(message) => Self::Decode(clean(message)),
+            Self::TooLarge(message) => Self::TooLarge(clean(message)),
+            Self::NoRoute(message) => Self::NoRoute(clean(message)),
+            Self::Cancelled => Self::Cancelled,
+            Self::Internal(message) => Self::Internal(clean(message)),
         }
     }
 
@@ -191,6 +313,47 @@ mod tests {
             let back: ProviderError = serde_json::from_value(json).expect("deserialize");
             assert_eq!(back, err);
         }
+    }
+
+    #[test]
+    fn credentials_are_redacted_from_messages() {
+        let key = "local-key-0123456789";
+        let message = format!(
+            "key {key} rejected; Authorization: Bearer eyJhbGciOi.payload; sk-ant-abc_123; \
+             x-api-key: \"k-999\"; api_key=zzz; task-force desk-lamp; Bearer"
+        );
+        let clean = redact_secret(&message, Some(key));
+        for secret in [key, "eyJhbGciOi", "sk-ant", "k-999", "zzz"] {
+            assert!(!clean.contains(secret), "{clean}");
+        }
+        assert!(clean.contains("Bearer [redacted]"), "{clean}");
+        assert!(clean.contains("x-api-key: \"[redacted]\""), "{clean}");
+        assert!(clean.contains("task-force desk-lamp; Bearer"), "{clean}");
+        assert_eq!(redact_secret("Grüße, sk-é", None), "Grüße, sk-é");
+
+        let err = ProviderError::RateLimited {
+            retry_after_secs: Some(1),
+            message: format!("slow down {key}"),
+        }
+        .redacted(Some(key));
+        assert!(!format!("{err:?}").contains(key));
+        assert_eq!(err.retry_after_secs(), Some(1));
+    }
+
+    #[test]
+    fn server_errors_have_stable_public_messages() {
+        let err = ProviderError::Http {
+            status: 502,
+            message: "upstream body with internal details".into(),
+        };
+        assert_eq!(err.public_message(), "upstream returned HTTP 502");
+        let busy = ProviderError::Overloaded("node 7 overloaded".into());
+        assert_eq!(busy.public_message(), "upstream overloaded");
+        let bad = ProviderError::InvalidRequest("api-key: abc123 is malformed".into());
+        assert_eq!(
+            bad.public_message(),
+            "invalid request: api-key: [redacted] is malformed"
+        );
     }
 
     #[test]

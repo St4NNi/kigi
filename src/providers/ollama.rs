@@ -20,7 +20,7 @@ use url::Url;
 
 use super::openai_compat::{
     MAX_JSON_BYTES, base_headers, endpoint, error_from, fetch, frame_error, guard_body, net_error,
-    send, strip_suffix,
+    redact_errors, send, strip_suffix,
 };
 use super::presets::AuthStyle;
 use super::{
@@ -496,12 +496,8 @@ impl OllamaProvider {
         if !response.status().is_success() {
             return Err(error_from(response, &self.backend, limits.idle_timeout).await);
         }
-        Ok(line_stream(
-            response.bytes_stream(),
-            limits,
-            deadline,
-            decoder,
-        ))
+        let stream = line_stream(response.bytes_stream(), limits, deadline, decoder);
+        Ok(redact_errors(stream, &self.backend))
     }
 
     /// `/api/show` for one model; failures leave the model with tag details only.
@@ -1027,6 +1023,36 @@ mod tests {
             (&body["prompt"], &body["suffix"]),
             (&json!("Once"), &json!("The end"))
         );
+    }
+
+    #[tokio::test]
+    async fn stream_errors_never_carry_the_key() {
+        const PLAIN: &str = "plain-secret-0123456789";
+        let server = MockServer::start().await;
+        let line = json!({"error": format!("upstream proxy rejected key {PLAIN}")});
+        Mock::given(path("/api/chat"))
+            .respond_with(ndjson(&format!("{line}\n")))
+            .mount(&server)
+            .await;
+        let mut snapshot = backend(&server, ProviderKind::Ollama, "ollama", "");
+        snapshot.api_key = Some(secrecy::SecretString::from(PLAIN.to_owned()));
+        let stream = provider(snapshot)
+            .chat(chat_call(ChatRequest::default(), "qwen3:8b", false))
+            .await
+            .expect("stream");
+        let frames = collect(stream).await;
+        let Some(Err(err)) = frames.last() else {
+            panic!("expected a stream error: {frames:?}");
+        };
+        let json = serde_json::to_string(err).expect("json");
+        for text in [
+            err.to_string(),
+            format!("{err:?}"),
+            err.public_message(),
+            json,
+        ] {
+            assert!(!text.contains(PLAIN), "{text}");
+        }
     }
 
     #[tokio::test]
