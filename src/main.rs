@@ -35,9 +35,7 @@ fn main() -> ExitCode {
         match cli.command.unwrap_or(Command::Serve(ServeArgs::default())) {
             Command::Serve(_) => kigi::bootstrap::run(config).await,
             Command::Admin(command) => kigi::cli::admin::run(config, command).await,
-            Command::Crypto(command) => {
-                anyhow::bail!("{command:?} is not wired yet (integration stage)")
-            }
+            Command::Crypto(command) => kigi::cli::admin::run_crypto(config, command).await,
         }
     });
     match result {

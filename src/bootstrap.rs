@@ -1,10 +1,380 @@
 //! Startup wiring: PQ rustls provider, database, key hierarchy, AppState,
-//! listeners and background tasks. Completed during integration.
+//! listeners and background tasks.
 
-use crate::config::Config;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
-/// Runs the server until shutdown.
-pub async fn run(config: Config) -> anyhow::Result<()> {
+use anyhow::Context;
+use axum::Router;
+use axum::middleware::map_response_with_state;
+use secrecy::SecretString;
+use tokio::task::JoinHandle;
+use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::sensitive_headers::SetSensitiveHeadersLayer;
+use tower_http::trace::TraceLayer;
+
+use crate::clock::{Clock, SystemClock};
+use crate::config::{Config, StaticBackendConfig};
+use crate::crypto::keys::MASTER_KEY_ENV;
+use crate::crypto::pq::{build_pq_client_tls_config, build_pq_server_tls_config};
+use crate::crypto::{MasterKey, PasswordHasher, Sealer};
+use crate::db::backends::{self, BackendRecord, BackendSource};
+use crate::db::{Db, DbAuditSink, DbPqSecurity, DbSecretStore, models};
+use crate::error::AppError;
+use crate::inference::service::InferenceService;
+use crate::llm::{DiscoveredModel, ModelKind};
+use crate::mcp::hub::{HubDeps, McpHub};
+use crate::net::{HttpClientFactory, NetGuard};
+use crate::providers::ProviderFactory;
+use crate::quota::budget::QuotaService;
+use crate::router::catalog::RouterCatalog;
+use crate::state::{AppState, ModelCatalog, SecretStore};
+use crate::telemetry::SENSITIVE_HEADERS;
+use crate::web::SecurityHeaders;
+
+/// How often revoked and expired sessions are deleted.
+const SESSION_PURGE_SECS: u64 = 15 * 60;
+/// How long open connections may finish after a shutdown signal.
+const SHUTDOWN_GRACE_SECS: u64 = 10;
+
+/// The fully wired application: shared state plus the concrete services
+/// that need lifecycle calls.
+pub struct Runtime {
+    pub state: AppState,
+    pub router: Arc<RouterCatalog>,
+    pub quota: Arc<QuotaService>,
+    pub hub: Arc<McpHub>,
+    /// One-time first-run token, present while no user exists.
+    pub setup_token: Option<String>,
+}
+
+/// Opens the database and secrets, builds every service and loads the
+/// catalog. Spawns nothing and binds no listener.
+pub async fn build_runtime(config: Config) -> Result<Runtime, AppError> {
     crate::crypto::install_pq_crypto_provider(config.tls.post_quantum);
-    anyhow::bail!("the server is not wired yet (integration stage)")
+    let config = Arc::new(config);
+    let env_key = std::env::var(MASTER_KEY_ENV).ok();
+    let (master, _) =
+        MasterKey::load_or_generate(env_key.as_deref(), &config.crypto.master_key_file)?;
+    let keys = Arc::new(master.key_ring()?);
+    drop(master);
+    let db = Db::open(&config.database).await?;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let secrets =
+        Arc::new(DbSecretStore::open(db.clone(), &keys, &config.crypto, clock.clone()).await?);
+    let audit =
+        Arc::new(DbAuditSink::open(db.clone(), &keys, &config.crypto, clock.clone()).await?);
+    let pq = Arc::new(DbPqSecurity::new(
+        secrets.clone(),
+        audit.clone(),
+        config.tls.clone(),
+    ));
+    let http = HttpClientFactory::new(
+        Arc::new(NetGuard::new(vec![config.server.listen])),
+        Arc::new(build_pq_client_tls_config(&config.tls)?),
+    );
+    let providers = ProviderFactory::new(http.clone());
+    let setup_token = crate::auth::setup::init_setup_token(&db, clock.as_ref()).await?;
+
+    let quota = Arc::new(QuotaService::new(db.clone(), clock.clone(), &config.quota));
+    let router = Arc::new(RouterCatalog::new(
+        db.clone(),
+        clock.clone(),
+        secrets.clone(),
+        Arc::new(providers.clone()),
+        config.inference.clone(),
+    ));
+    sync_static_backends(&db, secrets.as_ref(), &config, clock.now_unix()).await?;
+    router.reload().await?;
+    let hub = Arc::new(McpHub::new(HubDeps {
+        config: config.clone(),
+        db: db.clone(),
+        clock: clock.clone(),
+        http: http.clone(),
+        secrets: secrets.clone(),
+        audit: audit.clone(),
+    }));
+    hub.sync_static_servers().await?;
+    let inference = Arc::new(InferenceService::new(
+        config.clone(),
+        clock.clone(),
+        router.clone(),
+        quota.clone(),
+        hub.clone(),
+    ));
+    let state = AppState {
+        started_at: clock.now_unix(),
+        cookie_sealer: Sealer::new(keys.oidc_cookie.expose()),
+        passwords: PasswordHasher::new()?,
+        config,
+        clock,
+        db,
+        keys,
+        http,
+        providers,
+        secrets,
+        audit,
+        pq,
+        catalog: router.clone(),
+        quota: quota.clone(),
+        inference,
+        tools: hub.clone(),
+    };
+    Ok(Runtime {
+        state,
+        router,
+        quota,
+        hub,
+        setup_token,
+    })
+}
+
+impl Runtime {
+    /// The complete HTTP application with global layers.
+    pub fn app(&self) -> Router {
+        let config = &self.state.config;
+        let headers = SecurityHeaders {
+            hsts: SecurityHeaders::from_config(config).hsts || config.tls.inbound_enabled(),
+        };
+        crate::api::router(self.state.clone())
+            .layer(axum::Extension(self.router.clone()))
+            .layer(CatchPanicLayer::new())
+            .layer(map_response_with_state(
+                headers,
+                crate::web::security_headers,
+            ))
+            .layer(TraceLayer::new_for_http())
+            .layer(SetSensitiveHeadersLayer::new(
+                SENSITIVE_HEADERS.iter().cloned(),
+            ))
+    }
+
+    /// Starts the sweeper, discovery, session purge and metrics tasks.
+    pub fn spawn_background(&self) -> Result<Vec<JoinHandle<()>>, AppError> {
+        let state = &self.state;
+        crate::telemetry::install_metrics(&state.config.metrics)?;
+        let sweeper = crate::quota::sweeper::spawn_sweeper(
+            state.db.clone(),
+            state.clock.clone(),
+            &state.config.quota,
+        );
+        let discovery = crate::router::discovery::spawn_discovery_loop(self.router.clone());
+        let purge = spawn_session_purge(state.db.clone(), state.clock.clone());
+        Ok(vec![sweeper, discovery, purge])
+    }
+
+    /// Closes MCP sessions, waits for usage settlements and closes the
+    /// database.
+    pub async fn shutdown(&self) {
+        self.hub.shutdown().await;
+        self.quota.wait_settlements().await;
+        self.state.db.close().await;
+    }
+}
+
+fn spawn_session_purge(db: Db, clock: Arc<dyn Clock>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(SESSION_PURGE_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match crate::db::sessions::purge_expired(&db, clock.now_unix()).await {
+                Ok(0) => {}
+                Ok(removed) => tracing::debug!(removed, "purged expired sessions"),
+                Err(err) => tracing::warn!(error = %err, "session purge failed"),
+            }
+        }
+    })
+}
+
+/// Upserts `[backends.static.*]` by name with `source = 'config'` and
+/// attaches the listed models. Rows created elsewhere are never touched.
+async fn sync_static_backends(
+    db: &Db,
+    secrets: &dyn SecretStore,
+    config: &Config,
+    now: i64,
+) -> Result<(), AppError> {
+    let existing = backends::list(db).await?;
+    for (name, spec) in &config.backends.static_backends {
+        let api_key = spec
+            .api_key_env
+            .as_deref()
+            .and_then(|var| std::env::var(var).ok())
+            .filter(|value| !value.trim().is_empty())
+            .map(SecretString::from);
+        let record = match existing.iter().find(|row| &row.name == name) {
+            Some(row) if row.source != BackendSource::Config => {
+                tracing::warn!(backend = %name, "a non-config backend has this name; skipped");
+                continue;
+            }
+            Some(row) => {
+                let mut record = row.clone();
+                apply_static(&mut record, spec);
+                if let Some(key) = api_key {
+                    let current = record.api_key_secret_id.as_ref();
+                    record.api_key_secret_id =
+                        Some(backends::store_api_key(secrets, current, key).await?);
+                }
+                backends::update(db, &record, now).await?;
+                record
+            }
+            None => {
+                let base_url = spec.base_url.as_str();
+                let mut record =
+                    BackendRecord::new(name, spec.kind, base_url, spec.network_scope, now);
+                record.source = BackendSource::Config;
+                apply_static(&mut record, spec);
+                backends::insert_with_key(db, secrets, &mut record, api_key).await?;
+                record
+            }
+        };
+        for model in &spec.models {
+            let found = DiscoveredModel {
+                id: model.clone(),
+                display_name: None,
+                kind: ModelKind::Chat,
+                capabilities: Vec::new(),
+                context_window: None,
+                max_output_tokens: None,
+                owned_by: None,
+            };
+            models::upsert_discovered(db, &record, &found, now).await?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_static(record: &mut BackendRecord, spec: &StaticBackendConfig) {
+    record.kind = spec.kind;
+    record.preset = spec.preset.clone();
+    record.base_url = spec.base_url.as_str().trim_end_matches('/').to_owned();
+    record.network_scope = spec.network_scope;
+    record.is_local = spec.network_scope != crate::net::NetworkScope::Public;
+    record.enabled = spec.enabled;
+    record.priority = spec.priority;
+    record.weight = spec.weight;
+}
+
+/// Plain HTTP is only allowed on loopback unless explicitly permitted.
+fn check_listener(config: &Config) -> anyhow::Result<()> {
+    let listen = config.server.listen;
+    if config.tls.inbound_enabled()
+        || listen.ip().is_loopback()
+        || config.server.allow_insecure_http
+    {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing to serve plain HTTP on non-loopback address {listen}: set tls.cert_path and \
+         tls.key_path for HTTPS, put Kigi behind a TLS proxy on a loopback listen address, or \
+         set server.allow_insecure_http = true"
+    )
+}
+
+fn print_setup_banner(config: &Config, token: &str) {
+    let scheme = if config.tls.inbound_enabled() {
+        "https"
+    } else {
+        "http"
+    };
+    let url = config.server.public_url.as_ref().map_or_else(
+        || format!("{scheme}://{}/", config.server.listen),
+        |url| url.to_string(),
+    );
+    let rule = "=".repeat(72);
+    eprintln!(
+        "\n{rule}\n  Kigi first-run setup\n\n  No user exists yet. Open {url} and create the first\n  \
+         administrator with this one-time setup token:\n\n    {token}\n\n  The token stops \
+         working once the first administrator exists.\n{rule}\n"
+    );
+}
+
+async fn shutdown_signal() {
+    let interrupt = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!(error = %err, "could not listen for SIGINT");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
+}
+
+/// Runs the server until SIGINT or SIGTERM.
+pub async fn run(config: Config) -> anyhow::Result<()> {
+    check_listener(&config)?;
+    let runtime = build_runtime(config).await.context("starting kigi")?;
+    let config = runtime.state.config.clone();
+    if let Some(token) = &runtime.setup_token {
+        print_setup_banner(&config, token);
+    }
+    let tasks = runtime.spawn_background()?;
+    let service = runtime
+        .app()
+        .into_make_service_with_connect_info::<SocketAddr>();
+    let handle = axum_server::Handle::new();
+    let watcher = {
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            tracing::info!("shutting down");
+            handle.graceful_shutdown(Some(Duration::from_secs(SHUTDOWN_GRACE_SECS)));
+        })
+    };
+    let listen = config.server.listen;
+    let served = if config.tls.inbound_enabled() {
+        let tls = build_pq_server_tls_config(&config.tls).context("loading the TLS certificate")?;
+        let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls));
+        tracing::info!(%listen, pq = config.tls.post_quantum.as_str(), "serving HTTPS");
+        axum_server::bind_rustls(listen, tls)
+            .handle(handle)
+            .serve(service)
+            .await
+    } else {
+        tracing::info!(%listen, "serving HTTP");
+        axum_server::bind(listen)
+            .handle(handle)
+            .serve(service)
+            .await
+    };
+    watcher.abort();
+    for task in tasks {
+        task.abort();
+    }
+    runtime.shutdown().await;
+    served.with_context(|| format!("serving on {listen}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_http_needs_loopback_or_opt_in() {
+        let mut config = Config::default();
+        assert!(check_listener(&config).is_ok());
+        config.server.listen = "0.0.0.0:8080".parse().expect("addr");
+        let err = check_listener(&config).expect_err("refused");
+        assert!(err.to_string().contains("allow_insecure_http"));
+        config.server.allow_insecure_http = true;
+        assert!(check_listener(&config).is_ok());
+    }
 }
