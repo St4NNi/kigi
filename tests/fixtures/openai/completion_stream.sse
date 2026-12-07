@@ -1,0 +1,8 @@
+data: {"id":"cmpl-1","object":"text_completion","created":1767225600,"model":"llama-3.2-3b","choices":[{"index":0,"text":"Once upon","logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-1","object":"text_completion","created":1767225600,"model":"llama-3.2-3b","choices":[{"index":0,"text":" a time","logprobs":null,"finish_reason":"length"}]}
+
+data: {"id":"cmpl-1","object":"text_completion","created":1767225600,"model":"llama-3.2-3b","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}
+
+data: [DONE]
+
