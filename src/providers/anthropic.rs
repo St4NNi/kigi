@@ -486,3 +486,409 @@ impl LlmProvider for AnthropicProvider {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use secrecy::SecretString;
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::config::TlsConfig;
+    use crate::crypto::pq::build_pq_client_tls_config_with_roots;
+    use crate::ids::{BackendId, RequestId};
+    use crate::llm::{
+        ChatEvent, ChatRequest, FinishReason, Message, OriginBody, Role, StreamFrame, Usage,
+    };
+    use crate::net::{HttpClientFactory, NetGuard, NetworkScope};
+    use crate::providers::{BackendTimeouts, ProviderFactory};
+
+    const SECRET: &str = "sk-ant-test-secret-0123456789";
+    const FIXTURE: &str = include_str!("../../tests/fixtures/anthropic/stream_tool_use.sse");
+
+    fn backend(base_url: &str) -> BackendSnapshot {
+        BackendSnapshot {
+            id: BackendId::from("backend-anthropic"),
+            name: "anthropic".into(),
+            kind: ProviderKind::Anthropic,
+            preset: None,
+            base_url: Url::parse(base_url).expect("url"),
+            network_scope: NetworkScope::Loopback,
+            api_key: Some(SecretString::from(SECRET)),
+            headers: BTreeMap::new(),
+            extra_params: Vec::new(),
+            api_version: None,
+            enabled: true,
+            is_local: false,
+            priority: 0,
+            weight: 1,
+            max_concurrency: None,
+            timeouts: BackendTimeouts::default(),
+        }
+    }
+
+    fn provider(backend: BackendSnapshot) -> Arc<dyn LlmProvider> {
+        let tls = build_pq_client_tls_config_with_roots(
+            &TlsConfig::default(),
+            rustls::RootCertStore::empty(),
+        )
+        .expect("tls");
+        let http = HttpClientFactory::new(Arc::new(NetGuard::new(Vec::new())), Arc::new(tls));
+        ProviderFactory::new(http).build(backend).expect("provider")
+    }
+
+    fn call(request: ChatRequest, passthrough: bool) -> ChatCall {
+        ChatCall {
+            request_id: RequestId::new_v7(),
+            request,
+            upstream_model: "claude-upstream".into(),
+            passthrough,
+            limits: CallLimits::default(),
+        }
+    }
+
+    fn simple_request() -> ChatRequest {
+        ChatRequest {
+            model: "alias".into(),
+            messages: vec![Message::text(Role::User, "weather?")],
+            temperature: Some(0.3),
+            ..ChatRequest::default()
+        }
+    }
+
+    fn sse(body: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(body)
+    }
+
+    async fn collect(stream: ChatStream) -> Vec<Result<StreamFrame, ProviderError>> {
+        stream.collect().await
+    }
+
+    async fn sent_body(server: &MockServer) -> Value {
+        let requests = server.received_requests().await.expect("recording");
+        serde_json::from_slice(&requests.last().expect("request").body).expect("json body")
+    }
+
+    #[tokio::test]
+    async fn streams_reasoning_text_tool_calls_and_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-api-key", SECRET))
+            .and(header("anthropic-version", DEFAULT_API_VERSION))
+            .and(header("accept", "text/event-stream"))
+            .and(body_partial_json(
+                json!({"model": "claude-upstream", "stream": true}),
+            ))
+            .respond_with(sse(FIXTURE))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let stream = provider(backend(&server.uri()))
+            .chat(call(simple_request(), false))
+            .await
+            .expect("stream");
+        let frames: Vec<StreamFrame> = collect(stream)
+            .await
+            .into_iter()
+            .map(|frame| frame.expect("frame"))
+            .collect();
+        assert!(frames.iter().all(|frame| frame.raw.is_none()));
+        let events: Vec<ChatEvent> = frames.into_iter().flat_map(|f| f.events).collect();
+        assert!(events.contains(&ChatEvent::ReasoningSignature {
+            signature: "EqQBCkYIARgCKkCsig".into()
+        }));
+        assert!(events.contains(&ChatEvent::ToolCallStart {
+            index: 0,
+            id: "toolu_01A".into(),
+            name: "get_weather".into()
+        }));
+        let usage = events.iter().rev().find_map(|event| match event {
+            ChatEvent::Usage(usage) => Some(*usage),
+            _ => None,
+        });
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input_tokens: 12,
+                output_tokens: 87,
+                cache_read_input_tokens: 2048,
+                cache_creation_input_tokens: 100,
+                reasoning_tokens: 0,
+            })
+        );
+        assert_eq!(
+            events.last(),
+            Some(&ChatEvent::Finish {
+                reason: FinishReason::ToolCalls
+            })
+        );
+        let body = sent_body(&server).await;
+        assert_eq!(body["temperature"], 0.3);
+        assert_eq!(body["messages"][0]["content"][0]["text"], "weather?");
+    }
+
+    #[tokio::test]
+    async fn passthrough_forwards_allowlisted_body_and_raw_frames() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("anthropic-version", "2026-10-21"))
+            .respond_with(sse(FIXTURE))
+            .mount(&server)
+            .await;
+        let mut snapshot = backend(&format!("{}/v1/", server.uri()));
+        snapshot.api_version = Some("2026-10-21".into());
+        snapshot
+            .headers
+            .insert("Anthropic-Beta".into(), "admin-beta".into());
+        let mut origin = json!({
+            "model": "alias",
+            "max_tokens": 100,
+            "temperature": 0.5,
+            "messages": [{"role": "user", "content": "hi"}],
+            "mystery": true,
+        });
+        anthropic::set_client_betas(
+            &mut origin,
+            ["interleaved-thinking-2025-05-14,files-api-2025-04-14"],
+        );
+        let request = ChatRequest {
+            origin: Some(OriginBody {
+                dialect: Dialect::Anthropic,
+                body: origin,
+            }),
+            ..simple_request()
+        };
+        let stream = provider(snapshot)
+            .chat(call(request, true))
+            .await
+            .expect("stream");
+        let frames = collect(stream).await;
+        assert_eq!(frames.len(), 20);
+        assert!(
+            frames
+                .iter()
+                .all(|f| f.as_ref().is_ok_and(|f| f.raw.is_some()))
+        );
+        let requests = server.received_requests().await.expect("recording");
+        let betas = requests[0].headers.get("anthropic-beta").expect("betas");
+        assert_eq!(betas, "admin-beta,interleaved-thinking-2025-05-14");
+        let body = sent_body(&server).await;
+        assert_eq!(
+            body,
+            json!({
+                "model": "claude-upstream",
+                "max_tokens": 100,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn maps_overloaded_and_rate_limited_responses() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(529).set_body_json(json!({
+                "type": "error",
+                "error": {"type": "overloaded_error", "message": "Overloaded"}
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "7")
+                    .set_body_json(json!({
+                        "type": "error",
+                        "error": {"type": "rate_limit_error", "message": "slow down"}
+                    })),
+            )
+            .mount(&server)
+            .await;
+        let provider = provider(backend(&server.uri()));
+        let err = provider
+            .chat(call(simple_request(), false))
+            .await
+            .err()
+            .expect("overloaded");
+        assert_eq!(err, ProviderError::Overloaded("Overloaded".into()));
+        assert!(err.retryable());
+        let err = provider
+            .chat(call(simple_request(), false))
+            .await
+            .err()
+            .expect("rate limited");
+        assert_eq!(err.retry_after_secs(), Some(7));
+        assert!(matches!(err, ProviderError::RateLimited { .. }));
+    }
+
+    #[tokio::test]
+    async fn auth_failures_never_carry_the_key_or_url() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "type": "error",
+                "error": {"type": "authentication_error", "message": format!("invalid x-api-key {SECRET}")}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": format!("bad key {SECRET}")}
+            })))
+            .mount(&server)
+            .await;
+        let provider = provider(backend(&server.uri()));
+        let err = provider
+            .chat(call(simple_request(), false))
+            .await
+            .err()
+            .expect("auth error");
+        assert!(matches!(err, ProviderError::Auth(_)));
+        let err = provider.list_models().await.expect_err("invalid request");
+        for text in [format!("{err:?}"), err.to_string()] {
+            assert!(!text.contains(SECRET), "{text}");
+            assert!(text.contains("[redacted]"), "{text}");
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let closed = listener.local_addr().expect("addr");
+        drop(listener);
+        let err = super::tests::provider(backend(&format!("http://{closed}")))
+            .chat(call(simple_request(), false))
+            .await
+            .err()
+            .expect("connect error");
+        let text = format!("{err:?}");
+        assert!(matches!(err, ProviderError::Connect(_)), "{text}");
+        assert!(!text.contains(&closed.port().to_string()), "{text}");
+    }
+
+    #[tokio::test]
+    async fn stream_errors_and_truncation_surface_as_errors() {
+        let server = MockServer::start().await;
+        let truncated = FIXTURE
+            .split("event: message_delta")
+            .next()
+            .expect("prefix");
+        Mock::given(path("/v1/messages"))
+            .respond_with(sse(truncated))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(sse(
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n",
+            ))
+            .mount(&server)
+            .await;
+        let provider = provider(backend(&server.uri()));
+        let frames = collect(
+            provider
+                .chat(call(simple_request(), false))
+                .await
+                .expect("stream"),
+        )
+        .await;
+        assert!(matches!(frames.last(), Some(Err(ProviderError::Decode(_)))));
+        let frames = collect(
+            provider
+                .chat(call(simple_request(), false))
+                .await
+                .expect("stream"),
+        )
+        .await;
+        assert!(matches!(
+            frames.as_slice(),
+            [Err(ProviderError::Overloaded(_))]
+        ));
+    }
+
+    #[tokio::test]
+    async fn first_byte_timeout_applies() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(sse(FIXTURE).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let mut slow = call(simple_request(), false);
+        slow.limits.first_byte_timeout = Duration::from_millis(100);
+        let err = provider(backend(&server.uri()))
+            .chat(slow)
+            .await
+            .err()
+            .expect("timeout");
+        assert!(matches!(err, ProviderError::Timeout(_)));
+    }
+
+    #[tokio::test]
+    async fn counts_tokens_upstream() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages/count_tokens"))
+            .and(header("x-api-key", SECRET))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"input_tokens": 42})))
+            .mount(&server)
+            .await;
+        let count = provider(backend(&server.uri()))
+            .count_tokens(call(simple_request(), false))
+            .await
+            .expect("count");
+        assert_eq!(count, Some(42));
+        let body = sent_body(&server).await;
+        assert_eq!(body["model"], "claude-upstream");
+        for field in ["max_tokens", "stream", "temperature"] {
+            assert!(body.get(field).is_none(), "{field} sent");
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_models_across_pages_and_tolerates_missing_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(query_param("after_id", "m1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "m2", "type": "model"}],
+                "has_more": false,
+                "last_id": "m2"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "m1", "type": "model", "display_name": "Model One",
+                          "max_input_tokens": 1000000, "max_tokens": 128000}],
+                "has_more": true,
+                "last_id": "m1"
+            })))
+            .mount(&server)
+            .await;
+        let provider = provider(backend(&server.uri()));
+        let models = provider.list_models().await.expect("models");
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m1", "m2"]);
+        assert_eq!(models[0].display_name.as_deref(), Some("Model One"));
+        assert_eq!(models[0].context_window, Some(1_000_000));
+        assert_eq!(models[0].max_output_tokens, Some(128_000));
+        provider.health().await.expect("healthy");
+
+        let empty = MockServer::start().await;
+        let provider = super::tests::provider(backend(&empty.uri()));
+        assert!(provider.list_models().await.expect("fallback").is_empty());
+        provider
+            .health()
+            .await
+            .expect("reachable without /v1/models");
+    }
+}
