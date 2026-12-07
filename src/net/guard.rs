@@ -241,13 +241,15 @@ fn is_self(addr: SocketAddr, self_addrs: &[SocketAddr]) -> bool {
 
 /// A wildcard listener (`0.0.0.0` or `[::]`) also answers on every loopback
 /// and local interface address, so those count as Kigi itself on its port.
+/// When the interfaces cannot be listed (`None`), every loopback, private,
+/// unique local, link-local and CGNAT address on that port counts instead.
 fn is_self_with(
     addr: SocketAddr,
     self_addrs: &[SocketAddr],
-    local_ips: impl Fn() -> Vec<IpAddr>,
+    local_ips: impl Fn() -> Option<Vec<IpAddr>>,
 ) -> bool {
     let target = canonical_ip(addr.ip());
-    let mut local: Option<Vec<IpAddr>> = None;
+    let mut local: Option<Option<Vec<IpAddr>>> = None;
     self_addrs
         .iter()
         .filter(|own| own.port() == addr.port())
@@ -258,26 +260,39 @@ fn is_self_with(
             }
             own_ip.is_unspecified()
                 && (classify_ip(target) == IpClass::Loopback
-                    || local.get_or_insert_with(&local_ips).contains(&target))
+                    || match local.get_or_insert_with(&local_ips) {
+                        Some(ips) => ips.contains(&target),
+                        None => matches!(
+                            classify_ip(target),
+                            IpClass::Private
+                                | IpClass::UniqueLocal
+                                | IpClass::LinkLocal
+                                | IpClass::SharedCgnat
+                        ),
+                    })
         })
 }
 
-/// Addresses assigned to this host's interfaces. Read on demand, because
-/// interfaces change while Kigi runs.
+/// Addresses assigned to this host's interfaces, or `None` when they cannot
+/// be read. Read on demand, because interfaces change while Kigi runs.
 #[cfg(target_os = "linux")]
-fn local_interface_ips() -> Vec<IpAddr> {
-    let mut ips = std::fs::read_to_string("/proc/net/fib_trie")
-        .map(|text| parse_fib_trie(&text))
-        .unwrap_or_default();
-    if let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") {
-        ips.extend(parse_if_inet6(&text));
+fn local_interface_ips() -> Option<Vec<IpAddr>> {
+    let mut ips = parse_fib_trie(&std::fs::read_to_string("/proc/net/fib_trie").ok()?);
+    if ips.is_empty() {
+        return None;
     }
-    ips
+    // The file is absent only when IPv6 is disabled.
+    match std::fs::read_to_string("/proc/net/if_inet6") {
+        Ok(text) => ips.extend(parse_if_inet6(&text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    Some(ips)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn local_interface_ips() -> Vec<IpAddr> {
-    Vec::new()
+fn local_interface_ips() -> Option<Vec<IpAddr>> {
+    None
 }
 
 /// IPv4 addresses with a `/32 host LOCAL` route in `/proc/net/fib_trie`.
@@ -588,7 +603,7 @@ mod tests {
 
     #[test]
     fn wildcard_listener_covers_local_interfaces() {
-        let local = || vec![ip("10.1.2.3"), ip("fd00::5")];
+        let local = || Some(vec![ip("10.1.2.3"), ip("fd00::5")]);
         let addr = |text: &str, port| SocketAddr::new(ip(text), port);
         for any in ["0.0.0.0", "::"] {
             let own = [addr(any, 9000)];
@@ -601,6 +616,40 @@ mod tests {
         }
         let specific = [addr("10.1.2.3", 9000)];
         assert!(!is_self_with(addr("127.0.0.1", 9000), &specific, local));
+    }
+
+    #[test]
+    fn wildcard_listener_fails_closed_without_interfaces() {
+        let unknown = || None;
+        let addr = |text: &str, port| SocketAddr::new(ip(text), port);
+        for any in ["0.0.0.0", "::"] {
+            let own = [addr(any, 9000)];
+            for local in [
+                "127.0.0.1",
+                "10.1.2.3",
+                "172.16.0.9",
+                "192.168.1.5",
+                "100.64.0.7",
+                "169.254.3.4",
+                "fd00::5",
+                "fe80::1",
+                "::ffff:192.168.1.5",
+            ] {
+                assert!(is_self_with(addr(local, 9000), &own, unknown), "{local}");
+                assert!(!is_self_with(addr(local, 9001), &own, unknown), "{local}");
+            }
+            assert!(!is_self_with(addr("8.8.8.8", 9000), &own, unknown));
+            assert!(!is_self_with(addr("2606:4700::1111", 9000), &own, unknown));
+        }
+        let specific = [addr("10.1.2.3", 9000)];
+        assert!(!is_self_with(addr("10.1.2.4", 9000), &specific, unknown));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lists_local_interfaces_on_linux() {
+        let ips = local_interface_ips().expect("the interfaces can be listed");
+        assert!(ips.contains(&ip("127.0.0.1")), "{ips:?}");
     }
 
     #[test]
