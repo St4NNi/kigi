@@ -62,14 +62,18 @@ impl PasswordHasher {
         T: Send + 'static,
         F: FnOnce() -> Result<T, CryptoError> + Send + 'static,
     {
-        let _permit = self
-            .permits
-            .acquire()
+        // The worker owns the permit, so a cancelled caller cannot release it
+        // while the hash is still running.
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
             .await
             .map_err(|_| CryptoError::Password("hasher closed".into()))?;
-        tokio::task::spawn_blocking(work)
-            .await
-            .map_err(|_| CryptoError::Password("hashing task failed".into()))?
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|_| CryptoError::Password("hashing task failed".into()))?
     }
 
     /// Returns a PHC string (`$argon2id$v=19$m=65536,t=3,p=1$...`).
@@ -207,6 +211,39 @@ mod tests {
         assert_eq!(hasher.params.m_cost(), 65536);
         assert_eq!(hasher.params.t_cost(), 3);
         assert_eq!(hasher.params.p_cost(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_caller_keeps_permit() {
+        let hasher = fast();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let caller = {
+            let hasher = hasher.clone();
+            tokio::spawn(async move {
+                hasher
+                    .run_blocking(move || {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv();
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+        tokio::task::spawn_blocking(move || started_rx.recv())
+            .await
+            .expect("join")
+            .expect("worker started");
+        caller.abort();
+        assert!(caller.await.expect_err("aborted").is_cancelled());
+        assert_eq!(
+            hasher.permits.available_permits(),
+            MAX_CONCURRENT_HASHES - 1,
+            "the running worker must still hold its permit"
+        );
+        release_tx.send(()).expect("release worker");
+        let all = u32::try_from(MAX_CONCURRENT_HASHES).expect("permits");
+        let _all = hasher.permits.acquire_many(all).await.expect("permits");
     }
 
     #[tokio::test]
