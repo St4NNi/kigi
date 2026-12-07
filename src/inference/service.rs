@@ -15,9 +15,10 @@ use crate::clock::Clock;
 use crate::config::Config;
 use crate::error::AppError;
 use crate::llm::{
-    ChatEvent, ChatRequest, ChatStream, CompleteRequest, ContentPart, Dialect, EmbedInput,
-    EmbedRequest, EmbedResponse, ModelKind, OriginBody, ProviderError, StreamFrame, Usage,
+    ChatEvent, ChatRequest, ChatStream, CompleteRequest, Dialect, EmbedRequest, EmbedResponse,
+    ModelKind, OriginBody, ProviderError, StreamFrame, Usage,
 };
+use crate::quota::estimate;
 use crate::state::{
     AdmissionPermit, CallContext, CatalogModel, Inference, InferenceContext, InferenceStream,
     McpMode, ModelCatalog, QuotaGate, ReservationRequest, RouteTarget, RoutedStream, TokenCount,
@@ -28,60 +29,15 @@ use crate::state::{
 /// the client, the policy nor the model sets a limit.
 pub const DEFAULT_OUTPUT_TOKENS: u32 = 4096;
 
-/// Rough tokens per image, used only for reservation estimates.
-const IMAGE_TOKENS: u64 = 1000;
-/// Per-message framing overhead in tokens.
-const MESSAGE_TOKENS: u64 = 4;
-/// Per-tool-definition overhead in tokens.
-const TOOL_TOKENS: u64 = 10;
-
-/// About four bytes per token. Bytes overestimate non-ASCII text slightly,
-/// which keeps reservations on the safe side.
+/// About four bytes per token; estimates output a stream delivered without
+/// reporting usage.
 pub fn estimate_text_tokens(bytes: usize) -> u64 {
     u64::try_from(bytes.div_ceil(4)).unwrap_or(u64::MAX)
 }
 
-/// Fast local estimate of a chat request's prompt tokens.
+/// Conservative prompt token estimate of a chat request, for reservations.
 pub fn estimate_input_tokens(request: &ChatRequest) -> u64 {
-    let mut bytes = 0usize;
-    let mut extra = 3u64;
-    for message in &request.messages {
-        extra = extra.saturating_add(MESSAGE_TOKENS);
-        for part in &message.content {
-            match part {
-                ContentPart::Text { text, .. } | ContentPart::Thinking { text, .. } => {
-                    bytes += text.len();
-                }
-                ContentPart::RedactedThinking { data } => bytes += data.len() / 4,
-                ContentPart::Image { .. } => extra = extra.saturating_add(IMAGE_TOKENS),
-            }
-        }
-        for call in &message.tool_calls {
-            bytes += call.name.len() + call.arguments.len();
-        }
-    }
-    for tool in &request.tools {
-        extra = extra.saturating_add(TOOL_TOKENS);
-        bytes += tool.name.len() + tool.description.as_ref().map_or(0, String::len);
-        bytes += tool.parameters.to_string().len();
-    }
-    estimate_text_tokens(bytes).saturating_add(extra)
-}
-
-fn estimate_prompt_tokens(request: &CompleteRequest) -> u64 {
-    let suffix = request.suffix.as_ref().map_or(0, String::len);
-    estimate_text_tokens(request.prompt.len() + suffix).saturating_add(MESSAGE_TOKENS)
-}
-
-fn estimate_embed_tokens(request: &EmbedRequest) -> u64 {
-    request
-        .input
-        .iter()
-        .map(|input| match input {
-            EmbedInput::Text(text) => estimate_text_tokens(text.len()),
-            EmbedInput::Tokens(tokens) => u64::try_from(tokens.len()).unwrap_or(u64::MAX),
-        })
-        .fold(0u64, u64::saturating_add)
+    estimate::estimate_chat_request_tokens(request)
 }
 
 /// Maps a pipeline error onto the provider error a stream can carry.
@@ -567,7 +523,7 @@ impl Inference for InferenceService {
         let limit = self.limit(&ctx, &model, request.max_tokens);
         request.max_tokens = limit.max_tokens;
         bound_origin(&mut request.origin, limit.max_tokens);
-        let estimated = estimate_prompt_tokens(&request);
+        let estimated = estimate::estimate_complete_request_tokens(&request);
         let reserved = self
             .admit_and_reserve(&ctx, &model, estimated, limit)
             .await?;
@@ -590,7 +546,7 @@ impl Inference for InferenceService {
             .resolve(&ctx.principal, &request.model, ModelKind::Embedding)
             .await?;
         let _permit = self.quota.admit(&ctx.principal, ctx.client_ip).await?;
-        let estimated = estimate_embed_tokens(&request);
+        let estimated = estimate::estimate_embed_request_tokens(&request);
         let guard = self.reserve(&ctx, &model, estimated, 0).await?;
         let started = Instant::now();
         let routed = match self
@@ -1243,7 +1199,7 @@ mod tests {
     use super::testkit::*;
     use super::*;
     use crate::auth::principal::KeyScope;
-    use crate::llm::{EmbedInput, FinishReason, ToolDefinition};
+    use crate::llm::{ContentPart, EmbedInput, FinishReason, ToolDefinition};
     use crate::state::{ModelPricing, PriceTier};
 
     #[tokio::test]
@@ -1280,6 +1236,31 @@ mod tests {
             (10, 5)
         );
         assert!(!settled[0].usage_estimated);
+    }
+
+    #[tokio::test]
+    async fn reservations_use_the_conservative_estimate() {
+        let harness = Harness::chat(vec![text_reply("ok")], Vec::new());
+        let mut request = user_request(&"7".repeat(1_000));
+        request.messages[0].content.push(ContentPart::Image {
+            source: crate::llm::ImageSource::Url {
+                url: "https://example.invalid/a.png".into(),
+            },
+            detail: None,
+        });
+        let response = harness
+            .service()
+            .chat(
+                inference_ctx(key_principal(&[KeyScope::Inference]), McpMode::Off),
+                request.clone(),
+            )
+            .await
+            .expect("chat");
+        events(response.stream).await;
+        let reserved = harness.quota.reservations()[0].estimated_input_tokens;
+        // 1000 digits are at least 500 tokens; an image at least 1600.
+        assert!(reserved >= 2_100, "{reserved}");
+        assert_eq!(reserved, estimate::estimate_chat_request_tokens(&request));
     }
 
     #[tokio::test]
