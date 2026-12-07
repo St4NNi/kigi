@@ -1,0 +1,161 @@
+# Kigi example configuration.
+#
+# Copy to kigi.toml and adjust. Every key is optional; the values shown are
+# the defaults unless a comment says otherwise. Any key can be overridden with
+# an environment variable named KIGI__<SECTION>__<KEY>, for example
+# KIGI__SERVER__LISTEN=127.0.0.1:9000. CLI flags win over both.
+#
+# Secrets never go in this file. The master key comes from KIGI_MASTER_KEY or
+# crypto.master_key_file, and backend API keys come from environment variables
+# named by api_key_env (or are entered in the Admin UI, where they are stored
+# encrypted).
+
+[server]
+# Main listener. Keep it on loopback unless TLS is configured below or a
+# TLS-terminating reverse proxy sits in front of Kigi.
+listen = "127.0.0.1:8080"
+# The URL users open in their browser. Needed for OIDC redirects and for the
+# Secure cookie attribute behind a proxy.
+# public_url = "https://kigi.example.internal"
+# Plain HTTP on a non-loopback address is refused unless this is true.
+allow_insecure_http = false
+# Only these peers may set X-Forwarded-For / Forwarded. Empty trusts nobody.
+trusted_proxies = []
+# Serve the web UI from a directory (development) instead of embedded assets.
+# web_dir = "frontend/dist"
+# Request body limits.
+max_v1_body_bytes = 33554432
+max_api_body_bytes = 1048576
+
+[tls]
+# Inbound HTTPS. Set both paths to enable it.
+# cert_path = "/etc/kigi/tls/fullchain.pem"
+# key_path = "/etc/kigi/tls/privkey.pem"
+#
+# Post-quantum key exchange for inbound and outbound TLS:
+#   "prefer"       offer the hybrid X25519MLKEM768 group first, fall back to
+#                  classical groups (default)
+#   "strict_tls13" TLS 1.3 with hybrid post-quantum groups only
+#   "classical"    classical groups only (for broken middleboxes)
+post_quantum = "prefer"
+# Lowest TLS version accepted: "1.2" or "1.3". strict_tls13 forces "1.3".
+min_version = "1.2"
+
+[crypto]
+# 32-byte master key file, created with mode 0600 on first start when
+# KIGI_MASTER_KEY is not set. Back it up: without it, stored secrets are lost.
+master_key_file = "kigi.master.key"
+# Wrap the data encryption key with a hybrid X25519 + ML-KEM envelope
+# (FIPS 203). Secrets are encrypted with AES-256-GCM under that key.
+pq_envelope = true
+# "ml-kem-768" or "ml-kem-1024".
+kem_level = "ml-kem-768"
+# Hash-chain the audit log with BLAKE3 and sign every entry with ML-DSA-65
+# (FIPS 204).
+pq_audit_signing = true
+
+[database]
+# SQLite file. Kigi holds an exclusive lock file next to it (kigi.db.lock).
+path = "kigi.db"
+read_pool_size = 8
+
+[auth]
+# Local username/password login: "enabled", "admin_only" or "disabled".
+local_login = "enabled"
+# Sessions expire after this much inactivity, and always after the absolute
+# lifetime.
+session_idle_secs = 28800
+session_absolute_secs = 604800
+password_min_length = 12
+
+[oidc]
+# Single sign-on. These values seed the OIDC settings; the Admin UI can
+# change them later.
+enabled = false
+provider_name = "Single sign-on"
+# issuer_url = "https://login.example.com/realms/main"
+# client_id = "kigi"
+# Name of the environment variable that holds the client secret.
+# client_secret_env = "KIGI_OIDC_CLIENT_SECRET"
+scopes = ["openid", "profile", "email"]
+groups_claim = "groups"
+# Members of these groups become admins on login.
+admin_groups = []
+# When non-empty, only members of these groups may log in.
+allowed_groups = []
+# Where the identity provider lives: "loopback", "private" or "public".
+network_scope = "public"
+
+[metrics]
+# Prometheus metrics on a separate loopback-only listener.
+enabled = false
+listen = "127.0.0.1:9464"
+
+[logging]
+# "text" or "json". RUST_LOG overrides the filter when set.
+format = "text"
+filter = "info"
+
+[inference]
+max_tool_iterations = 8
+# Largest single upstream SSE event or NDJSON line, and largest response.
+max_frame_bytes = 2097152
+max_response_bytes = 67108864
+stream_idle_timeout_secs = 120
+# default_max_output_tokens = 4096
+
+[quota]
+# Per-IP request limit for unauthenticated traffic. Remove to disable.
+ip_requests_per_minute = 600
+# Pending usage reservations older than this are settled as orphaned.
+reservation_timeout_secs = 900
+sweep_interval_secs = 60
+
+[backends]
+# Probe well-known local ports (Ollama 11434, llama.cpp 8080, vLLM 8000,
+# LM Studio 1234) during setup and on demand.
+discover_local = true
+probe_timeout_ms = 800
+
+# Static backends. Every outbound target declares a network scope:
+#   "loopback" 127.0.0.0/8 and ::1 only
+#   "private"  RFC 1918, CGNAT, ULA and loopback
+#   "public"   globally routable addresses only
+# Link-local, cloud metadata, multicast and Kigi's own listener are always
+# blocked.
+[backends.static.local-ollama]
+kind = "ollama"
+base_url = "http://127.0.0.1:11434"
+network_scope = "loopback"
+priority = 10
+
+[backends.static.local-llamacpp]
+kind = "openai_compat"
+preset = "llamacpp"
+base_url = "http://127.0.0.1:8081/v1"
+network_scope = "loopback"
+enabled = false
+
+[backends.static.anthropic]
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+network_scope = "public"
+api_key_env = "ANTHROPIC_API_KEY"
+enabled = false
+priority = 200
+models = ["claude-sonnet-5-5"]
+
+[mcp]
+# stdio MCP servers start local processes. They can only be defined in this
+# file and stay off unless enable_stdio is true. The Admin UI can enable or
+# disable them and set access policies, but never change command, args or env.
+enable_stdio = false
+tool_timeout_secs = 60
+max_tool_output_bytes = 262144
+
+[mcp.stdio.filesystem]
+command = "/usr/local/bin/mcp-server-filesystem"
+args = ["/srv/shared-docs"]
+display_name = "Shared documents"
+# The child never inherits Kigi's environment; list what it needs.
+env = { PATH = "/usr/local/bin:/usr/bin" }
