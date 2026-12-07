@@ -438,6 +438,57 @@ pub fn cap_output(output: ToolOutput, limit: usize) -> ToolOutput {
     }
 }
 
+fn redact_strings(value: Value, secret: Option<&str>) -> Value {
+    match value {
+        Value::String(text) => Value::String(upstream::redact_credentials(&text, secret)),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| redact_strings(item, secret))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| (key, redact_strings(item, secret)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Removes credentials from a failed tool's output before it is capped, so a
+/// cut cannot leave part of a secret. Structured content is checked per
+/// string and as JSON text; it is dropped if redaction breaks the JSON.
+fn redact_output(output: ToolOutput, secret: Option<&str>) -> ToolOutput {
+    let clean = |text: String| upstream::redact_credentials(&text, secret);
+    let content = output
+        .content
+        .into_iter()
+        .map(|item| match item {
+            ToolContent::Text { text } => ToolContent::Text { text: clean(text) },
+            ToolContent::Resource {
+                uri,
+                mime_type,
+                text,
+            } => ToolContent::Resource {
+                uri,
+                mime_type,
+                text: text.map(clean),
+            },
+            image => image,
+        })
+        .collect();
+    let structured = output.structured.and_then(|value| {
+        let text = clean(redact_strings(value, secret).to_string());
+        serde_json::from_str(&text).ok()
+    });
+    ToolOutput {
+        content,
+        is_error: output.is_error,
+        structured,
+    }
+}
+
 /// Runs the built-in `web_search` tool.
 async fn builtin_search(deps: &HubDeps, args: &Map<String, Value>) -> Result<ToolOutput, AppError> {
     let query = args
@@ -750,7 +801,15 @@ impl ToolHub for McpHub {
         };
         let started = Instant::now();
         let output = match self.execute(server, tool, args).await {
-            Ok(output) => cap_output(output, self.deps.config.mcp.max_tool_output_bytes),
+            Ok(output) => {
+                let output = if output.is_error {
+                    let secret = auth_secret(&self.deps, server).await;
+                    redact_output(output, secret.as_ref().map(ExposeSecret::expose_secret))
+                } else {
+                    output
+                };
+                cap_output(output, self.deps.config.mcp.max_tool_output_bytes)
+            }
             Err(err) => {
                 tracing::warn!(tool = %invocation.qualified_name, error = %err, "MCP tool call failed");
                 ToolOutput::text(failure_text(&err), true)
@@ -1113,6 +1172,17 @@ pub(crate) mod testing {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let fail = request
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("fail"))
+                .and_then(Value::as_bool);
+            if fail == Some(true) {
+                let content = ContentBlock::text(format!("Upstream failed with {text}"));
+                let mut result = CallToolResult::error(vec![content]);
+                result.structured_content = Some(json!({ "detail": text, "api_key": "k-123" }));
+                return Ok(result.into());
+            }
             Ok(CallToolResult::success(vec![ContentBlock::text(format!("echo: {text}"))]).into())
         }
     }
@@ -1482,6 +1552,58 @@ mod tests {
         assert!(!h.hub.slots.lock().expect("lock").contains_key(&server.id));
         assert!(peer.is_transport_closed(), "the session was closed");
         h.hub.evict_server(&server.id).await;
+    }
+
+    #[tokio::test]
+    async fn tool_errors_are_redacted() {
+        let h = ready().await;
+        let up = upstream().await;
+        let server = add_upstream(&h, &up).await;
+        let secret = h
+            .state
+            .secrets
+            .put(
+                crate::state::SecretPurpose::McpCredential,
+                SecretString::from("s3cret-token".to_owned()),
+            )
+            .await
+            .expect("secret");
+        sqlx::query("UPDATE mcp_servers SET auth_secret_id = ? WHERE id = ?")
+            .bind(&secret)
+            .bind(&server.id)
+            .execute(&h.state.db.write)
+            .await
+            .expect("set secret");
+        let user = session(UserRole::User);
+        let text = "Bearer secret_xyz and s3cret-token";
+        let output = h
+            .hub
+            .call_tool(
+                &user,
+                invocation("up__echo", json!({"text": text, "fail": true})),
+            )
+            .await
+            .expect("tool error output");
+        assert!(output.is_error);
+        let shown = format!("{} {:?}", output.to_text(), output.structured);
+        for leaked in ["secret_xyz", "s3cret-token", "k-123"] {
+            assert!(!shown.contains(leaked), "{leaked}: {shown}");
+        }
+        assert!(
+            output
+                .to_text()
+                .starts_with("Upstream failed with Bearer [redacted]")
+        );
+        let structured = output.structured.expect("structured");
+        assert_eq!(structured["detail"], "Bearer [redacted] and [redacted]");
+
+        let fine = h
+            .hub
+            .call_tool(&user, invocation("up__echo", json!({"text": "keep"})))
+            .await
+            .expect("call");
+        assert_eq!(fine.to_text(), "echo: keep");
+        h.hub.shutdown().await;
     }
 
     #[test]

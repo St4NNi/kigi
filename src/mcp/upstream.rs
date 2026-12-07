@@ -85,8 +85,25 @@ pub fn describe(err: &impl std::fmt::Display) -> String {
     }
 }
 
-/// Replaces with `[redacted]`: `secret`, the token after `Bearer` and
-/// `sk-` style keys, should an upstream error message echo credentials.
+/// Length of an `api-key`, `api_key` or `apikey` label with its `:` or `=`
+/// separator (quotes and spaces allowed), or `None` without a separator.
+fn api_key_label(text: &str) -> Option<usize> {
+    let label = ["api-key", "api_key", "apikey"].into_iter().find(|label| {
+        text.get(..label.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(label))
+    })?;
+    let rest = &text[label.len()..];
+    let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+    let rest = rest
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix([':', '='])?;
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+    Some(text.len() - rest.len())
+}
+
+/// Replaces with `[redacted]`: `secret`, the token after `Bearer`, values
+/// labeled `api-key` and `sk-` style keys, should upstream text echo them.
 pub fn redact_credentials(text: &str, secret: Option<&str>) -> String {
     const MARK: &str = "[redacted]";
     let text = match secret.filter(|secret| !secret.is_empty()) {
@@ -110,6 +127,16 @@ pub fn redact_credentials(text: &str, secret: Option<&str>) -> String {
             }
             rest = &after[end..];
             continue;
+        }
+        if starts_word && let Some(start) = api_key_label(rest) {
+            let value = &rest[start..];
+            let end = value.find(|c| !is_token(c)).unwrap_or(value.len());
+            if end > 0 {
+                out.push_str(&rest[..start]);
+                out.push_str(MARK);
+                rest = &value[end..];
+                continue;
+            }
         }
         if starts_word && rest.starts_with("sk-") {
             let key = &rest[3..];
@@ -165,7 +192,10 @@ pub async fn connect_http(
         Ok(Ok(service)) => Ok(service),
         Ok(Err(err)) => Err(AppError::Upstream(ProviderError::Connect(format!(
             "MCP initialize failed: {}",
-            redact_credentials(&describe(&err), token.as_ref().map(|t| t.expose_secret()))
+            describe(&redact_credentials(
+                &err.to_string(),
+                token.as_ref().map(|t| t.expose_secret())
+            ))
         )))),
         Err(_) => Err(AppError::Upstream(ProviderError::Timeout(
             "MCP initialize".into(),
@@ -179,15 +209,15 @@ pub async fn connect_http(
 pub fn service_error(err: ServiceError, secret: Option<&str>) -> AppError {
     match err {
         ServiceError::McpError(data) => AppError::Upstream(ProviderError::InvalidRequest(
-            redact_credentials(&describe(&data.message), secret),
+            describe(&redact_credentials(&data.message, secret)),
         )),
         ServiceError::Timeout { .. } => {
             AppError::Upstream(ProviderError::Timeout("MCP request".into()))
         }
-        other => AppError::Upstream(ProviderError::Connect(redact_credentials(
-            &describe(&other),
+        other => AppError::Upstream(ProviderError::Connect(describe(&redact_credentials(
+            &other.to_string(),
             secret,
-        ))),
+        )))),
     }
 }
 
@@ -387,6 +417,28 @@ mod tests {
         assert!(message.contains("bad key [redacted]"), "{message}");
         let closed = service_error(ServiceError::TransportClosed, None);
         assert_eq!(closed.code(), "upstream_connect_error");
+
+        let labeled = "x-api-key: k-123 then {\"api_key\": \"abc.def\"} and APIKEY=zz9&q=1";
+        assert_eq!(
+            redact_credentials(labeled, None),
+            "x-api-key: [redacted] then {\"api_key\": \"[redacted]\"} and APIKEY=[redacted]&q=1"
+        );
+        assert_eq!(
+            redact_credentials("missing api-key header", None),
+            "missing api-key header"
+        );
+    }
+
+    #[test]
+    fn credentials_are_removed_before_truncation() {
+        let secret = "s3cret-value-that-is-long";
+        for offset in [0, 290, 295, 299] {
+            let message = format!("{}{secret} rejected", "x".repeat(offset));
+            let data = rmcp::ErrorData::invalid_params(message, None);
+            let err = service_error(ServiceError::McpError(data), Some(secret));
+            let message = err.public_message();
+            assert!(!message.contains("s3cre"), "offset {offset}: {message}");
+        }
     }
 
     #[test]
