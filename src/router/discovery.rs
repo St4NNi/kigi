@@ -291,3 +291,184 @@ pub fn spawn_discovery_loop(router: Arc<RouterCatalog>) -> JoinHandle<()> {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::auth::principal::UserRole;
+    use crate::llm::ModelKind;
+    use crate::router::catalog::testing::{Harness, principal};
+    use crate::state::ModelCatalog;
+
+    #[tokio::test]
+    async fn two_hosts_serving_one_model_become_two_routes() {
+        let h = Harness::new().await;
+        let first = h.backend("gpu-a", NetworkScope::Loopback).await;
+        let second = h.backend("gpu-b", NetworkScope::Loopback).await;
+        h.builder
+            .behavior("gpu-a")
+            .serve(&["qwen3:8b", "llama3"], &[]);
+        h.builder
+            .behavior("gpu-b")
+            .serve(&["qwen3:8b"], &["qwen3:8b"]);
+        h.reload().await;
+
+        let report = h.router.discover(&first.id).await.expect("first");
+        assert_eq!(
+            (
+                report.discovered,
+                report.created_models,
+                report.updated_routes
+            ),
+            (2, 2, 2)
+        );
+        let report = h.router.discover(&second.id).await.expect("second");
+        assert_eq!((report.created_models, report.updated_routes), (0, 1));
+        assert_eq!(report.status, HealthStatus::Healthy);
+        h.reload().await;
+
+        let snapshot = h.router.snapshot();
+        let entry = snapshot.model_by_name("qwen3:8b").expect("model");
+        assert_eq!(entry.routes.len(), 2);
+        assert_eq!(h.router.loaded_models_for_backend(&second.id).len(), 1);
+        let model = h
+            .router
+            .resolve(
+                &principal(UserRole::User, &["*"]),
+                "qwen3:8b",
+                ModelKind::Chat,
+            )
+            .await
+            .expect("resolve");
+        assert!(model.loaded && model.is_local && model.available);
+        let stored = backends::get(&h.db, &second.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(stored.health_status, Some(HealthStatus::Healthy));
+    }
+
+    #[tokio::test]
+    async fn disabled_discovery_reports_without_creating_models() {
+        let h = Harness::new().await;
+        let mut quiet = h.backend("quiet", NetworkScope::Loopback).await;
+        quiet.discovery_enabled = false;
+        backends::update(&h.db, &quiet, 1).await.expect("update");
+        h.builder.behavior("quiet").serve(&["a", "b"], &["a"]);
+        h.reload().await;
+        let report = h.router.discover(&quiet.id).await.expect("discover");
+        assert_eq!((report.discovered, report.created_models), (2, 0));
+        assert_eq!(report.loaded.len(), 1);
+        assert!(models::list_models(&h.db).await.expect("models").is_empty());
+    }
+
+    #[tokio::test]
+    async fn down_local_backends_back_off_and_cloud_backends_are_skipped() {
+        let h = Harness::new().await;
+        let local = h.backend("local", NetworkScope::Loopback).await;
+        h.backend("cloud", NetworkScope::Public).await;
+        h.builder
+            .behavior("local")
+            .down
+            .store(true, Ordering::SeqCst);
+        h.reload().await;
+        let mut schedule = DiscoverySchedule::default();
+
+        discovery_tick(&h.router, &mut schedule)
+            .await
+            .expect("tick");
+        let stored = backends::get(&h.db, &local.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(stored.health_status, Some(HealthStatus::Down));
+        assert!(stored.last_error.is_some_and(|e| e.contains("refused")));
+        let calls = h.builder.behavior("local").calls();
+        assert_eq!(calls, 1);
+
+        h.clock.advance(29);
+        discovery_tick(&h.router, &mut schedule)
+            .await
+            .expect("tick");
+        assert_eq!(h.builder.behavior("local").calls(), calls, "backing off");
+        h.clock.advance(1);
+        discovery_tick(&h.router, &mut schedule)
+            .await
+            .expect("tick");
+        assert_eq!(h.builder.behavior("local").calls(), calls + 1);
+        assert_eq!(h.builder.behavior("cloud").calls(), 0);
+
+        h.builder
+            .behavior("local")
+            .down
+            .store(false, Ordering::SeqCst);
+        h.clock.advance(60);
+        discovery_tick(&h.router, &mut schedule)
+            .await
+            .expect("tick");
+        h.clock.advance(15);
+        discovery_tick(&h.router, &mut schedule)
+            .await
+            .expect("tick");
+        assert_eq!(
+            h.builder.behavior("local").calls(),
+            calls + 5,
+            "healthy every 15s"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_reports_reachable_and_configured_servers() {
+        let h = Harness::new().await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"models": [{}, {}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": [{}]})),
+            )
+            .mount(&server)
+            .await;
+        let mut known = BackendRecord::new(
+            "known",
+            ProviderKind::Ollama,
+            format!("{}/", server.uri()),
+            NetworkScope::Loopback,
+            1,
+        );
+        known.base_url = known.base_url.replace("127.0.0.1", "localhost");
+        backends::insert(&h.db, &known).await.expect("backend");
+        let target = |preset: &str, kind, suffix: &str| ProbeTarget {
+            preset: preset.into(),
+            kind,
+            base_url: format!("{}{suffix}", server.uri()),
+        };
+        let targets = [
+            target("ollama", ProviderKind::Ollama, ""),
+            target("vllm", ProviderKind::OpenaiCompat, "/v1"),
+            target("lmstudio", ProviderKind::OpenaiCompat, "/missing"),
+        ];
+        let found = probe_targets(&h.http, &h.db, &targets)
+            .await
+            .expect("probe");
+        let summary: Vec<_> = found
+            .iter()
+            .map(|c| (c.reachable, c.models_count, c.already_configured))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![(true, 2, true), (true, 1, false), (false, 0, false)]
+        );
+    }
+}
