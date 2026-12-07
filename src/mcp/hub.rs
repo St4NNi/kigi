@@ -674,3 +674,422 @@ impl ToolHub for McpHub {
         Ok(output)
     }
 }
+
+#[cfg(test)]
+pub(crate) mod testing {
+    //! A complete `AppState` backed by [`McpHub`], a fake upstream MCP
+    //! server and principals for unit tests of the MCP slice.
+
+    use std::collections::BTreeSet;
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use rmcp::model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    };
+    use rmcp::service::RequestContext;
+    use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+    use rmcp::{ErrorData, RoleServer, ServerHandler};
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::auth::principal::{AuthVia, KeyScope, PolicySnapshot, UserRole, UserStatus};
+    use crate::clock::FixedClock;
+    use crate::crypto::pq::build_pq_client_tls_config_with_roots;
+    use crate::crypto::{MasterKey, PasswordHasher, Sealer};
+    use crate::db::{DbAuditSink, DbPqSecurity, DbSecretStore};
+    use crate::ids::{ApiKeyId, PolicyId};
+    use crate::llm::{ChatRequest, CompleteRequest, EmbedRequest, EmbedResponse, ModelKind};
+    use crate::net::NetGuard;
+    use crate::providers::ProviderFactory;
+    use crate::state::{
+        AdmissionPermit, CallContext, CatalogModel, Inference, InferenceContext, InferenceStream,
+        ModelCatalog, QuotaGate, ReservationRequest, RoutedEmbedding, RoutedStream, TokenCount,
+        UsageGuard,
+    };
+
+    fn unused() -> AppError {
+        AppError::Unavailable("not used in MCP tests".into())
+    }
+
+    struct NoCatalog;
+
+    #[async_trait]
+    impl ModelCatalog for NoCatalog {
+        async fn list_models(&self, _: &Principal) -> Result<Vec<CatalogModel>, AppError> {
+            Ok(Vec::new())
+        }
+        async fn resolve(
+            &self,
+            _: &Principal,
+            _: &str,
+            _: ModelKind,
+        ) -> Result<CatalogModel, AppError> {
+            Err(unused())
+        }
+        async fn open_chat(
+            &self,
+            _: &CatalogModel,
+            _: ChatRequest,
+            _: &CallContext,
+        ) -> Result<RoutedStream, AppError> {
+            Err(unused())
+        }
+        async fn open_complete(
+            &self,
+            _: &CatalogModel,
+            _: CompleteRequest,
+            _: &CallContext,
+        ) -> Result<RoutedStream, AppError> {
+            Err(unused())
+        }
+        async fn embed(
+            &self,
+            _: &CatalogModel,
+            _: EmbedRequest,
+            _: &CallContext,
+        ) -> Result<RoutedEmbedding, AppError> {
+            Err(unused())
+        }
+        async fn count_tokens(
+            &self,
+            _: &CatalogModel,
+            _: ChatRequest,
+            _: &CallContext,
+        ) -> Result<Option<u64>, AppError> {
+            Err(unused())
+        }
+        async fn reload(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    struct NoInference;
+
+    #[async_trait]
+    impl Inference for NoInference {
+        async fn chat(
+            &self,
+            _: InferenceContext,
+            _: ChatRequest,
+        ) -> Result<InferenceStream, AppError> {
+            Err(unused())
+        }
+        async fn complete(
+            &self,
+            _: InferenceContext,
+            _: CompleteRequest,
+        ) -> Result<InferenceStream, AppError> {
+            Err(unused())
+        }
+        async fn embed(
+            &self,
+            _: InferenceContext,
+            _: EmbedRequest,
+        ) -> Result<EmbedResponse, AppError> {
+            Err(unused())
+        }
+        async fn count_tokens(
+            &self,
+            _: InferenceContext,
+            _: ChatRequest,
+        ) -> Result<TokenCount, AppError> {
+            Err(unused())
+        }
+    }
+
+    /// Admits everything and counts admissions.
+    #[derive(Default)]
+    pub(crate) struct CountingQuota {
+        pub admitted: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl QuotaGate for CountingQuota {
+        async fn admit(
+            &self,
+            _: &Principal,
+            _: Option<IpAddr>,
+        ) -> Result<AdmissionPermit, AppError> {
+            self.admitted.fetch_add(1, Ordering::SeqCst);
+            Ok(AdmissionPermit::none())
+        }
+        async fn check_ip(&self, _: IpAddr) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn reserve(&self, _: ReservationRequest) -> Result<Box<dyn UsageGuard>, AppError> {
+            Err(unused())
+        }
+    }
+
+    pub(crate) struct Harness {
+        pub state: AppState,
+        pub hub: Arc<McpHub>,
+        pub quota: Arc<CountingQuota>,
+        pub clock: Arc<FixedClock>,
+    }
+
+    impl Harness {
+        pub fn deps(&self) -> &HubDeps {
+            self.hub.deps()
+        }
+
+        pub fn repo(&self) -> McpRepo {
+            self.hub.deps().repo()
+        }
+    }
+
+    pub(crate) async fn harness() -> Harness {
+        let config = Config::default();
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let clock = Arc::new(FixedClock::at_default());
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let keys = Arc::new(MasterKey::from_bytes([7u8; 32]).key_ring().expect("keys"));
+        let secrets = Arc::new(
+            DbSecretStore::open(db.clone(), &keys, &config.crypto, dyn_clock.clone())
+                .await
+                .expect("secrets"),
+        );
+        let audit = Arc::new(
+            DbAuditSink::open(db.clone(), &keys, &config.crypto, dyn_clock.clone())
+                .await
+                .expect("audit"),
+        );
+        let pq = Arc::new(DbPqSecurity::new(
+            secrets.clone(),
+            audit.clone(),
+            config.tls.clone(),
+        ));
+        let tls =
+            build_pq_client_tls_config_with_roots(&config.tls, rustls::RootCertStore::empty())
+                .expect("tls");
+        let http = HttpClientFactory::new(
+            Arc::new(NetGuard::new(vec![config.server.listen])),
+            Arc::new(tls),
+        );
+        let config = Arc::new(config);
+        let hub = Arc::new(McpHub::new(HubDeps {
+            config: config.clone(),
+            db: db.clone(),
+            clock: dyn_clock.clone(),
+            http: http.clone(),
+            secrets: secrets.clone(),
+            audit: audit.clone(),
+        }));
+        hub.sync_static_servers().await.expect("static servers");
+        let quota = Arc::new(CountingQuota::default());
+        let state = AppState {
+            config,
+            clock: dyn_clock,
+            db,
+            cookie_sealer: Sealer::new(keys.oidc_cookie.expose()),
+            keys,
+            passwords: PasswordHasher::with_params(1024, 1, 1).expect("hasher"),
+            providers: ProviderFactory::new(http.clone()),
+            http,
+            secrets,
+            audit,
+            pq,
+            catalog: Arc::new(NoCatalog),
+            quota: quota.clone(),
+            inference: Arc::new(NoInference),
+            tools: hub.clone(),
+            started_at: 0,
+        };
+        Harness {
+            state,
+            hub,
+            quota,
+            clock,
+        }
+    }
+
+    pub(crate) fn policy() -> PolicySnapshot {
+        PolicySnapshot {
+            id: PolicyId::from(crate::ids::DEFAULT_POLICY_ID),
+            name: "default".into(),
+            model_patterns: vec!["*".into()],
+            max_api_keys: 10,
+            api_key_max_ttl_secs: None,
+            rpm_limit: None,
+            tpm_limit: None,
+            max_concurrency: None,
+            max_output_tokens: None,
+            daily_budget_nusd: None,
+            monthly_budget_nusd: None,
+            mcp_enabled: true,
+        }
+    }
+
+    pub(crate) fn principal(role: UserRole, via: AuthVia) -> Arc<Principal> {
+        Arc::new(Principal {
+            user_id: UserId::from("user-1"),
+            login: "alice".into(),
+            display_name: "Alice".into(),
+            role,
+            status: UserStatus::Active,
+            policy: Arc::new(policy()),
+            via,
+        })
+    }
+
+    pub(crate) fn session(role: UserRole) -> Arc<Principal> {
+        principal(
+            role,
+            AuthVia::Session {
+                session_hash: [1u8; 32],
+                csrf_token: "csrf".into(),
+            },
+        )
+    }
+
+    pub(crate) fn api_key(scopes: &[KeyScope], servers: &[&McpServerId]) -> Arc<Principal> {
+        principal(
+            UserRole::User,
+            AuthVia::ApiKey {
+                key_id: ApiKeyId::from("key-1"),
+                scopes: scopes.iter().copied().collect::<BTreeSet<_>>(),
+                model_patterns: Vec::new(),
+                mcp_servers: servers.iter().map(|id| (*id).clone()).collect(),
+            },
+        )
+    }
+
+    /// An upstream MCP server with one `echo` tool whose description tests
+    /// can change (a rug pull).
+    #[derive(Clone)]
+    pub(crate) struct EchoServer {
+        pub description: Arc<Mutex<String>>,
+    }
+
+    impl ServerHandler for EchoServer {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let description = self
+                .description
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let schema = json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } }
+            });
+            let Value::Object(schema) = schema else {
+                return Err(ErrorData::internal_error("schema", None));
+            };
+            Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                "echo",
+                description,
+                Arc::new(schema),
+            )]))
+        }
+
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            let text = request
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            Ok(CallToolResult::success(vec![ContentBlock::text(format!("echo: {text}"))]).into())
+        }
+    }
+
+    pub(crate) struct Upstream {
+        pub url: String,
+        pub description: Arc<Mutex<String>>,
+        stop: CancellationToken,
+    }
+
+    impl Drop for Upstream {
+        fn drop(&mut self) {
+            self.stop.cancel();
+        }
+    }
+
+    pub(crate) async fn upstream() -> Upstream {
+        let description = Arc::new(Mutex::new("Echoes text back".to_owned()));
+        let handler = EchoServer {
+            description: description.clone(),
+        };
+        let stop = CancellationToken::new();
+        let config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_sse_keep_alive(None)
+            .with_cancellation_token(stop.child_token());
+        let service = StreamableHttpService::new(
+            move || Ok(handler.clone()),
+            Arc::new(NeverSessionManager::default()),
+            config,
+        );
+        let router = Router::new().route_service("/mcp", service);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let token = stop.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move { token.cancelled_owned().await })
+                .await;
+        });
+        Upstream {
+            url: format!("http://{addr}/mcp"),
+            description,
+            stop,
+        }
+    }
+
+    /// Registers `upstream` as an enabled HTTP server, syncs (approving) and
+    /// grants the default policy every tool.
+    pub(crate) async fn add_upstream(harness: &Harness, upstream: &Upstream) -> McpServer {
+        let repo = harness.repo();
+        let server = repo
+            .insert_server(NewServer {
+                slug: "up".into(),
+                name: "Upstream".into(),
+                transport: McpTransport::Http,
+                url: Some(upstream.url.clone()),
+                network_scope: NetworkScope::Loopback,
+                auth_secret_id: None,
+                headers: Default::default(),
+                config_key: None,
+                enabled: true,
+                source: McpSource::Admin,
+                tool_timeout_ms: 10_000,
+            })
+            .await
+            .expect("server");
+        sync_server(harness.deps(), &server, true, None)
+            .await
+            .expect("sync");
+        repo.replace_grants(
+            &server.id,
+            &[(
+                PolicyId::from(crate::ids::DEFAULT_POLICY_ID),
+                vec!["*".into()],
+            )],
+        )
+        .await
+        .expect("grant");
+        server
+    }
+}
