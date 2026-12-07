@@ -554,12 +554,80 @@ fn authenticate(
     Ok(Ok(policy.periods))
 }
 
+/// Trust for a log written before the signing policy existed. Every entry
+/// must chain and every signature must verify against the sealed signing key,
+/// the only key the master key authenticates. Each run of signed entries
+/// becomes a closed signing period.
+async fn legacy_trust(
+    conn: &mut SqliteConnection,
+    sealer: &Sealer,
+    stored: Option<&StoredAuditKey>,
+    now: i64,
+) -> Result<Result<(VerifyingKeys, Vec<SigningPeriod>), String>, AppError> {
+    use base64::Engine as _;
+    let mut known = VerifyingKeys::new();
+    if let Some(stored) = stored {
+        let Ok(signer) = open_signer(sealer, stored) else {
+            return Ok(Err("the sealed audit signing key cannot be opened".into()));
+        };
+        known.insert(
+            signer.key_id().to_owned(),
+            base64::engine::general_purpose::STANDARD.encode(signer.verifying_key()),
+        );
+    }
+    let trust = AuditTrust {
+        keys: decode_keys(&known),
+        periods: Vec::new(),
+    };
+    let mut report = empty_report(now);
+    let mut periods: Vec<SigningPeriod> = Vec::new();
+    let (mut expected_prev, mut after_id, mut in_run) = (GENESIS, 0i64, false);
+    let sql = format!("{SELECT_COLUMNS} WHERE id > ? ORDER BY id ASC LIMIT ?");
+    loop {
+        let rows: Vec<AuditRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(after_id)
+            .bind(VERIFY_PAGE)
+            .fetch_all(&mut *conn)
+            .await?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in &rows {
+            after_id = row.id;
+            if let Err(reason) = check_row(row, &expected_prev, &trust, &mut report) {
+                let id = row.id;
+                return Ok(Err(format!(
+                    "cannot upgrade the audit log at entry {id}: {reason}"
+                )));
+            }
+            if let Some(hash) = row
+                .entry_hash
+                .as_deref()
+                .and_then(|h| <[u8; 32]>::try_from(h).ok())
+            {
+                expected_prev = hash;
+            }
+            let signed = row.pq_sig.is_some();
+            match periods.last_mut() {
+                Some(period) if signed && in_run => period.to_id = Some(row.id),
+                _ if signed => periods.push(SigningPeriod {
+                    from_id: row.id,
+                    to_id: Some(row.id),
+                }),
+                _ => {}
+            }
+            in_run = signed;
+        }
+    }
+    Ok(Ok((known, periods)))
+}
+
 impl DbAuditSink {
     /// Loads (or on first use creates and seals) the ML-DSA-65 signing key,
     /// authenticates the verifying keys and signing periods by their HMAC and
     /// the head checkpoint, and records whether signing is on from the next
-    /// entry. A new log gets a signing policy, unless the checkpoint shows
-    /// that a policy existed.
+    /// entry. A log without a signing policy gets one once, after its entries
+    /// verify, unless the checkpoint shows that a policy existed.
     pub async fn open(
         db: Db,
         keys_: &KeyRing,
@@ -595,11 +663,16 @@ impl DbAuditSink {
                  entries up to {}",
                 checkpoint.last_id
             )),
-            (Ok(_), None) if known.is_empty() && stored.is_none() => {
+            (Ok(_), None) => {
                 bootstrapped = true;
-                Ok(Vec::new())
+                let now = clock.now_unix();
+                legacy_trust(&mut tx, &sealer, stored.as_ref(), now)
+                    .await?
+                    .map(|(trusted, periods)| {
+                        known = trusted;
+                        periods
+                    })
             }
-            (Ok(_), None) => Err("the audit signing policy is missing".into()),
         };
         let mut changed = bootstrapped;
         let mut signer = None;
@@ -1263,18 +1336,21 @@ mod tests {
                 .is_some_and(|f| f.contains("authentication"))
         );
 
+        // Without a policy and a checkpoint, the log is upgraded again:
+        // only the sealed key is trusted, so the rogue key is dropped.
         settings
             .delete(PQ_AUDIT_POLICY)
             .await
             .expect("delete policy");
         let reopened = sink(&db, true).await;
         let report = reopened.verify_chain().await.expect("verify");
-        assert!(
-            report
-                .failure
-                .as_deref()
-                .is_some_and(|f| f.contains("missing"))
-        );
+        assert!(report.valid, "{report:?}");
+        let known: VerifyingKeys = settings
+            .get_json(keys::PQ_AUDIT_VERIFYING_KEYS)
+            .await
+            .expect("get")
+            .expect("registry");
+        assert!(!known.contains_key(rogue.key_id()));
     }
 
     async fn file_db(dir: &tempfile::TempDir) -> Db {
@@ -1291,6 +1367,65 @@ mod tests {
 
     fn failure(report: &AuditVerificationReport) -> &str {
         report.failure.as_deref().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_legacy_log_is_upgraded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = file_db(&dir).await;
+        for (signing, action) in [(true, "a"), (true, "b"), (false, "c"), (true, "d")] {
+            let writer = sink(&db, signing).await;
+            writer.record(event(action)).await.expect("record");
+        }
+        // Before the upgrade there was no signing policy and no checkpoint.
+        settings(&db).delete(PQ_AUDIT_POLICY).await.expect("delete");
+        let head = dir.path().join("kigi.db.audit-head");
+        std::fs::remove_file(&head).expect("remove");
+
+        let upgraded = sink(&db, true).await;
+        let report = upgraded.verify_chain().await.expect("verify");
+        assert!(report.valid, "{report:?}");
+        let counts = (report.signatures_verified, report.unsigned_entries);
+        assert_eq!(counts, (3, 1));
+        assert!(head.exists(), "the upgrade starts a checkpoint");
+        upgraded.record(event("e")).await.expect("record");
+        assert!(upgraded.verify_chain().await.expect("verify").valid);
+        drop(upgraded);
+
+        // The signed ranges are now covered by the authenticated policy.
+        drop_triggers(&db).await;
+        sqlx::query("UPDATE audit_log SET pq_sig = NULL, pq_key_id = NULL WHERE id = 1")
+            .execute(&db.write)
+            .await
+            .expect("strip");
+        let report = sink(&db, true).await.verify_chain().await.expect("verify");
+        assert_eq!(report.first_invalid_id, Some(1), "{report:?}");
+        assert!(failure(&report).contains("unsigned"), "{report:?}");
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_legacy_log_with_a_bad_signature_is_not_upgraded() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let writer = sink(&db, true).await;
+        for action in ["a", "b"] {
+            writer.record(event(action)).await.expect("record");
+        }
+        drop(writer);
+        settings(&db).delete(PQ_AUDIT_POLICY).await.expect("delete");
+        drop_triggers(&db).await;
+        sqlx::query("UPDATE audit_log SET pq_sig = (SELECT pq_sig FROM audit_log WHERE id = 1) WHERE id = 2")
+            .execute(&db.write)
+            .await
+            .expect("swap signature");
+        let report = sink(&db, true).await.verify_chain().await.expect("verify");
+        assert!(!report.valid);
+        assert!(
+            failure(&report).contains("cannot upgrade the audit log at entry 2"),
+            "{report:?}"
+        );
+        let policy: Option<Value> = settings(&db).get_json(PQ_AUDIT_POLICY).await.expect("get");
+        assert!(policy.is_none(), "a failed upgrade stores no policy");
     }
 
     #[tokio::test]
