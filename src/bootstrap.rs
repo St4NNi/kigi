@@ -12,6 +12,7 @@ use secrecy::SecretString;
 use tokio::task::JoinHandle;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::sensitive_headers::SetSensitiveHeadersLayer;
+use tower_http::timeout::RequestBodyTimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::clock::{Clock, SystemClock};
@@ -39,6 +40,8 @@ const SESSION_PURGE_SECS: u64 = 15 * 60;
 const SHUTDOWN_GRACE_SECS: u64 = 10;
 /// How long a client may take to send the first request and HTTP/1 headers.
 const HEADER_READ_SECS: u64 = 15;
+/// How long a request body may send no data before the read fails.
+const BODY_IDLE_SECS: u64 = 30;
 
 /// The fully wired application: shared state plus the concrete services
 /// that need lifecycle calls.
@@ -139,7 +142,8 @@ impl Runtime {
         let headers = SecurityHeaders {
             hsts: SecurityHeaders::from_config(config).hsts || config.tls.inbound_enabled(),
         };
-        crate::api::router(self.state.clone())
+        let body_idle = Duration::from_secs(BODY_IDLE_SECS);
+        limit_slow_bodies(crate::api::router(self.state.clone()), body_idle)
             .layer(axum::Extension(self.router.clone()))
             .layer(CatchPanicLayer::new())
             .layer(map_response_with_state(
@@ -199,6 +203,12 @@ fn limit_slow_clients<A: axum_server::Address, Acc>(
 ) -> axum_server::Server<A, Acc> {
     server.http_builder().http1().header_read_timeout(timeout);
     server.first_request_timeout(timeout)
+}
+
+/// Fails request body reads that stall. Response streams, such as SSE, are
+/// not affected.
+fn limit_slow_bodies(router: Router, idle: Duration) -> Router {
+    router.layer(RequestBodyTimeoutLayer::new(idle))
 }
 
 fn spawn_session_purge(db: Db, clock: Arc<dyn Clock>) -> JoinHandle<()> {
@@ -516,6 +526,65 @@ mod tests {
         assert!(body.starts_with("HTTP/1.1 200"), "{body}");
         assert!(
             (0..4).all(|i| body.contains(&format!("data: tick-{i}"))),
+            "{body}"
+        );
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stalled_bodies_fail_but_streams_continue() {
+        use axum::response::sse::{Event, Sse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let echo = |body: String| async move {
+            Sse::new(async_stream::stream! {
+                for i in 0..4 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data(format!("{body}-{i}")));
+                }
+            })
+        };
+        let app = limit_slow_bodies(
+            Router::new().route("/echo", axum::routing::post(echo)),
+            Duration::from_millis(300),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let handle = axum_server::Handle::new();
+        let server = axum_server::from_tcp(listener)
+            .expect("server")
+            .handle(handle.clone());
+        tokio::spawn(server.serve(app.into_make_service()));
+        let cap = Duration::from_secs(30);
+        let head = "POST /echo HTTP/1.1\r\nHost: kigi\r\nConnection: close\r\n";
+
+        let mut slow = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        slow.write_all(format!("{head}Content-Length: 10\r\n\r\nping").as_bytes())
+            .await
+            .expect("write");
+        let mut reply = Vec::new();
+        tokio::time::timeout(cap, slow.read_to_end(&mut reply))
+            .await
+            .expect("the server must answer a stalled body")
+            .expect("read");
+        let reply = String::from_utf8_lossy(&reply);
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        client
+            .write_all(format!("{head}Content-Length: 4\r\n\r\nping").as_bytes())
+            .await
+            .expect("write");
+        let mut body = Vec::new();
+        tokio::time::timeout(cap, client.read_to_end(&mut body))
+            .await
+            .expect("stream ends")
+            .expect("read");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.starts_with("HTTP/1.1 200"), "{body}");
+        assert!(
+            (0..4).all(|i| body.contains(&format!("data: ping-{i}"))),
             "{body}"
         );
         handle.shutdown();
