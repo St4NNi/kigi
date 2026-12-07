@@ -234,6 +234,77 @@ mod tests {
         assert_eq!(fields.daily_budget_nusd, Some(5));
     }
 
+    fn keys(value: &serde_json::Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn json_shapes_match_the_api_contract() {
+        let gauge = BudgetGauge::default();
+        let response = PortalUsageResponse {
+            budgets: BudgetGauges {
+                daily: gauge,
+                monthly: gauge,
+            },
+            totals: UsageTotals::default(),
+            daily: Vec::new(),
+            by_model: Vec::new(),
+        };
+        let json = serde_json::to_value(&response).expect("json");
+        assert_eq!(keys(&json), ["budgets", "by_model", "daily", "totals"]);
+        assert_eq!(
+            keys(&json["budgets"]["daily"]),
+            ["limit_nusd", "reserved_nusd", "spent_nusd", "window_start"]
+        );
+        assert_eq!(
+            keys(&json["totals"]),
+            [
+                "cache_read_tokens",
+                "cache_write_tokens",
+                "cost_nusd",
+                "failed_requests",
+                "input_tokens",
+                "output_tokens",
+                "requests"
+            ]
+        );
+        let policy = PolicyDto {
+            id: "p".into(),
+            fields: PolicyFields::default(),
+            created_at: 1,
+            updated_at: 2,
+        };
+        let json = serde_json::to_value(&policy).expect("json");
+        assert_eq!(
+            keys(&json),
+            [
+                "api_key_max_ttl_secs",
+                "created_at",
+                "daily_budget_nusd",
+                "description",
+                "id",
+                "is_default",
+                "max_api_keys",
+                "max_concurrency",
+                "max_output_tokens",
+                "mcp_enabled",
+                "model_patterns",
+                "monthly_budget_nusd",
+                "name",
+                "rpm_limit",
+                "tpm_limit",
+                "updated_at"
+            ]
+        );
+    }
+
     #[test]
     fn since_day_covers_today_and_is_clamped() {
         // 2026-01-31T12:00:00Z.
