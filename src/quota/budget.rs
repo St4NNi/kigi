@@ -1,14 +1,15 @@
 //! Atomic `BEGIN IMMEDIATE` budget reservation and idempotent settlement.
 //! Owned by the quota, pricing and usage workstream.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike};
 use tokio_util::task::TaskTracker;
 
-use super::guard::DbUsageGuard;
+use super::guard::{ActiveReservation, ActiveSet, DbUsageGuard};
 use super::limiter::{KeyLimits, Limiter};
 use super::pricing;
 use crate::auth::principal::Principal;
@@ -16,7 +17,7 @@ use crate::clock::Clock;
 use crate::config::QuotaConfig;
 use crate::db::Db;
 use crate::db::budgets::{self, ApiKeyLimits, WindowKey};
-use crate::db::usage::{self, DailyDelta, PendingEvent, SettledEvent, Settlement};
+use crate::db::usage::{self, DailyDelta, PendingEvent, SettledEvent, Settlement, to_i64};
 use crate::error::{AppError, QuotaPeriod, QuotaScope};
 use crate::ids::UsageEventId;
 use crate::state::{
@@ -175,6 +176,9 @@ pub struct QuotaService {
     clock: Arc<dyn Clock>,
     limiter: Arc<Limiter>,
     settlements: TaskTracker,
+    /// Reservations of requests still running here; never orphaned.
+    pub(super) active: ActiveSet,
+    config: QuotaConfig,
 }
 
 impl std::fmt::Debug for QuotaService {
@@ -193,7 +197,21 @@ impl QuotaService {
             clock,
             limiter,
             settlements: TaskTracker::new(),
+            active: Arc::new(Mutex::new(HashSet::new())),
+            config: config.clone(),
         }
+    }
+
+    /// Runs the orphan sweeper (see [`super::sweeper::spawn_sweeper`]), which
+    /// never settles a reservation of a request still running here. Abort
+    /// the handle on shutdown.
+    pub fn spawn_sweeper(&self) -> tokio::task::JoinHandle<()> {
+        super::sweeper::spawn_with_active(
+            self.db.clone(),
+            self.clock.clone(),
+            &self.config,
+            self.active.clone(),
+        )
     }
 
     pub fn limiter(&self) -> &Arc<Limiter> {
@@ -279,6 +297,9 @@ impl QuotaGate for QuotaService {
                 return Err(budget_exceeded(&key));
             }
         }
+        let pricing_snapshot = serde_json::to_string(&request.model.pricing)
+            .map_err(|err| AppError::internal(format!("pricing snapshot: {err}")))?;
+        let lease = to_i64(self.config.reservation_timeout_secs);
         let event = PendingEvent {
             id: &id,
             request_id: &request.request_id,
@@ -292,8 +313,12 @@ impl QuotaGate for QuotaService {
             reserved_nusd: amount,
             client_ip: request.client_ip.map(|ip| ip.to_string()),
             created_at: now,
+            lease_expires_at: now.saturating_add(lease),
+            pricing_snapshot: &pricing_snapshot,
         };
         usage::insert_pending(&mut tx, &event).await?;
+        // Held from before the commit until settlement finished.
+        let active = ActiveReservation::new(self.active.clone(), id.clone());
         tx.commit().await?;
 
         Ok(Box::new(DbUsageGuard::new(
@@ -306,6 +331,7 @@ impl QuotaGate for QuotaService {
                 limiter: self.limiter.clone(),
                 tasks: self.settlements.clone(),
                 pricing: request.model.pricing.clone(),
+                _active: active,
             },
         )))
     }

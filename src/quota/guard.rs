@@ -1,6 +1,7 @@
 //! `state::UsageGuard` implementation (settle on drop).
 //! Owned by the quota, pricing and usage workstream.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -17,13 +18,44 @@ use crate::state::{
     ModelPricing, RouteTarget, SettledUsage, UsageGuard, UsageOutcome, UsageStatus,
 };
 
-/// Everything needed to settle one reservation.
+/// Usage events of requests still running in this process.
+pub(crate) type ActiveSet = Arc<Mutex<HashSet<UsageEventId>>>;
+
+/// Keeps a usage event in the [`ActiveSet`], so the orphan sweeper leaves
+/// it alone, until the reservation is settled or abandoned.
+pub(crate) struct ActiveReservation {
+    set: ActiveSet,
+    id: UsageEventId,
+}
+
+impl ActiveReservation {
+    pub(crate) fn new(set: ActiveSet, id: UsageEventId) -> Self {
+        set.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone());
+        Self { set, id }
+    }
+}
+
+impl Drop for ActiveReservation {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+/// Everything needed to settle one reservation. Dropped only after the
+/// settlement finished (or failed), which releases the active reservation.
 pub(crate) struct Settler {
     pub(crate) db: Db,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) limiter: Arc<Limiter>,
     pub(crate) tasks: TaskTracker,
     pub(crate) pricing: ModelPricing,
+    /// Held, never read: dropping the settler releases it.
+    pub(crate) _active: ActiveReservation,
 }
 
 impl Settler {
