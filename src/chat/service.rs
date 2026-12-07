@@ -39,6 +39,9 @@ pub const TITLE_MAX_CHARS: usize = 80;
 const USER_TITLE_MAX_CHARS: usize = 200;
 /// Events buffered for a slow client before the turn waits.
 const EVENT_BUFFER: usize = 64;
+/// Messages per transcript page by default, and at most.
+const PAGE_DEFAULT: usize = 100;
+const PAGE_MAX: usize = 200;
 /// Most stored messages sent to the model in one call.
 const HISTORY_MAX_MESSAGES: usize = 100;
 /// Content and tool call bytes sent to the model in one call, beyond the
@@ -87,6 +90,10 @@ fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+fn local_models_only() -> AppError {
+    AppError::bad_request("a local-only conversation can only use local models")
+}
+
 fn clean_title(title: Option<String>) -> Result<String, AppError> {
     let title = title.unwrap_or_default().trim().to_owned();
     if title.chars().count() > USER_TITLE_MAX_CHARS {
@@ -111,6 +118,8 @@ pub struct CreateConversation {
     pub title: Option<String>,
     pub system_prompt: Option<String>,
     pub mcp_enabled: bool,
+    /// Keeps every turn on local backends; needs a local model.
+    pub local_only: bool,
 }
 
 /// Per-turn sampling options (not stored).
@@ -128,6 +137,8 @@ pub struct SendMessage {
     pub model_name: Option<String>,
     /// Switches MCP tools on or off for the conversation.
     pub mcp_enabled: Option<bool>,
+    /// `Some(true)` keeps this turn on local backends.
+    pub local_only: Option<bool>,
     pub options: TurnOptions,
 }
 
@@ -184,24 +195,36 @@ impl ChatService {
         principal: &Principal,
         input: CreateConversation,
     ) -> Result<Conversation, AppError> {
-        self.check_model(principal, &input.model_name).await?;
+        let model = self.check_model(principal, &input.model_name).await?;
+        if input.local_only && !model.is_local {
+            return Err(local_models_only());
+        }
         let new = NewConversation {
             model_name: input.model_name,
             title: clean_title(input.title)?,
             system_prompt: input.system_prompt,
             mcp_enabled: input.mcp_enabled,
+            local_only: input.local_only,
         };
         self.repo.create(&principal.user_id, new, self.now()).await
     }
 
+    /// The conversation and a page of its newest messages before `seq`
+    /// `before`, plus whether older messages exist.
     pub async fn get(
         &self,
         principal: &Principal,
         id: &ConversationId,
-    ) -> Result<(Conversation, Vec<StoredMessage>), AppError> {
+        before: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<(Conversation, Vec<StoredMessage>, bool), AppError> {
+        let limit = limit.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_MAX);
         let conversation = self.repo.get(&principal.user_id, id).await?;
-        let messages = self.repo.messages(&principal.user_id, id).await?;
-        Ok((conversation, messages))
+        let (messages, more) = self
+            .repo
+            .messages_page(&principal.user_id, id, before, limit)
+            .await?;
+        Ok((conversation, messages, more))
     }
 
     pub async fn update(
@@ -211,7 +234,10 @@ impl ChatService {
         mut patch: ConversationPatch,
     ) -> Result<Conversation, AppError> {
         if let Some(model_name) = &patch.model_name {
-            self.check_model(principal, model_name).await?;
+            let model = self.check_model(principal, model_name).await?;
+            if !model.is_local && self.repo.get(&principal.user_id, id).await?.local_only {
+                return Err(local_models_only());
+            }
         }
         if let Some(title) = patch.title.take() {
             patch.title = Some(clean_title(Some(title))?);
@@ -315,6 +341,8 @@ impl ChatService {
         if patch != ConversationPatch::default() {
             conversation = self.update(&principal, id, patch).await?;
         }
+        // A local-only request keeps this turn local; the stored flag stays.
+        conversation.local_only |= input.local_only == Some(true);
         let model = self
             .check_model(&principal, &conversation.model_name)
             .await?;
@@ -740,7 +768,13 @@ impl Turn {
             client_ip: self.caller.client_ip,
             mcp: McpMode::Off,
         };
-        let mut stream = match self.state.inference.chat(ctx, request).await {
+        let inference = &self.state.inference;
+        let opened = if self.conversation.local_only {
+            inference.chat_local_only(ctx, request).await
+        } else {
+            inference.chat(ctx, request).await
+        };
+        let mut stream = match opened {
             Ok(response) => response.stream,
             Err(error) => return Err(self.fail(&id, aggregator, error).await),
         };
@@ -883,12 +917,14 @@ mod tests {
             title: None,
             system_prompt: None,
             mcp_enabled: true,
+            local_only: false,
         };
         let conversation = chat.create(&principal, create).await.expect("create");
         let send = SendMessage {
             content: "echo x".into(),
             model_name: None,
             mcp_enabled: None,
+            local_only: None,
             options: TurnOptions::default(),
         };
         let events = drain(
@@ -950,6 +986,107 @@ mod tests {
         assert!(content.contains("changed"), "{content}");
         assert!(!content.contains("echo: x"), "{content}");
         h.hub.shutdown().await;
+    }
+
+    /// The status of the last finished message in `events`.
+    fn done_status(events: &[ChatStreamEvent]) -> Option<DoneStatus> {
+        events.iter().rev().find_map(|event| match event {
+            ChatStreamEvent::Done { status, .. } => Some(*status),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn local_only_conversations_never_reach_cloud_backends() {
+        use crate::db::backends;
+        use crate::inference::service::InferenceService;
+        use crate::inference::service::testkit::{CountingQuota, RecordingTools};
+        use crate::net::NetworkScope;
+        use crate::router::catalog::testing::{self, Harness as Router};
+
+        let h = Router::new().await;
+        let local = h.backend("local", NetworkScope::Loopback).await;
+        let model = h.model("m", ModelKind::Chat).await;
+        h.route(&model, &local).await;
+        h.reload().await;
+        let mut state = h.app_state().await;
+        state.inference = Arc::new(InferenceService::new(
+            state.config.clone(),
+            state.clock.clone(),
+            h.router.clone(),
+            Arc::new(CountingQuota::default()),
+            Arc::new(RecordingTools::default()),
+        ));
+        insert_user(&state.db, "user-1").await;
+        let chat = ChatService::new(state);
+        let principal = testing::principal(UserRole::User, &["*"]);
+        let caller = || ChatCaller {
+            principal: principal.clone(),
+            request_id: RequestId::new_v7(),
+            client_ip: None,
+        };
+        let create = CreateConversation {
+            model_name: "m".into(),
+            title: None,
+            system_prompt: None,
+            mcp_enabled: false,
+            local_only: true,
+        };
+        let conversation = chat.create(&principal, create).await.expect("create");
+        let id = conversation.id.clone();
+        assert!(
+            chat.repo
+                .get(&principal.user_id, &id)
+                .await
+                .expect("get")
+                .local_only
+        );
+
+        // An admin adds a cloud route; the model is no longer shown as local.
+        let cloud = h.backend("cloud", NetworkScope::Public).await;
+        h.route(&model, &cloud).await;
+        h.reload().await;
+        let patch = ConversationPatch {
+            model_name: Some("m".into()),
+            ..ConversationPatch::default()
+        };
+        let err = chat
+            .update(&principal, &id, patch)
+            .await
+            .expect_err("cloud");
+        assert_eq!(err.code(), "bad_request");
+        let send = |content: &str| SendMessage {
+            content: content.into(),
+            model_name: None,
+            mcp_enabled: None,
+            local_only: None,
+            options: TurnOptions::default(),
+        };
+        let turn = |content: &str| {
+            let started = chat.send_message(caller(), &id, send(content));
+            async move { drain(started.await.expect("send")).await }
+        };
+        assert_eq!(done_status(&turn("one").await), Some(DoneStatus::Complete));
+        assert_eq!(h.builder.behavior("local").calls(), 1);
+
+        // A failing local route never falls back to the cloud route.
+        let unavailable = ProviderError::Http {
+            status: 503,
+            message: "down".into(),
+        };
+        h.builder.behavior("local").fail_next(unavailable);
+        assert_eq!(done_status(&turn("two").await), Some(DoneStatus::Error));
+        assert_eq!(h.builder.behavior("local").calls(), 2);
+
+        // With only the cloud route left, the turn fails closed.
+        let mut off = local.clone();
+        off.enabled = false;
+        backends::update(&h.db, &off, testing::T0 + 1)
+            .await
+            .expect("disable");
+        h.reload().await;
+        assert_eq!(done_status(&turn("three").await), Some(DoneStatus::Error));
+        assert_eq!(h.builder.behavior("cloud").calls(), 0);
     }
 
     #[test]

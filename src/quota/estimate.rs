@@ -6,8 +6,11 @@
 //! up) of every other character, which covers dense text such as digits,
 //! base64 and CJK, and every estimate carries a 10% margin.
 
+use serde_json::Value;
+
 use crate::llm::{
-    ChatRequest, CompleteRequest, ContentPart, EmbedInput, EmbedRequest, Message, ResponseFormat,
+    ChatRequest, CompleteRequest, ContentPart, Dialect, EmbedInput, EmbedRequest, Message,
+    OriginBody, ResponseFormat,
 };
 
 /// Framing tokens per chat message (role markers, separators).
@@ -116,6 +119,145 @@ pub fn estimate_complete_request_tokens(request: &CompleteRequest) -> u64 {
     estimate_text_tokens(&request.prompt)
         .saturating_add(suffix)
         .saturating_add(REPLY_PRIMING)
+}
+
+/// Upper-bound framing per message (role markers, separators, names).
+const BOUND_MESSAGE_TOKENS: u64 = 8;
+/// Upper-bound framing per request (start tokens, reply priming).
+const BOUND_REQUEST_TOKENS: u64 = 8;
+/// Upper bound per image: above OpenAI and Anthropic image costs and the
+/// default dynamic-resolution limit of local vision models.
+const BOUND_IMAGE_TOKENS: u64 = 16_384;
+/// Upper-bound framing per tool definition, plus once for the tool-use
+/// prompt providers add when a request has tools.
+const BOUND_TOOL_TOKENS: u64 = 16;
+const BOUND_TOOL_PROMPT_TOKENS: u64 = 1_024;
+
+/// No token is shorter than one byte of its text, so the byte count bounds
+/// the token count of any byte-level tokenizer.
+fn bytes(text: &str) -> u64 {
+    len_tokens(text.len())
+}
+
+fn json_bytes(value: &impl serde::Serialize) -> u64 {
+    serde_json::to_vec(value).map_or(0, |json| len_tokens(json.len()))
+}
+
+fn part_bound(part: &ContentPart) -> u64 {
+    match part {
+        ContentPart::Text { text, .. } | ContentPart::Thinking { text, .. } => bytes(text),
+        ContentPart::Image { .. } => BOUND_IMAGE_TOKENS,
+        ContentPart::RedactedThinking { data } => bytes(data),
+    }
+}
+
+fn message_bound(message: &Message) -> u64 {
+    let content: u64 = message.content.iter().map(part_bound).sum();
+    let calls: u64 = message
+        .tool_calls
+        .iter()
+        .map(|call| {
+            bytes(&call.id)
+                .saturating_add(bytes(&call.name))
+                .saturating_add(bytes(&call.arguments))
+                .saturating_add(BOUND_MESSAGE_TOKENS)
+        })
+        .sum();
+    let name = message.name.as_deref().map_or(0, bytes);
+    let call_id = message.tool_call_id.as_deref().map_or(0, bytes);
+    content
+        .saturating_add(calls)
+        .saturating_add(name)
+        .saturating_add(call_id)
+        .saturating_add(BOUND_MESSAGE_TOKENS)
+}
+
+/// Anthropic blocks without an IR form (server tool use and results), which
+/// same-dialect passthrough still forwards.
+fn passthrough_only_bound(origin: &OriginBody) -> u64 {
+    fn strings(value: &Value) -> u64 {
+        match value {
+            Value::String(text) => bytes(text),
+            Value::Array(items) => items.iter().map(strings).sum(),
+            Value::Object(map) if map.get("type").and_then(Value::as_str) == Some("image") => {
+                BOUND_IMAGE_TOKENS
+            }
+            Value::Object(map) => map.values().map(strings).sum(),
+            _ => 0,
+        }
+    }
+    if origin.dialect != Dialect::Anthropic {
+        return 0;
+    }
+    let messages = origin.body.get("messages").and_then(Value::as_array);
+    messages
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|block| {
+            block
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| {
+                    kind == "server_tool_use"
+                        || kind == "mcp_tool_use"
+                        || kind.ends_with("_tool_result")
+                })
+        })
+        .map(strings)
+        .sum()
+}
+
+/// A strict upper bound of a chat request's prompt tokens, for requests
+/// under a hard budget or token rate limit: every text, name, argument and
+/// schema byte counts as a token, plus generous image and framing allowances.
+pub fn upper_bound_input_tokens(request: &ChatRequest) -> u64 {
+    let messages: u64 = request.messages.iter().map(message_bound).sum();
+    let tools: u64 = request
+        .tools
+        .iter()
+        .map(|tool| json_bytes(tool).saturating_add(BOUND_TOOL_TOKENS))
+        .sum();
+    let tool_prompt = if request.tools.is_empty() {
+        0
+    } else {
+        BOUND_TOOL_PROMPT_TOKENS
+    };
+    let schema = match &request.response_format {
+        Some(ResponseFormat::JsonSchema { schema, .. }) => json_bytes(schema),
+        Some(ResponseFormat::JsonObject) => BOUND_TOOL_TOKENS,
+        Some(ResponseFormat::Text) | None => 0,
+    };
+    let extra = if request.extra.is_empty() {
+        0
+    } else {
+        json_bytes(&request.extra)
+    };
+    let passthrough = request.origin.as_ref().map_or(0, passthrough_only_bound);
+    [messages, tools, tool_prompt, schema, extra, passthrough]
+        .into_iter()
+        .fold(BOUND_REQUEST_TOKENS, u64::saturating_add)
+}
+
+/// [`upper_bound_input_tokens`] for a legacy text completion.
+pub fn upper_bound_complete_tokens(request: &CompleteRequest) -> u64 {
+    let suffix = request.suffix.as_deref().map_or(0, bytes);
+    bytes(&request.prompt)
+        .saturating_add(suffix)
+        .saturating_add(BOUND_REQUEST_TOKENS)
+}
+
+/// [`upper_bound_input_tokens`] for an embedding request.
+pub fn upper_bound_embed_tokens(request: &EmbedRequest) -> u64 {
+    request
+        .input
+        .iter()
+        .map(|input| match input {
+            EmbedInput::Text(text) => bytes(text).saturating_add(BOUND_REQUEST_TOKENS),
+            EmbedInput::Tokens(tokens) => len_tokens(tokens.len()),
+        })
+        .sum()
 }
 
 /// Estimated input tokens of an embedding request. Pre-tokenized inputs

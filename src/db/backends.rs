@@ -438,6 +438,45 @@ pub async fn store_api_key(
     }
 }
 
+/// Saves an edited backend. `api_key`: `None` keeps the key, `Some(None)`
+/// removes it, `Some(Some(_))` stores it under a new secret ID. The row then
+/// points at that ID; the old secret is deleted only after the row was saved,
+/// and the new one when saving fails, so a failed edit keeps the stored key.
+pub async fn update_with_key(
+    db: &Db,
+    secrets: &dyn SecretStore,
+    record: &mut BackendRecord,
+    api_key: Option<Option<SecretString>>,
+    now: i64,
+) -> Result<(), AppError> {
+    let old = record.api_key_secret_id.clone();
+    let mut created = None;
+    match api_key {
+        None => {}
+        Some(None) => record.api_key_secret_id = None,
+        Some(Some(value)) => {
+            let id = secrets.put(SecretPurpose::BackendApiKey, value).await?;
+            record.api_key_secret_id = Some(id.clone());
+            created = Some(id);
+        }
+    }
+    if let Err(err) = update(db, record, now).await {
+        record.api_key_secret_id = old;
+        if let Some(id) = created
+            && let Err(cleanup) = secrets.delete(&id).await
+        {
+            tracing::warn!(error = %cleanup, "could not remove an unused backend secret");
+        }
+        return Err(err);
+    }
+    if let Some(old) = old.filter(|old| record.api_key_secret_id.as_ref() != Some(old))
+        && let Err(cleanup) = secrets.delete(&old).await
+    {
+        tracing::warn!(error = %cleanup, "could not remove a replaced backend secret");
+    }
+    Ok(())
+}
+
 /// Inserts a backend, storing `api_key` as a secret first and removing that
 /// secret again if the insert fails.
 pub async fn insert_with_key(

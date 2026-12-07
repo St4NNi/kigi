@@ -9,7 +9,9 @@ use super::quota::UsageEndpoint;
 use crate::auth::principal::Principal;
 use crate::error::AppError;
 use crate::ids::RequestId;
-use crate::llm::{ChatRequest, ChatStream, CompleteRequest, Dialect, EmbedRequest, EmbedResponse};
+use crate::llm::{
+    ChatRequest, ChatStream, CompleteRequest, Dialect, EmbedRequest, EmbedResponse, ProviderError,
+};
 
 /// Server-side MCP tool execution for a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -71,6 +73,17 @@ pub trait Inference: Send + Sync {
         ctx: InferenceContext,
         request: ChatRequest,
     ) -> Result<InferenceStream, AppError>;
+
+    /// Like [`Self::chat`], but the call only ever uses local backends.
+    /// Pipelines that cannot guarantee this refuse the call.
+    async fn chat_local_only(
+        &self,
+        _ctx: InferenceContext,
+        _request: ChatRequest,
+    ) -> Result<InferenceStream, AppError> {
+        let reason = "local-only calls are not supported here".to_owned();
+        Err(AppError::Upstream(ProviderError::NoRoute(reason)))
+    }
 
     async fn complete(
         &self,

@@ -40,6 +40,26 @@ pub fn estimate_input_tokens(request: &ChatRequest) -> u64 {
     estimate::estimate_chat_request_tokens(request)
 }
 
+/// A USD budget or token rate limit may apply: the policy sets one, or the
+/// caller uses an API key, whose own limits only the quota service reads.
+fn hard_limited(principal: &Principal) -> bool {
+    let policy = &principal.policy;
+    policy.daily_budget_nusd.is_some()
+        || policy.monthly_budget_nusd.is_some()
+        || policy.tpm_limit.is_some()
+        || principal.api_key_id().is_some()
+}
+
+/// Prompt tokens to reserve for a chat request: a strict upper bound when a
+/// hard limit may apply, otherwise the estimate.
+fn reserved_input_tokens(principal: &Principal, request: &ChatRequest) -> u64 {
+    if hard_limited(principal) {
+        estimate::upper_bound_input_tokens(request)
+    } else {
+        estimate_input_tokens(request)
+    }
+}
+
 /// Maps a pipeline error onto the provider error a stream can carry.
 pub fn provider_error(err: AppError) -> ProviderError {
     match err {
@@ -94,6 +114,9 @@ pub(crate) struct Meter {
     started: Instant,
     usage: Usage,
     output_bytes: usize,
+    /// Output bytes delivered after the last usage report (all of them
+    /// before the first report).
+    unreported_bytes: usize,
 }
 
 impl Meter {
@@ -110,6 +133,7 @@ impl Meter {
             started,
             usage: Usage::default(),
             output_bytes: 0,
+            unreported_bytes: 0,
         }
     }
 
@@ -122,15 +146,21 @@ impl Meter {
     pub(crate) fn observe(&mut self, frame: &StreamFrame) {
         let mut metered = false;
         for event in &frame.events {
-            match event {
-                ChatEvent::Usage(usage) => self.usage.merge_cumulative(usage),
-                ChatEvent::TextDelta { text } | ChatEvent::ReasoningDelta { text } => {
-                    self.output_bytes += text.len();
+            let bytes = match event {
+                ChatEvent::Usage(usage) => {
+                    self.usage.merge_cumulative(usage);
+                    self.unreported_bytes = 0;
+                    metered = true;
+                    continue;
                 }
-                ChatEvent::ToolCallStart { name, .. } => self.output_bytes += name.len(),
-                ChatEvent::ToolCallDelta { arguments, .. } => self.output_bytes += arguments.len(),
+                ChatEvent::TextDelta { text } | ChatEvent::ReasoningDelta { text } => text.len(),
+                ChatEvent::RedactedReasoning { data } => data.len(),
+                ChatEvent::ToolCallStart { name, .. } => name.len(),
+                ChatEvent::ToolCallDelta { arguments, .. } => arguments.len(),
                 _ => continue,
-            }
+            };
+            self.output_bytes += bytes;
+            self.unreported_bytes += bytes;
             metered = true;
         }
         if let (true, Some(guard)) = (metered, &self.guard) {
@@ -139,13 +169,15 @@ impl Meter {
         }
     }
 
-    /// Usage delivered so far. Streams report output totals late, so the
-    /// local output estimate applies when it is the larger count.
+    /// Usage delivered so far: the last report as is, plus an estimate of
+    /// the output delivered after it (Anthropic first reports one token).
     fn progress_usage(&self) -> (Usage, bool) {
         let (mut usage, mut estimated) = self.final_usage();
-        let local = estimate_text_tokens(self.output_bytes);
-        if local > usage.output_tokens {
-            usage.output_tokens = local;
+        if self.unreported_bytes > 0 {
+            usage.output_tokens = self
+                .usage
+                .output_tokens
+                .saturating_add(estimate_text_tokens(self.unreported_bytes));
             estimated = true;
         }
         (usage, estimated)
@@ -239,8 +271,9 @@ pub struct OutputLimit {
     pub reserve_tokens: u64,
 }
 
-/// Clamps the requested limit to the policy and model caps. When a budget
-/// or price applies, an unset limit is filled so the worst case is bounded.
+/// Clamps the requested limit to the policy and model caps. When a budget,
+/// price or token rate limit applies, an unset limit is filled so the worst
+/// case is bounded and the upstream gets the limit that was reserved.
 pub fn output_limit(
     principal: &Principal,
     model: &CatalogModel,
@@ -255,7 +288,8 @@ pub fn output_limit(
         .min();
     let budgeted = !model.pricing.is_free()
         || policy.daily_budget_nusd.is_some()
-        || policy.monthly_budget_nusd.is_some();
+        || policy.monthly_budget_nusd.is_some()
+        || policy.tpm_limit.is_some();
     let max_tokens = match (requested.or(default), cap) {
         (Some(requested), Some(cap)) => Some(requested.min(cap)),
         (Some(requested), None) => Some(requested),
@@ -394,7 +428,7 @@ impl InferenceService {
         let tools =
             toolloop::prepare_auto_tools(self.tools.as_ref(), &ctx.principal, &mut request).await?;
         let permit = self.quota.admit(&ctx.principal, ctx.client_ip).await?;
-        let estimated = estimate_input_tokens(&request);
+        let estimated = reserved_input_tokens(&ctx.principal, &request);
         let guard = self
             .reserve(&ctx, &model, estimated, limit.reserve_tokens)
             .await?;
@@ -457,16 +491,20 @@ impl InferenceService {
             passthrough: routed.passthrough,
         })
     }
-}
 
-#[async_trait]
-impl Inference for InferenceService {
-    async fn chat(
+    /// One chat call; `local_only` keeps every attempt on local backends.
+    async fn run_chat(
         &self,
         ctx: InferenceContext,
         mut request: ChatRequest,
+        local_only: bool,
     ) -> Result<InferenceStream, AppError> {
         let principal = &ctx.principal;
+        if local_only && ctx.mcp == McpMode::Auto {
+            return Err(AppError::bad_request(
+                "server-side MCP tools are not available for local-only calls",
+            ));
+        }
         if ctx.mcp == McpMode::Auto
             && (!principal.policy.mcp_enabled || !principal.has_scope(KeyScope::Mcp))
         {
@@ -489,17 +527,40 @@ impl Inference for InferenceService {
         if ctx.mcp == McpMode::Auto {
             return self.auto_chat(ctx, model, request, limit).await;
         }
-        let estimated = estimate_input_tokens(&request);
+        let estimated = reserved_input_tokens(&ctx.principal, &request);
         let reserved = self
             .admit_and_reserve(&ctx, &model, estimated, limit)
             .await?;
         let started = Instant::now();
-        let opened = self
-            .catalog
-            .open_chat(&model, request, &Self::call_context(&ctx, true))
-            .await;
+        let call = Self::call_context(&ctx, true);
+        let opened = if local_only {
+            self.catalog
+                .open_chat_local_only(&model, request, &call)
+                .await
+        } else {
+            self.catalog.open_chat(&model, request, &call).await
+        };
         self.finish_open(model, estimated, reserved, started, opened)
             .await
+    }
+}
+
+#[async_trait]
+impl Inference for InferenceService {
+    async fn chat(
+        &self,
+        ctx: InferenceContext,
+        request: ChatRequest,
+    ) -> Result<InferenceStream, AppError> {
+        self.run_chat(ctx, request, false).await
+    }
+
+    async fn chat_local_only(
+        &self,
+        ctx: InferenceContext,
+        request: ChatRequest,
+    ) -> Result<InferenceStream, AppError> {
+        self.run_chat(ctx, request, true).await
     }
 
     async fn complete(
@@ -523,7 +584,11 @@ impl Inference for InferenceService {
         let limit = self.limit(&ctx, &model, request.max_tokens);
         request.max_tokens = limit.max_tokens;
         bound_origin(&mut request.origin, limit.max_tokens);
-        let estimated = estimate::estimate_complete_request_tokens(&request);
+        let estimated = if hard_limited(principal) {
+            estimate::upper_bound_complete_tokens(&request)
+        } else {
+            estimate::estimate_complete_request_tokens(&request)
+        };
         let reserved = self
             .admit_and_reserve(&ctx, &model, estimated, limit)
             .await?;
@@ -546,7 +611,11 @@ impl Inference for InferenceService {
             .resolve(&ctx.principal, &request.model, ModelKind::Embedding)
             .await?;
         let _permit = self.quota.admit(&ctx.principal, ctx.client_ip).await?;
-        let estimated = estimate::estimate_embed_request_tokens(&request);
+        let estimated = if hard_limited(&ctx.principal) {
+            estimate::upper_bound_embed_tokens(&request)
+        } else {
+            estimate::estimate_embed_request_tokens(&request)
+        };
         let guard = self.reserve(&ctx, &model, estimated, 0).await?;
         let started = Instant::now();
         let routed = match self
@@ -1239,7 +1308,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reservations_use_the_conservative_estimate() {
+    async fn reservations_use_the_estimate_or_a_strict_bound() {
         let harness = Harness::chat(vec![text_reply("ok")], Vec::new());
         let mut request = user_request(&"7".repeat(1_000));
         request.messages[0].content.push(ContentPart::Image {
@@ -1248,19 +1317,28 @@ mod tests {
             },
             detail: None,
         });
-        let response = harness
-            .service()
-            .chat(
-                inference_ctx(key_principal(&[KeyScope::Inference]), McpMode::Off),
-                request.clone(),
-            )
-            .await
-            .expect("chat");
-        events(response.stream).await;
-        let reserved = harness.quota.reservations()[0].estimated_input_tokens;
+        let callers = [
+            session_principal("user-1"),
+            key_principal(&[KeyScope::Inference]),
+        ];
+        for principal in callers {
+            let ctx = inference_ctx(principal, McpMode::Off);
+            let response = harness
+                .service()
+                .chat(ctx, request.clone())
+                .await
+                .expect("chat");
+            events(response.stream).await;
+        }
+        let reservations = harness.quota.reservations();
+        let reserved = reservations[0].estimated_input_tokens;
         // 1000 digits are at least 500 tokens; an image at least 1600.
         assert!(reserved >= 2_100, "{reserved}");
         assert_eq!(reserved, estimate::estimate_chat_request_tokens(&request));
+        // An API key may carry a budget: every byte and the image count in full.
+        let bound = reservations[1].estimated_input_tokens;
+        assert_eq!(bound, estimate::upper_bound_input_tokens(&request));
+        assert!(bound >= 1_000 + 16_384, "{bound}");
     }
 
     #[tokio::test]
@@ -1342,6 +1420,115 @@ mod tests {
             output_limit(&budget, &free, None, None).max_tokens,
             Some(2048)
         );
+        let mut rate = policy();
+        rate.tpm_limit = Some(10_000);
+        let rate = principal_with("u", rate, user.via.clone());
+        let limit = output_limit(&rate, &free, None, None);
+        assert_eq!((limit.max_tokens, limit.reserve_tokens), (Some(2048), 2048));
+    }
+
+    #[tokio::test]
+    async fn token_rate_limits_send_the_reserved_output_cap() {
+        let mut harness = Harness::chat(vec![text_reply("ok")], Vec::new());
+        // A free local model without an output cap.
+        Arc::get_mut(&mut harness.catalog).expect("unique").models[0].max_output_tokens = None;
+        let mut rate = policy();
+        rate.tpm_limit = Some(100_000);
+        let principal = principal_with("u", rate, session_principal("u").via.clone());
+        let response = harness
+            .service()
+            .chat(inference_ctx(principal, McpMode::Off), user_request("hi"))
+            .await
+            .expect("chat");
+        events(response.stream).await;
+        let sent = harness.catalog.requests()[0].0.max_tokens;
+        let reserved = harness.quota.reservations()[0].max_output_tokens;
+        assert_eq!(sent, Some(DEFAULT_OUTPUT_TOKENS));
+        assert_eq!(sent.map(u64::from), Some(reserved));
+    }
+
+    #[tokio::test]
+    async fn dense_prompts_never_settle_above_the_reservation() {
+        use crate::error::{QuotaPeriod, QuotaScope};
+        use crate::quota::budget::{QuotaService, testing as quota};
+        use crate::quota::pricing;
+
+        let db = crate::db::Db::in_memory_for_tests().await.expect("db");
+        quota::add_user(&db, "u1").await;
+        let model = quota::add_model(&db, "m", quota::ONE_USD_PER_MTOK).await;
+        // One token per byte, punctuation, and a large image.
+        let mut request = user_request(&"a.b,c;".repeat(200));
+        request.model = "m".into();
+        request.max_tokens = Some(100);
+        request.messages[0].content.push(ContentPart::Image {
+            source: crate::llm::ImageSource::Base64 {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            },
+            detail: Some("high".into()),
+        });
+        let bound = estimate::upper_bound_input_tokens(&request);
+        let reserved = pricing::reservation_nusd(bound, 100, &model.pricing);
+        let estimated = estimate::estimate_chat_request_tokens(&request);
+        assert!(pricing::reservation_nusd(estimated, 100, &model.pricing) < reserved - 1);
+        // The upstream bills the worst case: every prompt byte, the largest
+        // image allowance and the whole output cap.
+        let worst = StreamFrame::events(vec![
+            ChatEvent::Usage(Usage {
+                input_tokens: bound - 2,
+                cache_read_input_tokens: 1,
+                cache_creation_input_tokens: 1,
+                output_tokens: 100,
+                ..Usage::default()
+            }),
+            ChatEvent::Finish {
+                reason: FinishReason::Stop,
+            },
+        ]);
+        let catalog = Arc::new(ScriptedCatalog::new(vec![model.clone()], vec![vec![worst]]));
+        let clock = Arc::new(crate::clock::FixedClock::new(quota::T0));
+        let config = crate::config::QuotaConfig::default();
+        let quota_service = Arc::new(QuotaService::new(db.clone(), clock.clone(), &config));
+        let service = InferenceService::new(
+            Arc::new(Config::default()),
+            clock,
+            catalog.clone(),
+            quota_service.clone(),
+            Arc::new(RecordingTools::default()),
+        );
+
+        // A budget one nano-USD short of the bound refuses before dispatch.
+        let short = quota::principal("u1", None, Some(reserved - 1));
+        let err = service
+            .chat(inference_ctx(short, McpMode::Off), request.clone())
+            .await
+            .expect_err("over budget");
+        assert!(matches!(err, AppError::QuotaExceeded { .. }), "{err:?}");
+        assert!(catalog.requests().is_empty());
+
+        let exact = quota::principal("u1", None, Some(reserved));
+        let response = service
+            .chat(inference_ctx(exact, McpMode::Off), request)
+            .await
+            .expect("the bound fits the budget");
+        events(response.stream).await;
+        let (booked, cost): (i64, i64) = sqlx::query_as(
+            "SELECT reserved_nusd, cost_nusd FROM usage_events WHERE status = 'completed'",
+        )
+        .fetch_one(&db.read)
+        .await
+        .expect("event");
+        assert_eq!(booked, reserved);
+        assert!(cost <= booked, "{cost} > {booked}");
+        let day = quota::window(&db, QuotaScope::User, "u1", QuotaPeriod::Day, quota::T0)
+            .await
+            .expect("day");
+        assert!(
+            day.spent_nusd <= reserved,
+            "{} > {reserved}",
+            day.spent_nusd
+        );
+        assert_eq!(day.reserved_nusd, 0);
     }
 
     #[test]
@@ -1488,7 +1675,7 @@ mod tests {
         drop(stream);
         service.wait_settlements().await;
 
-        // 800 delivered bytes estimate 200 output tokens; the input is reported.
+        // The reported token plus 200 for 800 later bytes; the input is reported.
         let (status, cost, input, estimated) = quota::event_status(&db, &id).await;
         assert_eq!(
             (status.as_str(), input, estimated),
@@ -1500,12 +1687,90 @@ mod tests {
                 .fetch_one(&db.read)
                 .await
                 .expect("event");
-        assert_eq!(output, (200, Some("upstream-m".to_owned())));
-        assert_eq!(cost, 1_100_000);
+        assert_eq!(output, (201, Some("upstream-m".to_owned())));
+        assert_eq!(cost, 1_101_000);
         let day = quota::window(&db, QuotaScope::User, "u1", QuotaPeriod::Day, quota::T0)
             .await
             .expect("day");
-        assert_eq!((day.spent_nusd, day.reserved_nusd), (1_100_000, 0));
+        assert_eq!((day.spent_nusd, day.reserved_nusd), (1_101_000, 0));
+    }
+
+    /// Keeps the last progress a meter recorded.
+    struct ProgressGuard {
+        id: crate::ids::UsageEventId,
+        last: Arc<std::sync::Mutex<Option<(Usage, bool)>>>,
+    }
+
+    #[async_trait]
+    impl UsageGuard for ProgressGuard {
+        fn usage_event_id(&self) -> &crate::ids::UsageEventId {
+            &self.id
+        }
+
+        fn reserved_nusd(&self) -> i64 {
+            0
+        }
+
+        fn record_progress(&self, usage: Usage, estimated: bool, _: Option<RouteTarget>) {
+            *self.last.lock().expect("lock") = Some((usage, estimated));
+        }
+
+        async fn settle(
+            self: Box<Self>,
+            _: UsageOutcome,
+        ) -> Result<crate::state::SettledUsage, AppError> {
+            Err(AppError::internal("not settled in this test"))
+        }
+    }
+
+    #[test]
+    fn cancel_progress_bills_redacted_reasoning_and_keeps_reported_usage() {
+        let last = Arc::new(std::sync::Mutex::new(None));
+        let guard = ProgressGuard {
+            id: crate::ids::UsageEventId::new_v7(),
+            last: last.clone(),
+        };
+        let mut meter = Meter::new(Box::new(guard), None, 7, Instant::now());
+        let progress = || last.lock().expect("lock").expect("progress");
+        let observe =
+            |meter: &mut Meter, event: ChatEvent| meter.observe(&StreamFrame::event(event));
+
+        observe(
+            &mut meter,
+            ChatEvent::RedactedReasoning {
+                data: "z".repeat(400),
+            },
+        );
+        let (usage, estimated) = progress();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens, estimated),
+            (7, 100, true)
+        );
+
+        observe(
+            &mut meter,
+            ChatEvent::TextDelta {
+                text: "x".repeat(800),
+            },
+        );
+        // The final report counts fewer tokens than the bytes suggest; it wins.
+        let reported = Usage {
+            input_tokens: 900,
+            output_tokens: 50,
+            ..Usage::default()
+        };
+        observe(&mut meter, ChatEvent::Usage(reported));
+        assert_eq!(progress(), (reported, false));
+
+        // Output after a report adds to the reported count.
+        observe(
+            &mut meter,
+            ChatEvent::TextDelta {
+                text: "y".repeat(40),
+            },
+        );
+        let (usage, estimated) = progress();
+        assert_eq!((usage.output_tokens, estimated), (60, true));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1515,8 +1780,8 @@ mod tests {
         let db = crate::db::Db::in_memory_for_tests().await.expect("db");
         quota::add_user(&db, "u1").await;
         quota::add_key(&db, "k1", "u1", None).await;
-        // Each request reserves its prompt estimate plus the model's 2048 output tokens.
-        let per_request = estimate_input_tokens(&user_request("hello")) + 2048;
+        // Each request reserves its prompt bound plus the model's 2048 output tokens.
+        let per_request = estimate::upper_bound_input_tokens(&user_request("hello")) + 2048;
         sqlx::query("UPDATE api_keys SET tpm_limit = ? WHERE id = 'k1'")
             .bind(i64::try_from(3 * per_request).expect("limit"))
             .execute(&db.write)

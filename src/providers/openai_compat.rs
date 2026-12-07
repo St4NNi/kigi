@@ -42,6 +42,24 @@ const AZURE_API_VERSION: &str = "2024-10-21";
 /// Backend `extra_params` entry that lets a local backend fetch image URLs.
 const ALLOW_REMOTE_IMAGES: &str = "allow_remote_image_urls";
 
+/// Local backends must not fetch caller URLs, unless the admin allows it.
+fn inline_images_only(backend: &BackendSnapshot) -> bool {
+    backend.is_local
+        && !backend
+            .extra_params
+            .iter()
+            .any(|p| p == ALLOW_REMOTE_IMAGES)
+}
+
+fn inline(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+}
+
+fn remote_images() -> ProviderError {
+    ProviderError::InvalidRequest("this backend accepts only inline base64 images".into())
+}
+
 /// A local backend would fetch caller-supplied image URLs from inside the
 /// trusted network, so it takes inline images only unless the admin allows
 /// URLs with [`ALLOW_REMOTE_IMAGES`].
@@ -49,25 +67,46 @@ pub(super) fn check_image_urls(
     backend: &BackendSnapshot,
     request: &ChatRequest,
 ) -> Result<(), ProviderError> {
-    if !backend.is_local
-        || backend
-            .extra_params
-            .iter()
-            .any(|p| p == ALLOW_REMOTE_IMAGES)
-    {
+    if !inline_images_only(backend) {
         return Ok(());
     }
-    let inline = |url: &str| {
-        url.get(..5)
-            .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
-    };
     let remote = request.messages.iter().flat_map(|m| &m.content).any(|part| {
         matches!(part, ContentPart::Image { source: ImageSource::Url { url }, .. } if !inline(url))
     });
     if remote {
-        return Err(ProviderError::InvalidRequest(
-            "this backend accepts only inline base64 images".into(),
-        ));
+        return Err(remote_images());
+    }
+    Ok(())
+}
+
+/// An OpenAI `image_url` or an Anthropic `{"type": "url"}` source, at any
+/// depth, that is not a `data:` URL.
+fn has_remote_url(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(has_remote_url),
+        Value::Object(map) => {
+            let url =
+                |value: Option<&Value>| value.and_then(Value::as_str).is_some_and(|u| !inline(u));
+            let image_url = match map.get("image_url") {
+                Some(Value::Object(image)) => url(image.get("url")),
+                other => url(other),
+            };
+            let source =
+                map.get("type").and_then(Value::as_str) == Some("url") && url(map.get("url"));
+            image_url || source || map.values().any(has_remote_url)
+        }
+        _ => false,
+    }
+}
+
+/// [`check_image_urls`] on the final request body, which in passthrough also
+/// holds blocks without an IR form (for example server tool results).
+pub(super) fn check_body_image_urls(
+    backend: &BackendSnapshot,
+    body: &Value,
+) -> Result<(), ProviderError> {
+    if inline_images_only(backend) && has_remote_url(body) {
+        return Err(remote_images());
     }
     Ok(())
 }
@@ -499,6 +538,7 @@ impl LlmProvider for OpenAiCompat {
             }
             _ => codec::encode_chat_request(&call.request, &call.upstream_model, &options),
         };
+        check_body_image_urls(&self.backend, &body)?;
         let fields = self.preset.flags.reasoning_fields;
         let id = format!("chatcmpl-{}", call.request_id);
         let decoder = StreamDecoder::new(fields, id, call.upstream_model);
@@ -969,6 +1009,25 @@ pub(crate) mod tests {
             let stream = llm.chat(chat_call(request, "local", false)).await;
             assert!(stream.is_ok(), "inline, allowed and cloud requests pass");
         }
+    }
+
+    #[test]
+    fn body_scan_finds_nested_remote_images() {
+        for body in [
+            json!({"messages": [{"content": [{"type": "image_url", "image_url": {"url": "https://x.invalid/a.png"}}]}]}),
+            json!({"a": [{"b": {"image_url": "http://x.invalid/b.png"}}]}),
+            json!({"content": [{"type": "tool_result", "content": [
+                {"type": "image", "source": {"type": "url", "url": "http://10.0.0.1/c"}}
+            ]}]}),
+        ] {
+            assert!(has_remote_url(&body), "{body}");
+        }
+        let inline = json!({
+            "image_url": {"url": "data:image/png;base64,AA=="},
+            "source": {"type": "url", "url": "DATA:image/png;base64,AA=="},
+            "text": "see https://example.com",
+        });
+        assert!(!has_remote_url(&inline));
     }
 
     #[tokio::test]

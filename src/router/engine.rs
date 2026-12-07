@@ -242,6 +242,20 @@ impl ModelCatalog for RouterCatalog {
         })
     }
 
+    async fn open_chat_local_only(
+        &self,
+        model: &CatalogModel,
+        request: ChatRequest,
+        ctx: &CallContext,
+    ) -> Result<RoutedStream, AppError> {
+        // `route_call` keeps a model shown as local on local backends.
+        let local = CatalogModel {
+            is_local: true,
+            ..model.clone()
+        };
+        self.open_chat(&local, request, ctx).await
+    }
+
     async fn open_complete(
         &self,
         model: &CatalogModel,
@@ -448,6 +462,39 @@ mod tests {
             .await
             .expect("cloud");
         assert_eq!(routed.target.backend_id, cloud.id);
+    }
+
+    #[tokio::test]
+    async fn local_only_calls_skip_cloud_routes() {
+        let (h, mixed, local, _) = two_tier().await;
+        let routed = h
+            .router
+            .open_chat_local_only(&mixed, ChatRequest::default(), &ctx(false))
+            .await
+            .expect("local");
+        assert_eq!(routed.target.backend_id, local.id);
+        drop(routed);
+
+        h.builder.behavior("local").fail_next(http(503));
+        h.router
+            .open_chat_local_only(&mixed, ChatRequest::default(), &ctx(false))
+            .await
+            .expect_err("no cloud fallback on retry");
+        assert_eq!(h.builder.behavior("local").calls(), 2);
+
+        let mut off = local.clone();
+        off.enabled = false;
+        backends::update(&h.db, &off, T0_PLUS)
+            .await
+            .expect("disable");
+        h.reload().await;
+        let err = h
+            .router
+            .open_chat_local_only(&mixed, ChatRequest::default(), &ctx(false))
+            .await
+            .expect_err("no cloud route on first selection");
+        assert_eq!(err.code(), "no_available_backend");
+        assert_eq!(h.builder.behavior("cloud").calls(), 0);
     }
 
     #[tokio::test]

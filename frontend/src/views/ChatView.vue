@@ -1,15 +1,23 @@
 <script setup lang="ts">
-import { LoaderCircle, PanelLeft, Send, SlidersHorizontal, Square, TreePine } from 'lucide-vue-next'
+import { LoaderCircle, Lock, PanelLeft, Send, SlidersHorizontal, Square, TreePine } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { api, errorMessage, seg } from '../api/client'
 import { streamChat } from '../api/sse'
-import type { CatalogModel, Conversation, ChatMessage, SendMessageRequest, ToolDescriptor } from '../api/types'
+import type {
+  CatalogModel,
+  Conversation,
+  ConversationDetail,
+  ChatMessage,
+  SendMessageRequest,
+  ToolDescriptor,
+} from '../api/types'
 import ChatMessageView from '../components/chat/ChatMessage.vue'
 import ChatSettings from '../components/chat/ChatSettings.vue'
 import ConversationList from '../components/chat/ConversationList.vue'
 import ModelPicker from '../components/chat/ModelPicker.vue'
+import Badge from '../components/ui/Badge.vue'
 import { type UiMessage, applyEvent, fromStored, newMessage } from '../lib/chat'
 import { useAuthStore } from '../stores/auth'
 import { useConfirmStore } from '../stores/confirm'
@@ -48,6 +56,7 @@ const scroller = ref<HTMLElement | null>(null)
 const composer = ref<HTMLTextAreaElement | null>(null)
 
 const chatModels = computed(() => models.value.filter((model) => model.kind === 'chat'))
+const localModel = computed(() => chatModels.value.find((model) => model.name === modelName.value)?.is_local ?? false)
 const mcpAllowed = computed(() => auth.policy?.mcp_enabled ?? false)
 const activeId = computed(() => (typeof route.params.id === 'string' && route.params.id ? route.params.id : null))
 
@@ -121,11 +130,15 @@ async function openConversation(id: string | null): Promise<void> {
   }
   opening.value = true
   try {
-    const result = await api.get<{ conversation: Conversation; messages: ChatMessage[] }>(
-      `/api/portal/conversations/${seg(id)}`,
-    )
+    const path = `/api/portal/conversations/${seg(id)}`
+    let result = await api.get<ConversationDetail>(path, { limit: 200 })
+    let stored: ChatMessage[] = result.messages
+    while (result.has_more && result.next_before_seq !== null) {
+      result = await api.get<ConversationDetail>(path, { limit: 200, before_seq: result.next_before_seq })
+      stored = [...result.messages, ...stored]
+    }
     current.value = result.conversation
-    messages.value = fromStored(result.messages)
+    messages.value = fromStored(stored)
     modelName.value = result.conversation.model_name
     systemPrompt.value = result.conversation.system_prompt ?? ''
     mcpEnabled.value = result.conversation.mcp_enabled && mcpAllowed.value
@@ -211,6 +224,7 @@ async function send(): Promise<void> {
         title: content.split('\n')[0]!.slice(0, 60),
         system_prompt: systemPrompt.value.trim() || null,
         mcp_enabled: mcpEnabled.value,
+        local_only: localModel.value,
       })
       conversation = result.conversation
       current.value = conversation
@@ -226,7 +240,12 @@ async function send(): Promise<void> {
   resize()
   messages.value.push(newMessage('user', content))
   await scrollToEnd(true)
-  const body: SendMessageRequest = { content, model_name: modelName.value, mcp_enabled: mcpEnabled.value }
+  const body: SendMessageRequest = {
+    content,
+    model_name: modelName.value,
+    mcp_enabled: mcpEnabled.value,
+    local_only: localModel.value,
+  }
   if (temperature.value !== null) body.temperature = temperature.value
   if (maxTokens.value) body.max_tokens = maxTokens.value
   if (effort.value) body.reasoning_effort = effort.value
@@ -311,6 +330,10 @@ onBeforeUnmount(stop)
         </button>
         <ModelPicker v-model="modelName" :models="chatModels" />
         <p class="hidden min-w-0 flex-1 truncate text-[13px] text-muted sm:block">{{ current?.title }}</p>
+        <Badge v-if="current?.local_only" tone="accent" title="Every turn uses local backends only">
+          <Lock :size="11" />
+          Local only
+        </Badge>
         <button
           type="button"
           class="btn btn-ghost btn-icon ml-auto"

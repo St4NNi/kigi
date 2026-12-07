@@ -14,7 +14,9 @@ use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
 use url::Url;
 
-use super::openai_compat::{check_image_urls, frame_error, guard_body, redact_errors};
+use super::openai_compat::{
+    check_body_image_urls, check_image_urls, frame_error, guard_body, redact_errors,
+};
 use super::{BackendSnapshot, CallLimits, ChatCall, LlmProvider, ProviderConfig, ProviderKind};
 use crate::dialect::anthropic::{
     self, DEFAULT_API_VERSION, EncodeOptions, StreamDecoder, short_message, upstream_error,
@@ -177,12 +179,14 @@ impl AnthropicProvider {
             api_version: self.api_version(),
             extra_params: &self.backend.extra_params,
         };
-        match &call.request.origin {
+        let (body, passthrough) = match &call.request.origin {
             Some(origin) if call.passthrough && origin.dialect == Dialect::Anthropic => {
-                Ok((anthropic::encode_passthrough(&origin.body, &options)?, true))
+                (anthropic::encode_passthrough(&origin.body, &options)?, true)
             }
-            _ => Ok((anthropic::encode_request(&call.request, &options)?, false)),
-        }
+            _ => (anthropic::encode_request(&call.request, &options)?, false),
+        };
+        check_body_image_urls(&self.backend, &body)?;
+        Ok((body, passthrough))
     }
 
     /// Sends `request`, waiting at most `wait` for the response headers. An
@@ -430,8 +434,8 @@ impl LlmProvider for AnthropicProvider {
             .ok_or_else(|| ProviderError::Decode("count_tokens response lacks input_tokens".into()))
     }
 
-    /// Pages through `/v1/models` within one deadline, stopping at the page
-    /// and model caps or when a cursor repeats.
+    /// Pages through `/v1/models` within one deadline. Reaching the page or
+    /// model cap, or a repeated cursor, fails: the list would be incomplete.
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let deadline = Instant::now() + MODELS_DEADLINE.min(self.backend.timeouts.total);
         let mut models = Vec::new();
@@ -457,27 +461,29 @@ impl LlmProvider for AnthropicProvider {
             };
             let data = page.get("data").and_then(Value::as_array);
             models.extend(data.into_iter().flatten().filter_map(discovered));
-            if models.len() >= MAX_MODELS {
-                models.truncate(MAX_MODELS);
-                tracing::warn!(backend = %self.backend.name, "model discovery stopped at the model cap");
-                return Ok(models);
-            }
             let last = page
                 .get("last_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let has_more = page.get("has_more").and_then(Value::as_bool) == Some(true);
+            if models.len() > MAX_MODELS || (models.len() == MAX_MODELS && has_more) {
+                return Err(ProviderError::TooLarge(format!(
+                    "model discovery incomplete: more than {MAX_MODELS} models"
+                )));
+            }
             match last {
                 Some(last) if has_more && cursors.insert(last.clone()) => after = Some(last),
                 Some(_) if has_more => {
-                    tracing::warn!(backend = %self.backend.name, "model discovery cursor repeated");
-                    return Ok(models);
+                    return Err(ProviderError::Decode(
+                        "model discovery incomplete: the page cursor repeated".into(),
+                    ));
                 }
                 _ => return Ok(models),
             }
         }
-        tracing::warn!(backend = %self.backend.name, "model discovery stopped at the page cap");
-        Ok(models)
+        Err(ProviderError::TooLarge(format!(
+            "model discovery incomplete: more than {MAX_MODEL_PAGES} pages"
+        )))
     }
 
     async fn health(&self) -> Result<(), ProviderError> {
@@ -912,7 +918,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_discovery_stops_at_cycles_and_caps() {
+    async fn model_discovery_fails_at_cycles_and_caps() {
         let server = MockServer::start().await;
         let page = |id: &str, last: &str| {
             ResponseTemplate::new(200).set_body_json(json!({
@@ -934,17 +940,16 @@ mod tests {
             .respond_with(page("m1", "a"))
             .mount(&server)
             .await;
-        let models = provider(backend(&server.uri()))
+        let err = provider(backend(&server.uri()))
             .list_models()
             .await
-            .expect("models");
-        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["m1", "m2", "m3"]);
+            .expect_err("a repeated cursor leaves the list incomplete");
+        assert!(matches!(err, ProviderError::Decode(_)), "{err:?}");
         let requests = server.received_requests().await.expect("recording");
         assert_eq!(requests.len(), 3);
 
         // An upstream with endless fresh cursors hits the page or model cap.
-        for (per_page, pages, models) in [(1, MAX_MODEL_PAGES, MAX_MODEL_PAGES), (100, 5, 500)] {
+        for (per_page, pages) in [(1, MAX_MODEL_PAGES), (100, 5)] {
             let endless = MockServer::start().await;
             let responder = move |request: &wiremock::Request| {
                 let after = request
@@ -963,11 +968,11 @@ mod tests {
                 .respond_with(responder)
                 .mount(&endless)
                 .await;
-            let found = provider(backend(&endless.uri()))
+            let err = provider(backend(&endless.uri()))
                 .list_models()
                 .await
-                .expect("models");
-            assert_eq!(found.len(), models);
+                .expect_err("a capped list is incomplete");
+            assert!(matches!(err, ProviderError::TooLarge(_)), "{err:?}");
             let requests = endless.received_requests().await.expect("recording");
             assert_eq!(requests.len(), pages);
         }
@@ -1012,6 +1017,54 @@ mod tests {
         local.extra_params = vec!["allow_remote_image_urls".into()];
         let stream = provider(local).chat(call(request, false)).await;
         assert!(stream.is_ok(), "allowed by the admin");
+    }
+
+    #[tokio::test]
+    async fn local_passthrough_rejects_nested_remote_image_urls() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(sse(FIXTURE))
+            .mount(&server)
+            .await;
+        // The image hides in a server tool result, which has no IR form.
+        let body = json!({
+            "model": "alias", "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "look"},
+                {"role": "assistant", "content": [{
+                    "type": "web_fetch_tool_result", "tool_use_id": "s1",
+                    "content": {"type": "web_fetch_result", "content": {
+                        "type": "image",
+                        "source": {"type": "url", "url": "http://10.0.0.5/admin.png"}
+                    }}
+                }]},
+                {"role": "user", "content": "and now?"}
+            ]
+        });
+        let mut request = simple_request();
+        request.origin = Some(OriginBody {
+            dialect: Dialect::Anthropic,
+            body,
+        });
+        let mut local = backend(&server.uri());
+        local.is_local = true;
+        for passthrough in [true, false] {
+            let err = provider(local.clone())
+                .chat(call(request.clone(), passthrough))
+                .await
+                .err();
+            if passthrough {
+                assert!(
+                    matches!(err, Some(ProviderError::InvalidRequest(_))),
+                    "{err:?}"
+                );
+            } else {
+                assert!(err.is_none(), "the IR encoding carries no URL: {err:?}");
+            }
+        }
+        let sent = server.received_requests().await.expect("recording");
+        assert_eq!(sent.len(), 1, "only the IR request went out");
+        assert!(!String::from_utf8_lossy(&sent[0].body).contains("10.0.0.5"));
     }
 
     #[tokio::test]

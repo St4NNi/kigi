@@ -55,6 +55,8 @@ pub struct Conversation {
     pub model_name: String,
     pub system_prompt: Option<String>,
     pub mcp_enabled: bool,
+    /// Every turn uses local backends only; set at creation.
+    pub local_only: bool,
     pub archived: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -66,6 +68,7 @@ pub struct NewConversation {
     pub title: String,
     pub system_prompt: Option<String>,
     pub mcp_enabled: bool,
+    pub local_only: bool,
 }
 
 /// Fields to change; `None` keeps the current value.
@@ -178,6 +181,7 @@ struct ConversationRow {
     model_name: String,
     system_prompt: Option<String>,
     mcp_enabled: i64,
+    local_only: i64,
     archived: i64,
     created_at: i64,
     updated_at: i64,
@@ -192,6 +196,7 @@ impl From<ConversationRow> for Conversation {
             model_name: row.model_name,
             system_prompt: row.system_prompt,
             mcp_enabled: int_to_bool(row.mcp_enabled),
+            local_only: int_to_bool(row.local_only),
             archived: int_to_bool(row.archived),
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -258,7 +263,7 @@ impl TryFrom<MessageRow> for StoredMessage {
 }
 
 const CONVERSATION_COLUMNS: &str = "SELECT id, user_id, title, model_name, system_prompt, \
-     mcp_enabled, archived, created_at, updated_at FROM conversations";
+     mcp_enabled, local_only, archived, created_at, updated_at FROM conversations";
 
 fn not_found() -> AppError {
     AppError::not_found("conversation")
@@ -312,13 +317,15 @@ impl ConversationRepo {
             model_name: new.model_name,
             system_prompt: new.system_prompt,
             mcp_enabled: new.mcp_enabled,
+            local_only: new.local_only,
             archived: false,
             created_at: now,
             updated_at: now,
         };
         sqlx::query(
             "INSERT INTO conversations (id, user_id, title, model_name, system_prompt, \
-             mcp_enabled, archived, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
+             mcp_enabled, local_only, archived, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
         )
         .bind(conversation.id.as_str())
         .bind(user.as_str())
@@ -326,6 +333,7 @@ impl ConversationRepo {
         .bind(&conversation.model_name)
         .bind(&conversation.system_prompt)
         .bind(bool_to_int(conversation.mcp_enabled))
+        .bind(bool_to_int(conversation.local_only))
         .bind(now)
         .bind(now)
         .execute(&self.db.write)
@@ -420,25 +428,39 @@ const MESSAGE_COLUMNS: &str = "SELECT m.id, m.conversation_id, m.seq, m.role, m.
 
 /// Statuses of messages that go into model prompts.
 const PROMPT_STATUSES: &str = "m.status IN ('complete', 'denied')";
+/// Content and tool call bytes of the running turn (from its user message
+/// on) that one model call may take.
+pub const MAX_TURN_BYTES: usize = 512 * 1024;
 
 /// Message storage. Ownership is checked through the parent conversation.
 impl ConversationRepo {
-    /// All messages of a conversation in `seq` order.
-    pub async fn messages(
+    /// Up to `limit` messages before `seq` `before` (the newest without it),
+    /// in `seq` order, and whether older messages exist.
+    pub async fn messages_page(
         &self,
         user: &UserId,
         conversation: &ConversationId,
-    ) -> Result<Vec<StoredMessage>, AppError> {
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<StoredMessage>, bool), AppError> {
         self.get(user, conversation).await?;
         let sql = format!(
-            "{MESSAGE_COLUMNS} WHERE m.conversation_id = ? AND c.user_id = ? ORDER BY m.seq"
+            "{MESSAGE_COLUMNS} WHERE m.conversation_id = ? AND c.user_id = ? AND m.seq < ? \
+             ORDER BY m.seq DESC LIMIT ?"
         );
-        let rows: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut rows: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(conversation.as_str())
             .bind(user.as_str())
+            .bind(before.unwrap_or(i64::MAX))
+            .bind(limit.saturating_add(1))
             .fetch_all(&self.db.read)
             .await?;
-        rows.into_iter().map(StoredMessage::try_from).collect()
+        let more = i64::try_from(rows.len()).unwrap_or(i64::MAX) > limit;
+        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        rows.reverse();
+        let messages: Result<Vec<_>, _> = rows.into_iter().map(StoredMessage::try_from).collect();
+        Ok((messages?, more))
     }
 
     /// Assistant messages waiting for a tool approval, in `seq` order.
@@ -461,7 +483,8 @@ impl ConversationRepo {
 
     /// The newest prompt messages in `seq` order: at most `max_messages`,
     /// and older messages only while content and tool calls fit `max_bytes`.
-    /// The running turn (from the newest user message on) is always kept. The
+    /// The running turn (from the newest user message on) is always kept, and
+    /// fails with `BadRequest` when it alone exceeds [`MAX_TURN_BYTES`]. The
     /// result starts at a user message when one is in range, so no tool
     /// result loses its call.
     pub async fn load_recent_messages_for_prompt(
@@ -492,6 +515,11 @@ impl ConversationRepo {
         let mut in_turn = true;
         for (_, role, size) in &newest {
             bytes = bytes.saturating_add(usize::try_from(*size).unwrap_or(usize::MAX));
+            if in_turn && bytes > MAX_TURN_BYTES {
+                return Err(AppError::bad_request(
+                    "current turn exceeds maximum prompt size",
+                ));
+            }
             if !in_turn && bytes > max_bytes {
                 break;
             }
@@ -702,6 +730,7 @@ mod tests {
             title: String::new(),
             system_prompt: Some("be brief".into()),
             mcp_enabled: true,
+            local_only: false,
         }
     }
 
@@ -724,7 +753,7 @@ mod tests {
             assert_eq!(result.expect_err("foreign").status_code(), 404);
         };
         not_found(repo.get(&bob, &chat.id).await.map(drop));
-        not_found(repo.messages(&bob, &chat.id).await.map(drop));
+        not_found(repo.messages_page(&bob, &chat.id, None, 10).await.map(drop));
         not_found(repo.message(&bob, &chat.id, &message.id).await.map(drop));
         not_found(
             repo.tool_call_pins(&bob, &chat.id, &message.id)
@@ -784,9 +813,10 @@ mod tests {
         );
         not_found(repo.delete(&bob, &chat.id).await);
         assert_eq!(
-            repo.messages(&alice, &chat.id)
+            repo.messages_page(&alice, &chat.id, None, 10)
                 .await
                 .expect("messages")
+                .0
                 .len(),
             1
         );
@@ -844,9 +874,22 @@ mod tests {
         .await
         .expect("tool");
 
-        let messages = repo.messages(&alice, &chat.id).await.expect("messages");
+        let (messages, more) = repo
+            .messages_page(&alice, &chat.id, None, 10)
+            .await
+            .expect("messages");
         let seqs: Vec<i64> = messages.iter().map(|m| m.seq).collect();
-        assert_eq!(seqs, [1, 2, 3]);
+        assert_eq!((seqs.as_slice(), more), ([1, 2, 3].as_slice(), false));
+        let (older, more) = repo
+            .messages_page(&alice, &chat.id, Some(3), 1)
+            .await
+            .expect("older page");
+        assert_eq!((older[0].seq, more), (2, true));
+        let (oldest, more) = repo
+            .messages_page(&alice, &chat.id, Some(2), 5)
+            .await
+            .expect("oldest page");
+        assert_eq!((oldest.len(), oldest[0].seq, more), (1, 1, false));
         assert_eq!(messages[1].content, content);
         assert_eq!(messages[1].tool_calls, calls);
         assert_eq!(messages[1].status, MessageStatus::PendingApproval);
@@ -1007,5 +1050,57 @@ mod tests {
             ["current question"],
             "the running turn is always kept"
         );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_running_turn_is_refused() {
+        let repo = repo().await;
+        let alice = UserId::from("alice");
+        let chat = repo
+            .create(&alice, new_conversation(), T0)
+            .await
+            .expect("create");
+        let append = async |message: NewMessage| {
+            repo.append(&alice, &chat.id, message, T0)
+                .await
+                .expect("append")
+        };
+        append(NewMessage::user("fetch the page")).await;
+        let call = append(NewMessage::assistant("m")).await;
+        let update = MessageUpdate {
+            content: Vec::new(),
+            tool_calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "srv__fetch".into(),
+                arguments: "{}".into(),
+            }],
+            status: MessageStatus::Complete,
+            input_tokens: None,
+            output_tokens: None,
+            error: None,
+            tool_call_pins: BTreeMap::new(),
+        };
+        repo.finish_message(&alice, &chat.id, &call.id, update)
+            .await
+            .expect("finish");
+        let page = "x".repeat(MAX_TURN_BYTES);
+        append(NewMessage::tool_result("c1", &page, false)).await;
+        let err = repo
+            .load_recent_messages_for_prompt(&alice, &chat.id, 100, usize::MAX)
+            .await
+            .expect_err("too large");
+        assert_eq!(err.status_code(), 400);
+
+        // The next turn leaves the oversized one to the history budget.
+        append(NewMessage::user("summarize instead")).await;
+        let history = repo
+            .load_recent_messages_for_prompt(&alice, &chat.id, 100, 1_000)
+            .await
+            .expect("history");
+        let texts: Vec<String> = history
+            .iter()
+            .map(|m| m.to_message().text_content())
+            .collect();
+        assert_eq!(texts, ["summarize instead"]);
     }
 }

@@ -51,10 +51,15 @@ fn worst_input_price(tier: &PriceTier) -> i64 {
         .max(tier.cache_write_micro_usd_per_mtok)
 }
 
+/// Settlement rounds input, cache read and cache write up separately, which
+/// adds at most two nano-USD over one rounded prompt charge.
+const PROMPT_ROUNDING_NUSD: i128 = 2;
+
 /// Worst-case cost to reserve before a request runs: every estimated prompt
 /// token at the highest prompt price, plus the full output cap at the highest
 /// output price, of every tier a prompt of up to twice the estimate reaches.
 /// A prompt that crosses into a long-context tier is then never under-reserved.
+/// With an upper bound of the prompt tokens, settlement never exceeds it.
 pub fn reservation_nusd(
     estimated_input_tokens: u64,
     max_output_tokens: u64,
@@ -72,8 +77,10 @@ pub fn reservation_nusd(
     let Some((input, output)) = rates else {
         return 0;
     };
+    let rounding = if input > 0 { PROMPT_ROUNDING_NUSD } else { 0 };
     let total = component_nusd(estimated_input_tokens, input)
-        .saturating_add(component_nusd(max_output_tokens, output));
+        .saturating_add(component_nusd(max_output_tokens, output))
+        .saturating_add(rounding);
     clamp_nusd(total)
 }
 
@@ -153,7 +160,7 @@ mod tests {
         // Cache writes cost more than plain input in this tier.
         assert_eq!(
             reservation_nusd(1_000, 2_000, &tiered()),
-            1_000 * 3_750 + 2_000 * 15_000
+            1_000 * 3_750 + 2_000 * 15_000 + 2
         );
         assert_eq!(reservation_nusd(1_000, 2_000, &ModelPricing::free()), 0);
         let actual = usage_cost_nusd(
@@ -168,10 +175,30 @@ mod tests {
     }
 
     #[test]
+    fn reservation_covers_per_component_rounding() {
+        let cheap = ModelPricing {
+            tiers: vec![PriceTier {
+                input_micro_usd_per_mtok: 1,
+                cache_read_micro_usd_per_mtok: 1,
+                cache_write_micro_usd_per_mtok: 1,
+                ..PriceTier::default()
+            }],
+        };
+        let usage = Usage {
+            input_tokens: 1,
+            cache_read_input_tokens: 1,
+            cache_creation_input_tokens: 1,
+            ..Usage::default()
+        };
+        assert_eq!(usage_cost_nusd(&usage, &cheap), 3);
+        assert_eq!(reservation_nusd(3, 0, &cheap), 3);
+    }
+
+    #[test]
     fn reservation_covers_a_long_context_tier_within_reach() {
         // The estimate sits below the 200k tier; the actual prompt crosses it.
         let reserved = reservation_nusd(190_000, 1_000, &tiered());
-        assert_eq!(reserved, 190_000 * 7_500 + 1_000 * 22_500);
+        assert_eq!(reserved, 190_000 * 7_500 + 1_000 * 22_500 + 2);
         let actual = usage_cost_nusd(
             &Usage {
                 input_tokens: 190_000,
@@ -183,6 +210,6 @@ mod tests {
         );
         assert!(actual <= reserved, "{actual} > {reserved}");
         // Small prompts cannot reach the long-context tier.
-        assert_eq!(reservation_nusd(50_000, 0, &tiered()), 50_000 * 3_750);
+        assert_eq!(reservation_nusd(50_000, 0, &tiered()), 50_000 * 3_750 + 2);
     }
 }

@@ -332,30 +332,13 @@ async fn update(
     if before != (record.base_url.clone(), record.network_scope) {
         check_url(&state, &record, &url).await?;
     }
-    let old_secret = record.api_key_secret_id.clone();
-    let mut removed = None;
-    match req.api_key.as_deref() {
-        None => {}
-        Some("") => removed = record.api_key_secret_id.take(),
-        Some(key) => {
-            let value = SecretString::from(key.to_owned());
-            let secrets = state.secrets.as_ref();
-            let stored = backends::store_api_key(secrets, old_secret.as_ref(), value).await?;
-            record.api_key_secret_id = Some(stored);
-        }
-    }
+    let api_key = req
+        .api_key
+        .as_deref()
+        .map(|key| (!key.is_empty()).then(|| SecretString::from(key.to_owned())));
     let now = state.clock.now_unix();
-    if let Err(err) = backends::update(&state.db, &record, now).await {
-        if let (None, Some(created)) = (&old_secret, &record.api_key_secret_id)
-            && let Err(cleanup) = state.secrets.delete(created).await
-        {
-            tracing::warn!(error = %cleanup, "could not remove an unused backend secret");
-        }
-        return Err(err.into());
-    }
-    if let Some(secret_id) = removed {
-        state.secrets.delete(&secret_id).await?;
-    }
+    let secrets = state.secrets.as_ref();
+    backends::update_with_key(&state.db, secrets, &mut record, api_key, now).await?;
     record.updated_at = now;
     let details = json!({ "name": record.name, "api_key_changed": req.api_key.is_some() });
     record_audit(
@@ -696,6 +679,61 @@ mod tests {
         assert_eq!(reply["backend"]["has_api_key"], false);
         let (status, reply) = patch(json!({"base_url": "http://127.0.0.1:9000"})).await;
         assert_eq!(status, StatusCode::OK, "nothing to forward: {reply}");
+    }
+
+    #[tokio::test]
+    async fn failed_key_change_keeps_the_stored_key() {
+        use secrecy::ExposeSecret;
+
+        use crate::state::SecretStore;
+
+        let h = Harness::new().await;
+        let app = app(&h).await;
+        let mut ids = Vec::new();
+        for name in ["gpu", "other"] {
+            let body = json!({"name": name, "preset": "ollama", "api_key": "sk-secret-1"});
+            let (status, reply) =
+                send(&app, "POST", "/api/admin/backends", Some(body), admin()).await;
+            assert_eq!(status, StatusCode::CREATED, "{reply}");
+            ids.push(BackendId::from(
+                reply["backend"]["id"].as_str().expect("id"),
+            ));
+        }
+        let secret = async || {
+            let record = backends::get(&h.db, &ids[0])
+                .await
+                .expect("get")
+                .expect("row");
+            let id = record.api_key_secret_id.expect("secret id");
+            let value = h.secrets.get(&id).await.expect("secret");
+            (id, value.expose_secret().to_owned())
+        };
+        let keys = "SELECT count(*) FROM secrets WHERE purpose = 'backend_api_key'";
+        let (before, _) = secret().await;
+        let uri = format!("/api/admin/backends/{}", ids[0]);
+
+        // The name is taken, so the row update fails after the key was stored.
+        let patch = json!({"name": "other", "api_key": "sk-secret-2"});
+        let (status, reply) = send(&app, "PATCH", &uri, Some(patch), admin()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(secret().await, (before.clone(), "sk-secret-1".to_owned()));
+        assert_eq!(count(&h, keys).await, 2, "the unused new secret is gone");
+
+        let patch = json!({"api_key": "sk-secret-3"});
+        let (status, reply) = send(&app, "PATCH", &uri, Some(patch), admin()).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let (after, value) = secret().await;
+        assert_ne!(after, before, "a new key gets a new secret ID");
+        assert_eq!(value, "sk-secret-3");
+        assert_eq!(
+            h.secrets
+                .get(&before)
+                .await
+                .expect_err("gone")
+                .status_code(),
+            404
+        );
+        assert_eq!(count(&h, keys).await, 2);
     }
 
     #[tokio::test]

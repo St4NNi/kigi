@@ -243,9 +243,19 @@ export interface Conversation {
   model_name: string
   system_prompt: string | null
   mcp_enabled: boolean
+  /** Every turn uses local backends only. */
+  local_only: boolean
   archived: boolean
   created_at: number
   updated_at: number
+}
+
+/** A page of a conversation's newest messages before `before_seq`. */
+export interface ConversationDetail {
+  conversation: Conversation
+  messages: ChatMessage[]
+  has_more: boolean
+  next_before_seq: number | null
 }
 
 export type ContentPart =
@@ -282,6 +292,7 @@ export interface SendMessageRequest {
   content: string
   model_name?: string
   mcp_enabled?: boolean
+  local_only?: boolean
   temperature?: number
   max_tokens?: number
   reasoning_effort?: string

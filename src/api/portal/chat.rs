@@ -13,7 +13,7 @@ use axum::routing::{get, post};
 
 use crate::api::dto::chat::{
     ApprovalRequest, ChatMessageDto, ConversationDetail, ConversationEnvelope, ConversationList,
-    CreateConversationRequest, ListConversationsQuery, SendMessageRequest,
+    ConversationQuery, CreateConversationRequest, ListConversationsQuery, SendMessageRequest,
     UpdateConversationRequest,
 };
 use crate::api::errors::ApiError;
@@ -104,11 +104,19 @@ async fn get_conversation(
     State(state): State<AppState>,
     RequireSession(principal): RequireSession,
     Path(id): Path<ConversationId>,
+    query: Result<Query<ConversationQuery>, QueryRejection>,
 ) -> Result<Json<ConversationDetail>, ApiError> {
-    let (conversation, messages) = ChatService::new(state).get(&principal, &id).await?;
+    let Query(query) = query
+        .map_err(|rejection| ApiError::portal(AppError::bad_request(rejection.body_text())))?;
+    let (conversation, messages, has_more) = ChatService::new(state)
+        .get(&principal, &id, query.before_seq, query.limit)
+        .await?;
+    let next_before_seq = messages.first().map(|m| m.seq).filter(|_| has_more);
     Ok(Json(ConversationDetail {
         conversation: conversation.into(),
         messages: messages.into_iter().map(ChatMessageDto::from).collect(),
+        has_more,
+        next_before_seq,
     }))
 }
 
@@ -367,6 +375,43 @@ mod tests {
         assert_eq!(stored[1]["input_tokens"], 10);
         let (_, bytes) = get_body(&chat.alice, &format!("/api/portal/conversations/{id}")).await;
         assert_eq!(json(&bytes)["conversation"]["title"], "Hi there");
+    }
+
+    #[tokio::test]
+    async fn transcripts_come_in_pages() {
+        let chat = chat(vec![text_reply("ok")], Vec::new()).await;
+        let id = create(&chat.alice, false).await;
+        for turn in 0..3 {
+            let (status, _) = say(&chat.alice, &id, &format!("turn {turn}")).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let uri = format!("/api/portal/conversations/{id}");
+        let (_, bytes) = get_body(&chat.alice, &format!("{uri}?limit=4")).await;
+        let page = json(&bytes);
+        let seqs = |page: &Value| -> Vec<i64> {
+            page["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .map(|m| m["seq"].as_i64().expect("seq"))
+                .collect()
+        };
+        assert_eq!(seqs(&page), [3, 4, 5, 6]);
+        assert_eq!(
+            (page["has_more"].clone(), page["next_before_seq"].clone()),
+            (json!(true), json!(3))
+        );
+
+        let (_, bytes) = get_body(&chat.alice, &format!("{uri}?limit=4&before_seq=3")).await;
+        let older = json(&bytes);
+        assert_eq!(seqs(&older), [1, 2]);
+        assert_eq!(
+            (older["has_more"].clone(), older["next_before_seq"].clone()),
+            (json!(false), Value::Null)
+        );
+        assert_eq!(messages(&chat.alice, &id).await.len(), 6, "default page");
+        let (status, _) = get_body(&chat.alice, &format!("{uri}?limit=x")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
