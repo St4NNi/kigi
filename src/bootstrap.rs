@@ -144,7 +144,7 @@ impl Runtime {
                 headers,
                 crate::web::security_headers,
             ))
-            .layer(TraceLayer::new_for_http())
+            .layer(TraceLayer::new_for_http().make_span_with(request_span::<axum::body::Body>))
             .layer(SetSensitiveHeadersLayer::new(
                 SENSITIVE_HEADERS.iter().cloned(),
             ))
@@ -171,6 +171,17 @@ impl Runtime {
         self.quota.wait_settlements().await;
         self.state.db.close().await;
     }
+}
+
+/// The request span. It records the path only: query strings can carry
+/// OIDC `code` and `state` values.
+fn request_span<B>(request: &http::Request<B>) -> tracing::Span {
+    tracing::debug_span!(
+        "request",
+        method = %request.method(),
+        path = %request.uri().path(),
+        version = ?request.version(),
+    )
 }
 
 fn spawn_session_purge(db: Db, clock: Arc<dyn Clock>) -> JoinHandle<()> {
@@ -377,4 +388,45 @@ mod tests {
         config.server.allow_insecure_http = true;
         assert!(check_listener(&config).is_ok());
     }
+
+    /// Collects formatted log output for assertions.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn request_span_omits_the_query() {
+        let logs = LogBuffer::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let request = http::Request::get("/auth/oidc/callback?code=c0de-secret&state=st4te")
+            .body(())
+            .expect("request");
+        tracing::subscriber::with_default(subscriber, || {
+            let span = request_span(&request);
+            let _entered = span.enter();
+            tracing::debug!("handled");
+        });
+        let text = String::from_utf8(logs.0.lock().expect("log buffer").clone()).expect("utf8");
+        assert!(text.contains("/auth/oidc/callback"), "{text}");
+        assert!(
+            !text.contains("c0de-secret") && !text.contains("st4te"),
+            "{text}"
+        );
+    }
+
 }
