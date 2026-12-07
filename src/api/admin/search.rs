@@ -61,6 +61,14 @@ async fn put_search(
     };
     let base = config.base_url()?;
     checked_url(&state, base.as_str(), config.network_scope).await?;
+    let moved = current.provider != config.provider
+        || current.base_url().ok().map(|url| url.origin()) != Some(base.origin());
+    if moved && current.api_key_secret_id.is_some() && body.api_key.is_none() {
+        return Err(AppError::bad_request(
+            "the provider or base URL changed; send api_key again, or an empty string to remove it",
+        )
+        .into());
+    }
     let has_key = match body.api_key.as_deref() {
         None => current.api_key_secret_id.is_some(),
         Some(value) => !value.is_empty(),
@@ -199,6 +207,38 @@ mod tests {
         let (status, cleared) = send(&app, Method::PUT, "/api/admin/search", Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{cleared}");
         assert_eq!(cleared["has_api_key"], false);
+    }
+
+    #[tokio::test]
+    async fn a_stored_key_does_not_follow_a_new_destination() {
+        let h = harness().await;
+        let app = admin_app(&h, routes()).await;
+        let mut body = settings("http://127.0.0.1:9", "brave", "loopback");
+        body["api_key"] = json!("brave-secret");
+        let (status, _) = send(&app, Method::PUT, "/api/admin/search", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        body["api_key"] = Value::Null;
+
+        let mut moved = body.clone();
+        moved["base_url"] = json!("http://127.0.0.1:10/api");
+        let (status, reply) =
+            send(&app, Method::PUT, "/api/admin/search", Some(moved.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert!(reply.to_string().contains("api_key"), "{reply}");
+        let mut other = body.clone();
+        other["provider"] = json!("tavily");
+        let (status, reply) = send(&app, Method::PUT, "/api/admin/search", Some(other)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+
+        let mut same = body.clone();
+        same["base_url"] = json!("http://127.0.0.1:9/prefix");
+        same["max_results"] = json!(4);
+        let (status, reply) = send(&app, Method::PUT, "/api/admin/search", Some(same)).await;
+        assert_eq!(status, StatusCode::OK, "same origin keeps the key: {reply}");
+        assert_eq!(reply["has_api_key"], true);
+        moved["api_key"] = json!("new-secret");
+        let (status, reply) = send(&app, Method::PUT, "/api/admin/search", Some(moved)).await;
+        assert_eq!(status, StatusCode::OK, "a new key may move: {reply}");
     }
 
     #[tokio::test]
