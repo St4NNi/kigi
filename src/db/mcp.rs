@@ -372,9 +372,25 @@ impl McpRepo {
         self.server(&id).await
     }
 
-    /// Writes every editable column of `server` and bumps `updated_at`.
+    /// Writes every editable column of `server` and bumps `updated_at`. A new
+    /// URL, network scope or header set revokes every tool approval of the
+    /// server in the same transaction: the new endpoint was never reviewed.
     pub async fn update_server(&self, server: &McpServer) -> Result<McpServer, AppError> {
-        let result = sqlx::query(
+        let now = self.clock.now_unix();
+        let headers = serde_json::to_string(&server.headers)?;
+        let mut tx = self.db.begin_immediate().await?;
+        let stored: Option<(Option<String>, String, String)> =
+            sqlx::query_as("SELECT url, network_scope, headers FROM mcp_servers WHERE id = ?")
+                .bind(&server.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let (url, scope, stored_headers) =
+            stored.ok_or_else(|| AppError::not_found("MCP server"))?;
+        let moved = url != server.url
+            || scope != server.network_scope.as_str()
+            || serde_json::from_str::<BTreeMap<String, String>>(&stored_headers).ok()
+                != Some(server.headers.clone());
+        sqlx::query(
             "UPDATE mcp_servers SET name = ?, url = ?, network_scope = ?, auth_secret_id = ?, \
              headers = ?, enabled = ?, tool_timeout_ms = ?, updated_at = ? WHERE id = ?",
         )
@@ -382,17 +398,25 @@ impl McpRepo {
         .bind(&server.url)
         .bind(server.network_scope.as_str())
         .bind(&server.auth_secret_id)
-        .bind(serde_json::to_string(&server.headers)?)
+        .bind(headers)
         .bind(bool_to_int(server.enabled))
         .bind(server.tool_timeout_ms)
-        .bind(self.clock.now_unix())
+        .bind(now)
         .bind(&server.id)
-        .execute(&self.db.write)
+        .execute(&mut *tx)
         .await
         .map_err(|e| unique_violation(e, "MCP server"))?;
-        if result.rows_affected() == 0 {
-            return Err(AppError::not_found("MCP server"));
+        if moved {
+            sqlx::query(
+                "UPDATE mcp_tools SET approved_hash = NULL, approved_by = NULL, \
+                 approved_at = NULL, updated_at = ? WHERE server_id = ?",
+            )
+            .bind(now)
+            .bind(&server.id)
+            .execute(&mut *tx)
+            .await?;
         }
+        tx.commit().await?;
         self.server(&server.id).await
     }
 
@@ -834,6 +858,61 @@ mod tests {
             .await
             .expect_err("missing");
         assert_eq!(missing.status_code(), 404);
+    }
+
+    #[tokio::test]
+    async fn endpoint_changes_revoke_tool_approvals() {
+        let (repo, _) = repo().await;
+        let server = repo.insert_server(http_server("gh")).await.expect("insert");
+        let other = repo.insert_server(http_server("ok")).await.expect("insert");
+        let approve_all = || async {
+            for id in [&server.id, &other.id] {
+                repo.sync_tools(id, &[tool("a", "one"), tool("b", "two")], true, None)
+                    .await
+                    .expect("sync");
+                for name in ["a", "b"] {
+                    let hash = tool(name, if name == "a" { "one" } else { "two" });
+                    repo.approve_tool(id, name, &hash.definition_hash, None, None, None)
+                        .await
+                        .expect("approve");
+                }
+            }
+        };
+        let pinned = |tools: &[McpTool]| tools.iter().all(McpTool::is_pinned);
+        approve_all().await;
+
+        let mut renamed = repo.server(&server.id).await.expect("server");
+        renamed.name = "Renamed".into();
+        renamed.enabled = false;
+        repo.update_server(&renamed).await.expect("rename");
+        assert!(pinned(&repo.list_tools(&server.id).await.expect("tools")));
+
+        let edits: [fn(&mut McpServer); 3] = [
+            |s| s.url = Some("http://127.0.0.1:10/mcp".into()),
+            |s| s.network_scope = NetworkScope::Private,
+            |s| {
+                s.headers.insert("x-team".into(), "b".into());
+            },
+        ];
+        for edit in edits {
+            approve_all().await;
+            let mut moved = repo.server(&server.id).await.expect("server");
+            edit(&mut moved);
+            let updated = repo.update_server(&moved).await.expect("move");
+            assert_eq!(updated.url, moved.url);
+            let tools = repo.list_tools(&server.id).await.expect("tools");
+            assert_eq!(tools.len(), 2);
+            for tool in &tools {
+                assert_eq!(tool.approved_hash, None);
+                assert_eq!(tool.approved_by, None);
+                assert_eq!(tool.approved_at, None);
+            }
+            assert!(pinned(&repo.list_tools(&other.id).await.expect("tools")));
+        }
+        let mut missing = repo.server(&server.id).await.expect("server");
+        missing.id = McpServerId::from("missing");
+        let err = repo.update_server(&missing).await.expect_err("missing");
+        assert_eq!(err.status_code(), 404);
     }
 
     #[tokio::test]

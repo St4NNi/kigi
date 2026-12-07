@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use super::access::{self, Denial};
-use super::names::{NameTable, definition_hash};
+use super::names::{NameTable, definition_hash, endpoint_bound_hash};
 use super::search::{self, SearchConfig};
 use super::stdio::{self, WorkDir};
 use super::upstream::{self, McpClient, describe};
@@ -359,7 +359,7 @@ fn descriptor(server: &McpServer, tool: &McpTool, qualified: &str) -> ToolDescri
         description: tool.description.clone(),
         input_schema: tool.input_schema.clone(),
         auto_run: tool.auto_run,
-        definition_hash: tool.definition_hash.clone(),
+        definition_hash: endpoint_bound_hash(&tool.definition_hash, server),
     }
 }
 
@@ -771,8 +771,8 @@ impl ToolHub for McpHub {
         }
         let refusal = match &invocation.expected_definition_hash {
             Some(expected)
-                if tool.definition_hash != *expected
-                    || tool.approved_hash.as_deref() != Some(expected.as_str()) =>
+                if *expected != endpoint_bound_hash(&tool.definition_hash, server)
+                    || !tool.is_pinned() =>
             {
                 Some(AppError::conflict(
                     "the tool definition changed since this call was authorized",
@@ -1340,6 +1340,12 @@ mod tests {
             .clone()
     }
 
+    /// The pin the chat stores for the server's current tool.
+    async fn current_pin(h: &Harness, server: &McpServer) -> String {
+        let server = h.repo().server(&server.id).await.expect("server");
+        endpoint_bound_hash(&current_hash(h, &server).await, &server)
+    }
+
     #[tokio::test]
     async fn approved_tools_are_listed_and_called() {
         let h = ready().await;
@@ -1413,7 +1419,11 @@ mod tests {
         let up = upstream().await;
         let server = add_upstream(&h, &up).await;
         let user = session(UserRole::User);
-        let reviewed = current_hash(&h, &server).await;
+        let reviewed = current_pin(&h, &server).await;
+        assert_eq!(
+            h.hub.list_tools(&user).await.expect("list")[0].definition_hash,
+            reviewed
+        );
         h.hub
             .call_tool(&user, pinned("up__echo", &reviewed, false))
             .await
@@ -1435,8 +1445,17 @@ mod tests {
             .await
             .expect_err("authorized for the old definition only");
         assert_eq!(err.status_code(), 409);
-        h.hub
+        let raw = h
+            .hub
             .call_tool(&user, pinned("up__echo", &changed, false))
+            .await
+            .expect_err("the raw hash is not the pin");
+        assert_eq!(raw.status_code(), 409);
+        h.hub
+            .call_tool(
+                &user,
+                pinned("up__echo", &current_pin(&h, &server).await, false),
+            )
             .await
             .expect("current definition");
         let audit = h
@@ -1465,6 +1484,7 @@ mod tests {
         let server = add_upstream(&h, &up).await;
         let user = session(UserRole::User);
         let hash = current_hash(&h, &server).await;
+        let pin = current_pin(&h, &server).await;
         let repo = h.repo();
         repo.approve_tool(&server.id, "echo", &hash, None, None, Some(true))
             .await
@@ -1472,7 +1492,7 @@ mod tests {
         let listed = h.hub.list_tools(&user).await.expect("list");
         assert!(listed[0].auto_run);
         h.hub
-            .call_tool(&user, pinned("up__echo", &hash, true))
+            .call_tool(&user, pinned("up__echo", &pin, true))
             .await
             .expect("auto run call");
 
@@ -1481,14 +1501,68 @@ mod tests {
             .expect("auto run off");
         let err = h
             .hub
-            .call_tool(&user, pinned("up__echo", &hash, true))
+            .call_tool(&user, pinned("up__echo", &pin, true))
             .await
             .expect_err("the admin turned auto run off");
         assert_eq!(err.status_code(), 403);
         h.hub
-            .call_tool(&user, pinned("up__echo", &hash, false))
+            .call_tool(&user, pinned("up__echo", &pin, false))
             .await
             .expect("a chat approval still works");
+        h.hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pins_from_before_an_endpoint_change_are_refused() {
+        let h = ready().await;
+        let first = upstream().await;
+        let second = upstream().await;
+        let server = add_upstream(&h, &first).await;
+        let user = session(UserRole::User);
+        let pin = h.hub.list_tools(&user).await.expect("list")[0]
+            .definition_hash
+            .clone();
+        let reviewed = current_hash(&h, &server).await;
+
+        let mut moved = h.repo().server(&server.id).await.expect("server");
+        moved.url = Some(second.url.clone());
+        h.clock.advance(5);
+        let moved = h.repo().update_server(&moved).await.expect("move");
+        h.hub.evict_server(&server.id).await;
+        let tools = h.repo().list_tools(&server.id).await.expect("tools");
+        assert!(!tools[0].is_pinned(), "the move revoked the approval");
+        let err = h
+            .hub
+            .call_tool(&user, pinned("up__echo", &pin, false))
+            .await
+            .expect_err("unapproved after the move");
+        assert_eq!(err.status_code(), 403);
+
+        let report = sync_server(h.deps(), &moved, true, None)
+            .await
+            .expect("sync");
+        assert_eq!(report.changed, 0, "the new endpoint reports the same tool");
+        assert_eq!(current_hash(&h, &server).await, reviewed);
+        h.repo()
+            .approve_tool(&server.id, "echo", &reviewed, None, None, None)
+            .await
+            .expect("reapprove");
+        let err = h
+            .hub
+            .call_tool(&user, pinned("up__echo", &pin, false))
+            .await
+            .expect_err("the pin names the old endpoint");
+        assert_eq!(err.status_code(), 409);
+        let fresh = h.hub.list_tools(&user).await.expect("list")[0]
+            .definition_hash
+            .clone();
+        assert_ne!(fresh, pin);
+        let output = h
+            .hub
+            .call_tool(&user, pinned("up__echo", &fresh, false))
+            .await
+            .expect("a pin for the new endpoint");
+        assert_eq!(output.to_text(), "echo: x");
         h.hub.shutdown().await;
     }
 

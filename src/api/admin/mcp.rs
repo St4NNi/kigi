@@ -809,7 +809,14 @@ pub(crate) mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["server"]["has_auth_secret"], true);
-        let (status, _) = send(&app, Method::PATCH, &uri, Some(json!({ "url": original }))).await;
+        let (status, body) =
+            send(&app, Method::PATCH, &uri, Some(json!({ "url": original }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let tool = &body["server"]["tools"][0];
+        assert_eq!(tool["pinned"], false, "a moved server needs a new review");
+        let approve = format!("{uri}/tools/echo/approve");
+        let review = json!({ "definition_hash": tool["definition_hash"] });
+        let (status, _) = send(&app, Method::POST, &approve, Some(review)).await;
         assert_eq!(status, StatusCode::OK);
 
         let policy = PolicyId::from(crate::ids::DEFAULT_POLICY_ID);
