@@ -124,7 +124,7 @@ async function submit(): Promise<void> {
     extra_params: form.extraParams,
     headers: form.headers,
   }
-  if (form.clearKey) body.api_key = null
+  if (form.clearKey) body.api_key = ''
   else if (form.apiKey) body.api_key = form.apiKey
   try {
     const result = props.backend

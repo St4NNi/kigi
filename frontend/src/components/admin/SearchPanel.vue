@@ -65,7 +65,7 @@ async function save(): Promise<void> {
     timeout_ms: Number(form.timeoutMs),
     auto_run: form.autoRun,
   }
-  if (form.clearKey) body.api_key = null
+  if (form.clearKey) body.api_key = ''
   else if (form.apiKey) body.api_key = form.apiKey
   try {
     apply(await api.put<SearchSettings>('/api/admin/search', body))

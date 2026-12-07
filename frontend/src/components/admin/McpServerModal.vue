@@ -54,19 +54,22 @@ async function submit(): Promise<void> {
   busy.value = true
   const body: Record<string, unknown> = {
     name: form.name.trim(),
-    slug: form.slug.trim(),
-    transport: 'http',
     url: form.url.trim(),
     network_scope: form.scope,
     headers: form.headers,
     tool_timeout_ms: Number(form.timeoutMs),
   }
-  if (form.clearSecret) body.auth_secret = null
+  if (form.clearSecret) body.auth_secret = ''
   else if (form.secret) body.auth_secret = form.secret
   try {
     const result = props.server
       ? await api.patch<{ server: McpServer }>(`/api/admin/mcp/servers/${seg(props.server.id)}`, body)
-      : await api.post<{ server: McpServer }>('/api/admin/mcp/servers', { ...body, enabled: false })
+      : await api.post<{ server: McpServer }>('/api/admin/mcp/servers', {
+          ...body,
+          slug: form.slug.trim(),
+          transport: 'http',
+          enabled: false,
+        })
     form.secret = ''
     emit('saved', result.server)
   } catch (err) {
