@@ -618,3 +618,269 @@ pub async fn aggregate_anthropic_message(
     }
     Ok(builder.build(model))
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::BytesMut;
+    use futures::stream;
+    use tokio_util::codec::Decoder;
+
+    use super::*;
+    use crate::dialect::sse::SseDecoder;
+
+    const FIXTURE: &str = include_str!("../../../tests/fixtures/anthropic/stream_tool_use.sse");
+
+    fn sse_events(text: &[u8]) -> Vec<SseEvent> {
+        let mut decoder = SseDecoder::new(1 << 20);
+        let mut buffer = BytesMut::from(text);
+        let mut out = Vec::new();
+        while let Some(event) = decoder.decode_eof(&mut buffer).expect("sse") {
+            out.push(event);
+        }
+        out
+    }
+
+    fn frames(text: &[u8], passthrough: bool) -> Vec<StreamFrame> {
+        let mut decoder = StreamDecoder::new();
+        let frames = sse_events(text)
+            .iter()
+            .filter_map(|event| decoder.frame(event, passthrough).expect("decode"))
+            .collect();
+        assert!(decoder.finished() && decoder.stopped());
+        frames
+    }
+
+    fn flatten(frames: &[StreamFrame]) -> Vec<ChatEvent> {
+        frames.iter().flat_map(|f| f.events.clone()).collect()
+    }
+
+    fn final_usage() -> Usage {
+        Usage {
+            input_tokens: 12,
+            output_tokens: 87,
+            cache_read_input_tokens: 2048,
+            cache_creation_input_tokens: 100,
+            reasoning_tokens: 0,
+        }
+    }
+
+    #[test]
+    fn decodes_full_stream_into_ir_events() {
+        let events = flatten(&frames(FIXTURE.as_bytes(), false));
+        let expected = vec![
+            ChatEvent::Start {
+                id: "msg_01Fixture".into(),
+                model: "claude-opus-5-5".into(),
+                created: None,
+            },
+            ChatEvent::Usage(Usage {
+                output_tokens: 1,
+                ..final_usage()
+            }),
+            ChatEvent::ReasoningDelta {
+                text: "Need the weather ".into(),
+            },
+            ChatEvent::ReasoningDelta {
+                text: "tool.".into(),
+            },
+            ChatEvent::ReasoningSignature {
+                signature: "EqQBCkYIARgCKkCsig".into(),
+            },
+            ChatEvent::RedactedReasoning {
+                data: "EmwKAhgBEgy3opaque".into(),
+            },
+            ChatEvent::TextDelta {
+                text: "Checking ".into(),
+            },
+            ChatEvent::TextDelta {
+                text: "Paris.".into(),
+            },
+            ChatEvent::ToolCallStart {
+                index: 0,
+                id: "toolu_01A".into(),
+                name: "get_weather".into(),
+            },
+            ChatEvent::ToolCallDelta {
+                index: 0,
+                arguments: "{\"city\": \"Pa".into(),
+            },
+            ChatEvent::ToolCallDelta {
+                index: 0,
+                arguments: "ris\"}".into(),
+            },
+            ChatEvent::Usage(final_usage()),
+            ChatEvent::Finish {
+                reason: FinishReason::ToolCalls,
+            },
+        ];
+        assert_eq!(events, expected);
+        // Cached tokens are counted once, next to the uncached input.
+        assert_eq!(final_usage().total_input_tokens(), 2160);
+    }
+
+    #[test]
+    fn passthrough_keeps_every_raw_event() {
+        let raw = frames(FIXTURE.as_bytes(), true);
+        assert_eq!(raw.len(), sse_events(FIXTURE.as_bytes()).len());
+        let first = raw[0].raw.as_ref().expect("raw");
+        assert_eq!(first.dialect, Dialect::Anthropic);
+        assert_eq!(first.event.as_deref(), Some("message_start"));
+        let mut encoder = StreamEncoder::new("alias");
+        let bytes: Vec<u8> = raw
+            .iter()
+            .flat_map(|f| encoder.encode(f))
+            .flatten()
+            .collect();
+        assert!(encoder.finish().is_empty());
+        assert_eq!(String::from_utf8(bytes).expect("utf8"), FIXTURE);
+    }
+
+    #[test]
+    fn error_events_become_provider_errors() {
+        let mut decoder = StreamDecoder::new();
+        let event = SseEvent::named(
+            "error",
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        );
+        assert!(matches!(
+            decoder.decode(&event),
+            Err(ProviderError::Overloaded(_))
+        ));
+        let garbage = SseEvent::named("message_start", "{not json");
+        assert!(matches!(
+            decoder.decode(&garbage),
+            Err(ProviderError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn encoder_output_decodes_back_to_the_same_events() {
+        let original = frames(FIXTURE.as_bytes(), false);
+        let mut encoder = StreamEncoder::new("claude-opus-5-5");
+        let mut bytes = Vec::new();
+        for frame in &original {
+            bytes.extend(encoder.encode(frame).into_iter().flatten());
+        }
+        bytes.extend(encoder.finish().into_iter().flatten());
+        let names: Vec<String> = sse_events(&bytes)
+            .into_iter()
+            .filter_map(|event| event.event)
+            .collect();
+        assert_eq!(names.first().map(String::as_str), Some("message_start"));
+        assert_eq!(names.last().map(String::as_str), Some("message_stop"));
+        assert_eq!(flatten(&frames(&bytes, false)), flatten(&original));
+    }
+
+    #[test]
+    fn encoder_opens_and_closes_blocks_across_transitions() {
+        let mut encoder = StreamEncoder::new("alias");
+        let frame = StreamFrame::events(vec![
+            ChatEvent::ReasoningDelta { text: "a".into() },
+            ChatEvent::ReasoningSignature {
+                signature: "s".into(),
+            },
+            ChatEvent::ReasoningDelta { text: "b".into() },
+            ChatEvent::TextDelta { text: "c".into() },
+            ChatEvent::ToolCallStart {
+                index: 0,
+                id: "t0".into(),
+                name: "n".into(),
+            },
+            ChatEvent::ToolCallStart {
+                index: 1,
+                id: "t1".into(),
+                name: "n".into(),
+            },
+            ChatEvent::ToolCallDelta {
+                index: 0,
+                arguments: "{}".into(),
+            },
+            ChatEvent::Finish {
+                reason: FinishReason::Length,
+            },
+        ]);
+        let mut bytes: Vec<u8> = encoder.encode(&frame).into_iter().flatten().collect();
+        bytes.extend(encoder.finish().into_iter().flatten());
+        let events = sse_events(&bytes);
+        let summary: Vec<String> = events
+            .iter()
+            .map(|event| {
+                let data: Value = serde_json::from_str(&event.data).expect("json");
+                let detail = data["content_block"]["type"]
+                    .as_str()
+                    .or(data["delta"]["type"].as_str())
+                    .unwrap_or_default();
+                format!("{} {}", data["type"].as_str().unwrap_or_default(), detail)
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                "message_start ",
+                "content_block_start thinking",
+                "content_block_delta thinking_delta",
+                "content_block_delta signature_delta",
+                "content_block_stop ",
+                "content_block_start thinking",
+                "content_block_delta thinking_delta",
+                "content_block_stop ",
+                "content_block_start text",
+                "content_block_delta text_delta",
+                "content_block_stop ",
+                "content_block_start tool_use",
+                "content_block_stop ",
+                "content_block_start tool_use",
+                "content_block_stop ",
+                "message_delta ",
+                "message_stop ",
+            ]
+        );
+        let delta: Value = serde_json::from_str(&events[15].data).expect("json");
+        assert_eq!(delta["delta"]["stop_reason"], "max_tokens");
+        let start: Value = serde_json::from_str(&events[0].data).expect("json");
+        assert!(
+            start["message"]["id"]
+                .as_str()
+                .expect("id")
+                .starts_with("msg_")
+        );
+        assert_eq!(start["message"]["model"], "alias");
+    }
+
+    #[tokio::test]
+    async fn aggregates_a_complete_message() {
+        let stream: ChatStream = Box::pin(stream::iter(
+            frames(FIXTURE.as_bytes(), true).into_iter().map(Ok),
+        ));
+        let message = aggregate_anthropic_message(stream, "alias")
+            .await
+            .expect("message");
+        assert_eq!(
+            message["content"],
+            json!([
+                {"type": "thinking", "thinking": "Need the weather tool.", "signature": "EqQBCkYIARgCKkCsig"},
+                {"type": "redacted_thinking", "data": "EmwKAhgBEgy3opaque"},
+                {"type": "text", "text": "Checking Paris."},
+                {"type": "tool_use", "id": "toolu_01A", "name": "get_weather", "input": {"city": "Paris"}}
+            ])
+        );
+        assert_eq!(message["id"], "msg_01Fixture");
+        assert_eq!(message["model"], "alias");
+        assert_eq!(message["stop_reason"], "tool_use");
+        assert_eq!(message["usage"], usage_json(&final_usage()));
+    }
+
+    #[tokio::test]
+    async fn aggregation_stops_on_stream_errors() {
+        let stream: ChatStream = Box::pin(stream::iter(vec![
+            Ok(StreamFrame::event(ChatEvent::TextDelta {
+                text: "x".into(),
+            })),
+            Err(ProviderError::Timeout("idle".into())),
+        ]));
+        let err = aggregate_anthropic_message(stream, "m")
+            .await
+            .expect_err("error");
+        assert!(matches!(err, ProviderError::Timeout(_)));
+    }
+}
