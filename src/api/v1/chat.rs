@@ -584,7 +584,9 @@ impl ChunkEncoder {
         }
         out.push(self.chunk(delta, None));
     }
+}
 
+impl EventEncoder for ChunkEncoder {
     fn encode(&mut self, event: ChatEvent, out: &mut Vec<Bytes>) {
         match event {
             ChatEvent::Start { id, created, .. } => {
@@ -641,21 +643,22 @@ impl ChunkEncoder {
     }
 }
 
-fn stream_chat(response: InferenceStream, include_usage: bool, id: String, now: i64) -> Response {
+/// Turns IR events into OpenAI SSE frames.
+pub(crate) trait EventEncoder: Send + 'static {
+    fn encode(&mut self, event: ChatEvent, out: &mut Vec<Bytes>);
+
+    /// Trailing frames (usage chunk, `[DONE]`) after a successful stream.
+    fn finish(&self, out: &mut Vec<Bytes>);
+}
+
+/// Streams `response` as OpenAI SSE. Raw OpenAI frames of a passthrough
+/// call are forwarded verbatim; everything else goes through `encoder`.
+pub(crate) fn openai_sse(response: InferenceStream, mut encoder: impl EventEncoder) -> Response {
     let InferenceStream {
         mut stream,
-        model,
         passthrough,
         ..
     } = response;
-    let mut encoder = ChunkEncoder {
-        id,
-        created: now,
-        model,
-        include_usage,
-        usage: Usage::default(),
-        role_sent: false,
-    };
     let frames = async_stream::stream! {
         let mut forwarded_raw = false;
         while let Some(item) = stream.next().await {
@@ -763,7 +766,15 @@ async fn chat_completions(
     let id = format!("chatcmpl-{}", context.request_id);
     let now = state.clock.now_unix();
     if stream {
-        return Ok(stream_chat(response, include_usage, id, now));
+        let encoder = ChunkEncoder {
+            id,
+            created: now,
+            model: response.model.clone(),
+            include_usage,
+            usage: Usage::default(),
+            role_sent: false,
+        };
+        return Ok(openai_sse(response, encoder));
     }
     let body = complete_chat(response, id, now)
         .await
