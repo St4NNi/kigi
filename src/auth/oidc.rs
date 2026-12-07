@@ -292,6 +292,53 @@ fn asymmetric_algs(supported: &[CoreJwsSigningAlgorithm]) -> Vec<CoreJwsSigningA
         .collect()
 }
 
+/// Every discovered endpoint that Kigi or the browser will use.
+fn endpoints(metadata: &CoreProviderMetadata) -> Vec<(&'static str, &Url)> {
+    let mut endpoints = vec![
+        ("issuer", metadata.issuer().url()),
+        (
+            "authorization_endpoint",
+            metadata.authorization_endpoint().url(),
+        ),
+        ("jwks_uri", metadata.jwks_uri().url()),
+    ];
+    if let Some(token) = metadata.token_endpoint() {
+        endpoints.push(("token_endpoint", token.url()));
+    }
+    if let Some(userinfo) = metadata.userinfo_endpoint() {
+        endpoints.push(("userinfo_endpoint", userinfo.url()));
+    }
+    endpoints
+}
+
+/// In public scope every endpoint, including the browser redirect, must use
+/// HTTPS.
+fn require_https(scope: NetworkScope, endpoints: &[(&str, &Url)]) -> Result<(), String> {
+    match endpoints.iter().find(|(_, url)| url.scheme() != "https") {
+        Some((name, _)) if scope == NetworkScope::Public => Err(format!("{name} must use https")),
+        _ => Ok(()),
+    }
+}
+
+/// Checks the discovered endpoints before any redirect or token exchange.
+async fn check_endpoints(
+    state: &AppState,
+    scope: NetworkScope,
+    metadata: &CoreProviderMetadata,
+) -> Result<(), String> {
+    let endpoints = endpoints(metadata);
+    require_https(scope, &endpoints)?;
+    for (name, url) in endpoints {
+        state
+            .http
+            .guard()
+            .check_url(url, scope)
+            .await
+            .map_err(|err| format!("{name} is not allowed: {err}"))?;
+    }
+    Ok(())
+}
+
 async fn discover(
     state: &AppState,
     settings: &OidcSettings,
@@ -299,12 +346,18 @@ async fn discover(
     let http = state.http.oidc(settings.network_scope)?;
     let issuer = IssuerUrl::new(settings.issuer_url.clone())
         .map_err(|_| AppError::bad_request("invalid issuer URL"))?;
+    if settings.network_scope == NetworkScope::Public && issuer.url().scheme() != "https" {
+        return Err(sso_failed("discovery", "a public issuer must use https"));
+    }
     let metadata = CoreProviderMetadata::discover_async(issuer, &http)
         .await
         .map_err(|err| {
             tracing::warn!(error = %err, "OIDC discovery failed");
             AppError::Unavailable("the identity provider could not be reached".into())
         })?;
+    check_endpoints(state, settings.network_scope, &metadata)
+        .await
+        .map_err(|err| sso_failed("discovery", err))?;
     Ok((metadata, http))
 }
 
@@ -667,15 +720,19 @@ pub async fn test_connection(state: &AppState, settings: &OidcSettings) -> Conne
         Ok(issuer) => issuer,
         Err(_) => return failed("invalid issuer URL".into()),
     };
-    match CoreProviderMetadata::discover_async(issuer, &http).await {
-        Ok(metadata) => ConnectionReport {
-            ok: true,
-            issuer: Some(metadata.issuer().as_str().to_owned()),
-            authorization_endpoint: Some(metadata.authorization_endpoint().as_str().to_owned()),
-            jwks_uri: Some(metadata.jwks_uri().as_str().to_owned()),
-            error: None,
-        },
-        Err(err) => failed(format!("discovery failed: {err}")),
+    let metadata = match CoreProviderMetadata::discover_async(issuer, &http).await {
+        Ok(metadata) => metadata,
+        Err(err) => return failed(format!("discovery failed: {err}")),
+    };
+    if let Err(err) = check_endpoints(state, settings.network_scope, &metadata).await {
+        return failed(err);
+    }
+    ConnectionReport {
+        ok: true,
+        issuer: Some(metadata.issuer().as_str().to_owned()),
+        authorization_endpoint: Some(metadata.authorization_endpoint().as_str().to_owned()),
+        jwks_uri: Some(metadata.jwks_uri().as_str().to_owned()),
+        error: None,
     }
 }
 
@@ -1058,5 +1115,81 @@ mod tests {
             .expect("token request");
         let body = String::from_utf8_lossy(&token_call.body);
         assert!(body.contains("code_verifier="), "PKCE verifier is sent");
+    }
+
+    fn metadata(authorize: &str, token: &str, jwks: &str) -> CoreProviderMetadata {
+        serde_json::from_value(json!({
+            "issuer": "https://idp.example.org",
+            "authorization_endpoint": authorize,
+            "token_endpoint": token,
+            "jwks_uri": jwks,
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        }))
+        .expect("metadata")
+    }
+
+    #[test]
+    fn public_endpoints_must_use_https() {
+        let (authorize, token, jwks) = (
+            "https://idp.example.org/authorize",
+            "https://idp.example.org/token",
+            "https://idp.example.org/jwks",
+        );
+        let secure = metadata(authorize, token, jwks);
+        assert!(require_https(NetworkScope::Public, &endpoints(&secure)).is_ok());
+        let cleartext = [
+            (
+                "authorization_endpoint",
+                metadata("http://idp.example.org/a", token, jwks),
+            ),
+            (
+                "token_endpoint",
+                metadata(authorize, "http://idp.example.org/t", jwks),
+            ),
+            (
+                "jwks_uri",
+                metadata(authorize, token, "http://idp.example.org/j"),
+            ),
+        ];
+        for (name, advertised) in cleartext {
+            let found = endpoints(&advertised);
+            let err = require_https(NetworkScope::Public, &found).expect_err(name);
+            assert!(err.contains(name), "{err}");
+            assert!(require_https(NetworkScope::Private, &found).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn discovered_endpoints_must_fit_the_network_scope() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        testing::user(state, "root", UserRole::Admin).await;
+        let server = MockServer::start().await;
+        let mut document = discovery(&server, &["RS256"]);
+        document["authorization_endpoint"] = json!("http://169.254.169.254/authorize");
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(document))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "keys": [] })))
+            .mount(&server)
+            .await;
+        configure(state, &server).await;
+        let refused = begin_login(state, None).await;
+        assert!(
+            matches!(refused, Err(AppError::Forbidden(_))),
+            "{refused:?}"
+        );
+        let report = test_connection(state, &load_settings(state).await.expect("load")).await;
+        let error = report.error.unwrap_or_default();
+        assert!(
+            !report.ok && error.contains("authorization_endpoint"),
+            "{error}"
+        );
     }
 }
