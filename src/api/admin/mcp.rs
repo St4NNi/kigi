@@ -323,6 +323,9 @@ async fn update_server(
         fields.push("auth_secret");
     }
     repo.update_server(&server).await?;
+    // Any update replaces the session on next use; close it now so a disabled
+    // or moved server stops at once.
+    state.tools.evict_server(&id).await;
     if let Some(old) = &old_secret {
         drop_secret(&state, old).await;
     }
@@ -355,6 +358,7 @@ async fn delete_server(
         .into());
     }
     repo.delete_server(&id).await?;
+    state.tools.evict_server(&id).await;
     if let Some(secret) = &server.auth_secret_id {
         drop_secret(&state, secret).await;
     }

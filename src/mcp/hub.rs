@@ -478,6 +478,20 @@ struct Slot {
     retry_at: Option<Instant>,
 }
 
+/// Closes the slot's session, then drops it (a stdio child is killed if it
+/// does not exit, then its working directory is removed).
+async fn close_slot(slot: &tokio::sync::Mutex<Slot>) {
+    let taken = slot.lock().await.connection.take();
+    if let Some((_, mut connection)) = taken
+        && let Err(err) = connection
+            .client
+            .close_with_timeout(Duration::from_secs(5))
+            .await
+    {
+        tracing::debug!(error = %err, "MCP session did not close cleanly");
+    }
+}
+
 /// The MCP tool hub: access checks, hash pinning, upstream sessions and the
 /// built-in web search.
 pub struct McpHub {
@@ -519,15 +533,7 @@ impl McpHub {
             .map(|(_, slot)| slot)
             .collect();
         for slot in slots {
-            let taken = slot.lock().await.connection.take();
-            if let Some((_, mut connection)) = taken
-                && let Err(err) = connection
-                    .client
-                    .close_with_timeout(Duration::from_secs(5))
-                    .await
-            {
-                tracing::debug!(error = %err, "MCP session did not close cleanly");
-            }
+            close_slot(&slot).await;
         }
     }
 
@@ -743,6 +749,17 @@ impl ToolHub for McpHub {
         };
         self.audit(principal, &invocation, outcome, details).await;
         Ok(output)
+    }
+
+    async fn evict_server(&self, server_id: &McpServerId) {
+        let slot = self
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(server_id);
+        if let Some(slot) = slot {
+            close_slot(&slot).await;
+        }
     }
 }
 
@@ -1129,6 +1146,20 @@ pub(crate) mod testing {
         }
     }
 
+    /// Whether the hub holds a session for the server.
+    pub(crate) async fn has_session(hub: &McpHub, id: &McpServerId) -> bool {
+        let slot = hub
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned();
+        match slot {
+            Some(slot) => slot.lock().await.connection.is_some(),
+            None => false,
+        }
+    }
+
     /// Registers `upstream` as an enabled HTTP server, syncs (approving) and
     /// grants the default policy every tool.
     pub(crate) async fn add_upstream(harness: &Harness, upstream: &Upstream) -> McpServer {
@@ -1171,7 +1202,7 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::testing::{add_upstream, api_key, harness, session, upstream};
+    use super::testing::{add_upstream, api_key, harness, has_session, session, upstream};
     use super::*;
     use crate::auth::principal::{KeyScope, UserRole};
     use crate::ids::{PolicyId, RequestId};
@@ -1354,6 +1385,27 @@ mod tests {
             .await
             .expect("a chat approval still works");
         h.hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn evicting_a_server_closes_its_session() {
+        let h = harness().await;
+        let up = upstream().await;
+        let server = add_upstream(&h, &up).await;
+        let user = session(UserRole::User);
+        h.hub
+            .call_tool(&user, invocation("up__echo", json!({})))
+            .await
+            .expect("call");
+        assert!(has_session(&h.hub, &server.id).await);
+        let peer = h.hub.peer(&server).await.expect("cached peer");
+        assert!(!peer.is_transport_closed());
+
+        h.hub.evict_server(&server.id).await;
+        assert!(!has_session(&h.hub, &server.id).await);
+        assert!(!h.hub.slots.lock().expect("lock").contains_key(&server.id));
+        assert!(peer.is_transport_closed(), "the session was closed");
+        h.hub.evict_server(&server.id).await;
     }
 
     #[test]
