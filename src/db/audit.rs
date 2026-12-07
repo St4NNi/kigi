@@ -1,0 +1,492 @@
+//! Hash-chained, ML-DSA-65 signed audit log.
+//!
+//! entry_hash = BLAKE3(prev_hash || canonical_json(row)), with 32 zero bytes
+//! as the genesis `prev_hash`. Rows are written inside `BEGIN IMMEDIATE`, so
+//! the chain is strictly linear. Truncating the newest rows cannot be detected
+//! from the chain alone; anchor `head_hash` externally if that matters.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::RwLock;
+
+use super::Db;
+use super::settings::{get_json_in, keys, set_json_in};
+use crate::clock::Clock;
+use crate::config::CryptoConfig;
+use crate::crypto::pq::dsa::key_id_for;
+use crate::crypto::pq::{AUDIT_SIGNATURE_ALGORITHM, PqAuditSigner, verify_audit_signature};
+use crate::crypto::{CryptoError, KeyRing, SealedBox, Sealer, base64_bytes};
+use crate::error::AppError;
+use crate::ids::{ApiKeyId, RequestId, UserId};
+use crate::state::{
+    AuditActor, AuditActorKind, AuditEvent, AuditOutcome, AuditPage, AuditQuery, AuditRecord,
+    AuditSink, AuditVerificationReport, PqAuditStatus,
+};
+
+const GENESIS: [u8; 32] = [0u8; 32];
+const VERIFY_PAGE: i64 = 500;
+const DEFAULT_LIST_LIMIT: u32 = 100;
+const MAX_LIST_LIMIT: u32 = 1000;
+const REDACTED_KEYS: [&str; 9] = [
+    "password",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "private_key",
+    "credential",
+];
+
+#[derive(Serialize, Deserialize)]
+struct StoredAuditKey {
+    key_id: String,
+    #[serde(with = "base64_bytes")]
+    sealed_seed: Vec<u8>,
+    #[serde(with = "base64_bytes")]
+    verifying_key: Vec<u8>,
+    created_at: i64,
+}
+
+/// Key ID -> base64 encoded verifying key.
+type VerifyingKeys = BTreeMap<String, String>;
+
+fn seed_aad(key_id: &str) -> Vec<u8> {
+    format!("kigi/pq-audit-key/v1|{key_id}").into_bytes()
+}
+
+/// Replaces values of sensitive-looking keys, recursively.
+pub fn redact(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| {
+                    let lower = key.to_ascii_lowercase();
+                    if REDACTED_KEYS.iter().any(|needle| lower.contains(needle)) {
+                        (key, Value::String("[redacted]".into()))
+                    } else {
+                        (key, redact(value))
+                    }
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact).collect()),
+        other => other,
+    }
+}
+
+#[derive(Serialize)]
+struct Canonical<'a> {
+    v: u8,
+    id: i64,
+    ts: i64,
+    actor_type: &'a str,
+    actor_user_id: Option<&'a str>,
+    actor_api_key_id: Option<&'a str>,
+    action: &'a str,
+    target_type: Option<&'a str>,
+    target_id: Option<&'a str>,
+    outcome: &'a str,
+    ip: Option<&'a str>,
+    request_id: Option<&'a str>,
+    details: &'a str,
+}
+
+#[derive(sqlx::FromRow)]
+struct AuditRow {
+    id: i64,
+    ts: i64,
+    actor_type: String,
+    actor_user_id: Option<String>,
+    actor_api_key_id: Option<String>,
+    action: String,
+    target_type: Option<String>,
+    target_id: Option<String>,
+    outcome: String,
+    ip: Option<String>,
+    request_id: Option<String>,
+    details: String,
+    prev_hash: Option<Vec<u8>>,
+    entry_hash: Option<Vec<u8>>,
+    pq_sig: Option<Vec<u8>>,
+    pq_key_id: Option<String>,
+}
+
+impl AuditRow {
+    fn hash(&self, prev: &[u8; 32]) -> Result<[u8; 32], AppError> {
+        let canonical = Canonical {
+            v: 1,
+            id: self.id,
+            ts: self.ts,
+            actor_type: &self.actor_type,
+            actor_user_id: self.actor_user_id.as_deref(),
+            actor_api_key_id: self.actor_api_key_id.as_deref(),
+            action: &self.action,
+            target_type: self.target_type.as_deref(),
+            target_id: self.target_id.as_deref(),
+            outcome: &self.outcome,
+            ip: self.ip.as_deref(),
+            request_id: self.request_id.as_deref(),
+            details: &self.details,
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(prev);
+        hasher.update(&serde_json::to_vec(&canonical)?);
+        Ok(*hasher.finalize().as_bytes())
+    }
+
+    fn into_record(self) -> AuditRecord {
+        let kind = match self.actor_type.as_str() {
+            "user" => AuditActorKind::User,
+            "api_key" => AuditActorKind::ApiKey,
+            "system" => AuditActorKind::System,
+            _ => AuditActorKind::Anonymous,
+        };
+        let outcome = match self.outcome.as_str() {
+            "success" => AuditOutcome::Success,
+            "denied" => AuditOutcome::Denied,
+            _ => AuditOutcome::Failure,
+        };
+        AuditRecord {
+            id: self.id,
+            ts: self.ts,
+            actor: AuditActor {
+                kind,
+                user_id: self.actor_user_id.map(UserId::from),
+                api_key_id: self.actor_api_key_id.map(ApiKeyId::from),
+            },
+            action: self.action,
+            target_type: self.target_type,
+            target_id: self.target_id,
+            outcome,
+            ip: self.ip,
+            request_id: self.request_id.map(RequestId::from),
+            details: serde_json::from_str(&self.details).unwrap_or(Value::Null),
+            entry_hash: self.entry_hash.map(hex::encode),
+            signed: self.pq_sig.is_some(),
+            pq_key_id: self.pq_key_id,
+        }
+    }
+}
+
+const SELECT_COLUMNS: &str = "SELECT id, ts, actor_type, actor_user_id, actor_api_key_id, action, \
+     target_type, target_id, outcome, ip, request_id, details, prev_hash, entry_hash, pq_sig, pq_key_id \
+     FROM audit_log";
+
+pub struct DbAuditSink {
+    db: Db,
+    clock: Arc<dyn Clock>,
+    signer: Option<Arc<PqAuditSigner>>,
+    verifying_keys: RwLock<BTreeMap<String, Vec<u8>>>,
+}
+
+impl std::fmt::Debug for DbAuditSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbAuditSink")
+            .field(
+                "signer",
+                &self.signer.as_ref().map(|s| s.key_id().to_owned()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+fn decode_keys(stored: &VerifyingKeys) -> BTreeMap<String, Vec<u8>> {
+    use base64::Engine as _;
+    stored
+        .iter()
+        .filter_map(|(id, b64)| {
+            base64::engine::general_purpose::STANDARD
+                .decode(b64.as_bytes())
+                .ok()
+                .map(|bytes| (id.clone(), bytes))
+        })
+        .collect()
+}
+
+impl DbAuditSink {
+    /// Loads (or on first use creates and seals) the ML-DSA-65 signing key.
+    pub async fn open(
+        db: Db,
+        keys_: &KeyRing,
+        crypto: &CryptoConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, AppError> {
+        use base64::Engine as _;
+        let sealer = Sealer::new(keys_.pq_audit_seal.expose());
+        let mut tx = db.begin_immediate().await?;
+        let mut known: VerifyingKeys = get_json_in(&mut tx, keys::PQ_AUDIT_VERIFYING_KEYS)
+            .await?
+            .unwrap_or_default();
+        let mut signer = None;
+        if crypto.pq_audit_signing {
+            let stored: Option<StoredAuditKey> = get_json_in(&mut tx, keys::PQ_AUDIT_KEY).await?;
+            let loaded = match stored {
+                Some(stored) => {
+                    let sealed = SealedBox::from_bytes(&stored.sealed_seed)?;
+                    let seed = sealer.open(&sealed, &seed_aad(&stored.key_id))?;
+                    let seed: [u8; 32] = seed.as_slice().try_into().map_err(|_| {
+                        AppError::Crypto(CryptoError::InvalidKey("audit seed length".into()))
+                    })?;
+                    let signer = PqAuditSigner::from_seed(&seed);
+                    if signer.key_id() != stored.key_id {
+                        return Err(AppError::Crypto(CryptoError::InvalidKey(
+                            "audit key id mismatch".into(),
+                        )));
+                    }
+                    signer
+                }
+                None => {
+                    let signer = PqAuditSigner::generate();
+                    let sealed = sealer.seal(signer.seed(), &seed_aad(signer.key_id()))?;
+                    let record = StoredAuditKey {
+                        key_id: signer.key_id().to_owned(),
+                        sealed_seed: sealed.to_bytes(),
+                        verifying_key: signer.verifying_key().to_vec(),
+                        created_at: clock.now_unix(),
+                    };
+                    set_json_in(&mut tx, keys::PQ_AUDIT_KEY, &record, clock.now_unix()).await?;
+                    tracing::info!(
+                        key_id = signer.key_id(),
+                        "created ML-DSA-65 audit signing key"
+                    );
+                    signer
+                }
+            };
+            if !known.contains_key(loaded.key_id()) {
+                known.insert(
+                    loaded.key_id().to_owned(),
+                    base64::engine::general_purpose::STANDARD.encode(loaded.verifying_key()),
+                );
+                set_json_in(
+                    &mut tx,
+                    keys::PQ_AUDIT_VERIFYING_KEYS,
+                    &known,
+                    clock.now_unix(),
+                )
+                .await?;
+            }
+            signer = Some(Arc::new(loaded));
+        }
+        tx.commit().await?;
+        Ok(Self {
+            db,
+            clock,
+            signer,
+            verifying_keys: RwLock::new(decode_keys(&known)),
+        })
+    }
+
+    pub fn signer_key_id(&self) -> Option<&str> {
+        self.signer.as_deref().map(PqAuditSigner::key_id)
+    }
+
+    pub async fn status(&self) -> Result<PqAuditStatus, AppError> {
+        let (total, signed): (i64, i64) =
+            sqlx::query_as("SELECT count(*), count(pq_sig) FROM audit_log")
+                .fetch_one(&self.db.read)
+                .await?;
+        Ok(PqAuditStatus {
+            enabled: self.signer.is_some(),
+            algorithm: AUDIT_SIGNATURE_ALGORITHM.to_owned(),
+            key_id: self.signer_key_id().map(str::to_owned),
+            entries_total: u64::try_from(total).unwrap_or(0),
+            entries_signed: u64::try_from(signed).unwrap_or(0),
+        })
+    }
+}
+
+#[async_trait]
+impl AuditSink for DbAuditSink {
+    async fn record(&self, event: AuditEvent) -> Result<i64, AppError> {
+        let details = redact(event.details).to_string();
+        let ts = self.clock.now_unix();
+        let mut tx = self.db.begin_immediate().await?;
+        let prev: Option<(Option<Vec<u8>>,)> =
+            sqlx::query_as("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let prev_hash: [u8; 32] = match prev {
+            None => GENESIS,
+            Some((Some(hash),)) => hash
+                .as_slice()
+                .try_into()
+                .map_err(|_| AppError::Internal("corrupt audit chain head".into()))?,
+            Some((None,)) => return Err(AppError::Internal("audit chain head has no hash".into())),
+        };
+        let (id,): (i64,) = sqlx::query_as(
+            "INSERT INTO audit_log (ts, actor_type, actor_user_id, actor_api_key_id, action, target_type, \
+             target_id, outcome, ip, request_id, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(ts)
+        .bind(event.actor.kind.as_str())
+        .bind(event.actor.user_id.as_ref())
+        .bind(event.actor.api_key_id.as_ref())
+        .bind(&event.action)
+        .bind(&event.target_type)
+        .bind(&event.target_id)
+        .bind(event.outcome.as_str())
+        .bind(&event.ip)
+        .bind(event.request_id.as_ref())
+        .bind(&details)
+        .fetch_one(&mut *tx)
+        .await?;
+        let row = AuditRow {
+            id,
+            ts,
+            actor_type: event.actor.kind.as_str().to_owned(),
+            actor_user_id: event.actor.user_id.map(String::from),
+            actor_api_key_id: event.actor.api_key_id.map(String::from),
+            action: event.action,
+            target_type: event.target_type,
+            target_id: event.target_id,
+            outcome: event.outcome.as_str().to_owned(),
+            ip: event.ip,
+            request_id: event.request_id.map(String::from),
+            details,
+            prev_hash: None,
+            entry_hash: None,
+            pq_sig: None,
+            pq_key_id: None,
+        };
+        let entry_hash = row.hash(&prev_hash)?;
+        let (signature, key_id) = match &self.signer {
+            Some(signer) => (
+                Some(signer.sign_hash(&entry_hash)?),
+                Some(signer.key_id().to_owned()),
+            ),
+            None => (None, None),
+        };
+        sqlx::query("UPDATE audit_log SET prev_hash = ?, entry_hash = ?, pq_sig = ?, pq_key_id = ? WHERE id = ?")
+            .bind(prev_hash.to_vec())
+            .bind(entry_hash.to_vec())
+            .bind(signature)
+            .bind(key_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    async fn list(&self, query: AuditQuery) -> Result<AuditPage, AppError> {
+        let limit = match query.limit {
+            0 => DEFAULT_LIST_LIMIT,
+            n => n.min(MAX_LIST_LIMIT),
+        };
+        let sql = format!(
+            "{SELECT_COLUMNS} WHERE (?1 IS NULL OR id < ?1) \
+             AND (?2 IS NULL OR substr(action, 1, length(?2)) = ?2) \
+             AND (?3 IS NULL OR actor_user_id = ?3) \
+             AND (?4 IS NULL OR target_type = ?4) \
+             AND (?5 IS NULL OR target_id = ?5) \
+             ORDER BY id DESC LIMIT ?6"
+        );
+        let rows: Vec<AuditRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(query.before_id)
+            .bind(query.action_prefix)
+            .bind(query.actor_user_id)
+            .bind(query.target_type)
+            .bind(query.target_id)
+            .bind(i64::from(limit) + 1)
+            .fetch_all(&self.db.read)
+            .await?;
+        let mut items: Vec<AuditRecord> = rows.into_iter().map(AuditRow::into_record).collect();
+        let next_before_id = if items.len() > limit as usize {
+            items.truncate(limit as usize);
+            items.last().map(|r| r.id)
+        } else {
+            None
+        };
+        Ok(AuditPage {
+            items,
+            next_before_id,
+        })
+    }
+
+    async fn verify_chain(&self) -> Result<AuditVerificationReport, AppError> {
+        let keys_ = self.verifying_keys.read().await.clone();
+        let mut report = AuditVerificationReport {
+            valid: true,
+            entries_checked: 0,
+            signatures_verified: 0,
+            unsigned_entries: 0,
+            first_invalid_id: None,
+            failure: None,
+            head_hash: None,
+            verified_at: self.clock.now_unix(),
+        };
+        let mut expected_prev = GENESIS;
+        let mut after_id = 0i64;
+        let sql = format!("{SELECT_COLUMNS} WHERE id > ? ORDER BY id ASC LIMIT ?");
+        loop {
+            let rows: Vec<AuditRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.clone()))
+                .bind(after_id)
+                .bind(VERIFY_PAGE)
+                .fetch_all(&self.db.read)
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                after_id = row.id;
+                if let Err(reason) = check_row(row, &expected_prev, &keys_, &mut report) {
+                    report.valid = false;
+                    report.first_invalid_id = Some(row.id);
+                    report.failure = Some(reason);
+                    return Ok(report);
+                }
+                report.entries_checked += 1;
+                if let Some(hash) = row
+                    .entry_hash
+                    .as_deref()
+                    .and_then(|h| <[u8; 32]>::try_from(h).ok())
+                {
+                    expected_prev = hash;
+                }
+            }
+        }
+        if report.entries_checked > 0 {
+            report.head_hash = Some(hex::encode(expected_prev));
+        }
+        Ok(report)
+    }
+}
+
+fn check_row(
+    row: &AuditRow,
+    expected_prev: &[u8; 32],
+    keys_: &BTreeMap<String, Vec<u8>>,
+    report: &mut AuditVerificationReport,
+) -> Result<(), String> {
+    if row.prev_hash.as_deref() != Some(expected_prev.as_slice()) {
+        return Err("prev_hash does not link to the previous entry".into());
+    }
+    let computed = row.hash(expected_prev).map_err(|e| e.to_string())?;
+    if row.entry_hash.as_deref() != Some(computed.as_slice()) {
+        return Err("entry_hash does not match the entry contents".into());
+    }
+    match (&row.pq_sig, &row.pq_key_id) {
+        (Some(signature), Some(key_id)) => {
+            let Some(public) = keys_.get(key_id) else {
+                return Err(format!("unknown signing key {key_id}"));
+            };
+            if key_id_for(public) != *key_id {
+                return Err(format!("verifying key for {key_id} does not match its id"));
+            }
+            if !verify_audit_signature(public, &computed, signature) {
+                return Err("ML-DSA-65 signature is invalid".into());
+            }
+            report.signatures_verified += 1;
+        }
+        (None, None) => report.unsigned_entries += 1,
+        _ => return Err("signature and key id must be present together".into()),
+    }
+    Ok(())
+}
+
