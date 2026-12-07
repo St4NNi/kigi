@@ -297,3 +297,273 @@ async fn oidc_callback(
     response
 }
 
+#[cfg(test)]
+pub(crate) mod http_testing {
+    //! Drives the full application router like a browser on the same origin.
+
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+    use http_body_util::BodyExt;
+    use secrecy::ExposeSecret;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use crate::auth::session::{self, AuthMethod};
+    use crate::db::users::UserRow;
+    use crate::state::AppState;
+
+    pub const HOST: &str = "127.0.0.1:8080";
+    pub const ORIGIN: &str = "http://127.0.0.1:8080";
+
+    /// A signed-in browser: its session cookie and CSRF token.
+    #[derive(Debug, Clone, Default)]
+    pub struct Browser {
+        pub cookie: Option<String>,
+        pub csrf: Option<String>,
+    }
+
+    impl Browser {
+        /// The same cookie without the CSRF token.
+        pub fn without_csrf(&self) -> Self {
+            Self {
+                cookie: self.cookie.clone(),
+                csrf: None,
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct Reply {
+        pub status: StatusCode,
+        pub headers: HeaderMap,
+        pub json: Value,
+    }
+
+    impl Reply {
+        pub fn set_cookies(&self) -> Vec<String> {
+            self.headers
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// A browser holding the session cookie this reply set.
+        pub fn browser(&self) -> Browser {
+            let cookie = self
+                .set_cookies()
+                .iter()
+                .find(|c| c.starts_with("kigi_session="))
+                .and_then(|c| c.split(';').next())
+                .map(str::to_owned);
+            Browser {
+                cookie,
+                csrf: self.json["csrf_token"].as_str().map(str::to_owned),
+            }
+        }
+    }
+
+    pub async fn call(
+        state: &AppState,
+        method: Method,
+        path: &str,
+        browser: Option<&Browser>,
+        body: Option<Value>,
+    ) -> Reply {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN);
+        if let Some(browser) = browser {
+            if let Some(cookie) = &browser.cookie {
+                builder = builder.header(header::COOKIE, cookie);
+            }
+            if let Some(csrf) = &browser.csrf {
+                builder = builder.header("x-csrf-token", csrf);
+            }
+        }
+        let body = match body {
+            Some(json) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(json.to_string())
+            }
+            None => Body::empty(),
+        };
+        let request = builder.body(body).expect("request");
+        let response = crate::api::router(state.clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Reply {
+            status,
+            headers,
+            json,
+        }
+    }
+
+    /// A browser with a fresh session for `user`.
+    pub async fn sign_in(state: &AppState, user: &UserRow) -> Browser {
+        let issued = session::issue(state, user, AuthMethod::Local, None, None)
+            .await
+            .expect("session");
+        Browser {
+            cookie: Some(format!("kigi_session={}", issued.token.expose_secret())),
+            csrf: Some(issued.csrf_token),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use serde_json::json;
+
+    use super::http_testing::{Browser, call};
+    use crate::auth::principal::UserRole;
+    use crate::auth::session::testing::{self, PASSWORD};
+    use crate::auth::setup::init_setup_token;
+
+    #[tokio::test]
+    async fn health_and_status_are_public() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let health = call(state, Method::GET, "/healthz", None, None).await;
+        assert_eq!(health.status, 200);
+        assert_eq!(health.json["status"], "ok");
+        assert_eq!(health.json["uptime_secs"], 0);
+        let status = call(state, Method::GET, "/auth/status", None, None).await;
+        assert_eq!(status.status, 200);
+        assert_eq!(status.json["setup_required"], true);
+        assert_eq!(status.json["local_login"], "enabled");
+        assert_eq!(status.json["oidc_enabled"], false);
+        assert_eq!(status.json["pq_tls_active"], true);
+        assert_eq!(status.json["pq_preferred_group"], "X25519MLKEM768");
+        assert!(status.json["oidc_display_name"].is_string());
+    }
+
+    #[tokio::test]
+    async fn setup_login_and_logout_flow() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let token = init_setup_token(&state.db, state.clock.as_ref())
+            .await
+            .expect("init")
+            .expect("token");
+        let mut body = json!({
+            "setup_token": "f".repeat(64),
+            "login": "root",
+            "display_name": "Root",
+            "password": PASSWORD,
+        });
+        let wrong = call(state, Method::POST, "/auth/setup", None, Some(body.clone())).await;
+        assert_eq!(wrong.status, 401);
+        body["setup_token"] = json!(token);
+        let created = call(state, Method::POST, "/auth/setup", None, Some(body.clone())).await;
+        assert_eq!(created.status, 201, "{:?}", created.json);
+        assert_eq!(created.json["user"]["role"], "admin");
+        assert_eq!(created.json["user"]["auth_method"], "setup");
+        assert_eq!(created.json["user"]["policy_id"], "policy_default");
+        assert!(created.json["csrf_token"].is_string());
+        let cookies = created.set_cookies();
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with("kigi_session=") && c.contains("HttpOnly"))
+        );
+        assert_eq!(created.headers["cache-control"], "no-store");
+        let again = call(state, Method::POST, "/auth/setup", None, Some(body)).await;
+        assert_eq!(again.status, 409);
+        let status = call(state, Method::GET, "/auth/status", None, None).await;
+        assert_eq!(status.json["setup_required"], false);
+
+        let bad = json!({ "login": "root", "password": "wrong password!" });
+        let denied = call(state, Method::POST, "/auth/login", None, Some(bad)).await;
+        assert_eq!(denied.status, 401);
+        assert_eq!(denied.json["error"]["code"], "unauthorized");
+        let good = json!({ "login": "root", "password": PASSWORD });
+        let signed_in = call(state, Method::POST, "/auth/login", None, Some(good)).await;
+        assert_eq!(signed_in.status, 200);
+        assert_eq!(signed_in.json["user"]["login"], "root");
+        assert_eq!(signed_in.json["user"]["auth_method"], "local");
+        let browser = signed_in.browser();
+        let me = call(state, Method::GET, "/api/portal/me", Some(&browser), None).await;
+        assert_eq!(me.status, 200);
+
+        let forged = call(
+            state,
+            Method::POST,
+            "/auth/logout",
+            Some(&browser.without_csrf()),
+            None,
+        )
+        .await;
+        assert_eq!(forged.status, 403);
+        let out = call(state, Method::POST, "/auth/logout", Some(&browser), None).await;
+        assert_eq!(out.status, 204);
+        assert!(out.set_cookies().iter().any(|c| c.contains("Max-Age=0")));
+        let me = call(state, Method::GET, "/api/portal/me", Some(&browser), None).await;
+        assert_eq!(me.status, 401);
+        let anonymous = call(
+            state,
+            Method::POST,
+            "/auth/logout",
+            Some(&Browser::default()),
+            None,
+        )
+        .await;
+        assert_eq!(anonymous.status, 204);
+    }
+
+    #[tokio::test]
+    async fn malformed_bodies_use_the_portal_error_format() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        testing::user(state, "una", UserRole::User).await;
+        let extra = json!({ "login": "una", "password": PASSWORD, "role": "admin" });
+        let reply = call(state, Method::POST, "/auth/login", None, Some(extra)).await;
+        assert_eq!(reply.status, 400);
+        assert_eq!(reply.json["error"]["code"], "bad_request");
+    }
+
+    #[tokio::test]
+    async fn oidc_endpoints_fail_safely_when_disabled() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let login = call(
+            state,
+            Method::GET,
+            "/auth/oidc/login?return_to=/x",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(login.status, 404);
+        let callback = call(
+            state,
+            Method::GET,
+            "/auth/oidc/callback?code=c&state=s",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(callback.status, 302);
+        assert_eq!(callback.headers["location"], "/login?error=bad_request");
+        assert!(
+            callback
+                .set_cookies()
+                .iter()
+                .any(|c| c.starts_with("kigi_oidc=") && c.contains("Max-Age=0"))
+        );
+    }
+}
