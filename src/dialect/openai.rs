@@ -335,3 +335,377 @@ pub fn encode_embed_request(request: &EmbedRequest, upstream_model: &str) -> Val
     }
     body
 }
+
+/// Usage from an OpenAI `usage` object. Cached prompt tokens are part of
+/// `prompt_tokens` upstream; they move to `cache_read_input_tokens` here.
+pub fn decode_usage(usage: &Value) -> Usage {
+    let count = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
+    let prompt = count(usage.get("prompt_tokens"));
+    let cached = count(usage.pointer("/prompt_tokens_details/cached_tokens"));
+    Usage {
+        input_tokens: prompt.saturating_sub(cached),
+        output_tokens: count(usage.get("completion_tokens")),
+        cache_read_input_tokens: cached.min(prompt),
+        cache_creation_input_tokens: 0,
+        reasoning_tokens: count(usage.pointer("/completion_tokens_details/reasoning_tokens")),
+    }
+}
+
+pub fn decode_finish_reason(reason: &str) -> FinishReason {
+    match reason {
+        "stop" => FinishReason::Stop,
+        "length" => FinishReason::Length,
+        "tool_calls" | "function_call" => FinishReason::ToolCalls,
+        "content_filter" => FinishReason::ContentFilter,
+        other => FinishReason::Other(other.to_owned()),
+    }
+}
+
+fn truncate(message: &str) -> String {
+    message.chars().take(MAX_MESSAGE_CHARS).collect()
+}
+
+/// Maps an upstream error status and body (OpenAI `{"error": {...}}`, Ollama
+/// `{"error": "..."}`) to a [`ProviderError`]. 401/403 never keep the body.
+pub fn decode_error(status: u16, body: &str, retry_after_secs: Option<u64>) -> ProviderError {
+    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    let error = parsed.as_ref().map(|v| v.get("error").unwrap_or(v));
+    classify_error(status, error, retry_after_secs)
+}
+
+fn classify_error(
+    status: u16,
+    error: Option<&Value>,
+    retry_after_secs: Option<u64>,
+) -> ProviderError {
+    let field = |key: &str| error.and_then(|e| e.get(key)).and_then(Value::as_str);
+    let message = field("message")
+        .or_else(|| error.and_then(Value::as_str))
+        .map_or_else(|| format!("HTTP {status}"), truncate);
+    let code = field("code").or_else(|| field("type")).unwrap_or("");
+    let text = format!("{code} {message}").to_ascii_lowercase();
+    let context = [
+        "context_length",
+        "context length",
+        "context window",
+        "maximum context",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle));
+    match status {
+        401 | 403 => ProviderError::Auth(format!("HTTP {status}")),
+        429 => ProviderError::RateLimited {
+            retry_after_secs,
+            message,
+        },
+        404 if text.contains("model") => ProviderError::ModelNotFound(message),
+        529 => ProviderError::Overloaded(message),
+        503 if text.contains("overload") => ProviderError::Overloaded(message),
+        400 | 413 | 422 if context => ProviderError::ContextLength(message),
+        400 | 422 if text.contains("content_filter") || text.contains("content_policy") => {
+            ProviderError::ContentFilter(message)
+        }
+        400 | 413 | 422 => ProviderError::InvalidRequest(message),
+        _ => ProviderError::Http { status, message },
+    }
+}
+
+/// An `{"error": ...}` object sent inside a stream.
+fn stream_error(error: &Value) -> ProviderError {
+    let status = error
+        .get("code")
+        .and_then(Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|code| (400..600).contains(code))
+        .unwrap_or(502);
+    classify_error(status, Some(error), None)
+}
+
+#[derive(Debug)]
+struct ToolSlot {
+    upstream_index: u64,
+    id: String,
+}
+
+/// Decodes one streamed response, chunk by chunk. The finish reason is held
+/// back until [`StreamDecoder::finish`] so that it follows the final usage.
+#[derive(Debug)]
+pub struct StreamDecoder {
+    reasoning_fields: &'static [&'static str],
+    fallback_id: String,
+    fallback_model: String,
+    started: bool,
+    tools: Vec<ToolSlot>,
+    finish: Option<FinishReason>,
+}
+
+impl StreamDecoder {
+    /// `fallback_id` / `fallback_model` fill `Start` when chunks omit them.
+    pub fn new(
+        reasoning_fields: &'static [&'static str],
+        fallback_id: impl Into<String>,
+        fallback_model: impl Into<String>,
+    ) -> Self {
+        Self {
+            reasoning_fields,
+            fallback_id: fallback_id.into(),
+            fallback_model: fallback_model.into(),
+            started: false,
+            tools: Vec::new(),
+            finish: None,
+        }
+    }
+
+    /// One Chat Completions chunk (an SSE `data:` payload other than `[DONE]`).
+    pub fn decode_chat_sse_chunk(&mut self, data: &str) -> Result<Vec<ChatEvent>, ProviderError> {
+        let (chunk, mut events) = self.open_chunk(data)?;
+        for choice in first_choices(&chunk) {
+            let delta = &choice["delta"];
+            let reasoning = self
+                .reasoning_fields
+                .iter()
+                .find_map(|field| delta[*field].as_str().filter(|s| !s.is_empty()));
+            if let Some(text) = reasoning {
+                events.push(ChatEvent::ReasoningDelta { text: text.into() });
+            }
+            if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
+                events.push(ChatEvent::TextDelta { text: text.into() });
+            }
+            if let Some(calls) = delta["tool_calls"].as_array() {
+                for (position, call) in calls.iter().enumerate() {
+                    self.tool_call(position, call, &mut events);
+                }
+            }
+            self.note_finish(choice);
+        }
+        push_usage(&chunk, &mut events);
+        Ok(events)
+    }
+
+    /// One legacy Completions chunk.
+    pub fn decode_completion_sse_chunk(
+        &mut self,
+        data: &str,
+    ) -> Result<Vec<ChatEvent>, ProviderError> {
+        let (chunk, mut events) = self.open_chunk(data)?;
+        for choice in first_choices(&chunk) {
+            if let Some(text) = choice["text"].as_str().filter(|s| !s.is_empty()) {
+                events.push(ChatEvent::TextDelta { text: text.into() });
+            }
+            self.note_finish(choice);
+        }
+        push_usage(&chunk, &mut events);
+        Ok(events)
+    }
+
+    /// The held-back `Finish`, once the stream ended. `stop` becomes
+    /// `tool_calls` when the response made tool calls.
+    pub fn finish(&mut self) -> Option<ChatEvent> {
+        let reason = match self.finish.take()? {
+            FinishReason::Stop if !self.tools.is_empty() => FinishReason::ToolCalls,
+            reason => reason,
+        };
+        Some(ChatEvent::Finish { reason })
+    }
+
+    pub fn saw_finish(&self) -> bool {
+        self.finish.is_some()
+    }
+
+    fn open_chunk(&mut self, data: &str) -> Result<(Value, Vec<ChatEvent>), ProviderError> {
+        let chunk: Value = serde_json::from_str(data)
+            .map_err(|_| ProviderError::Decode("invalid JSON in stream chunk".into()))?;
+        if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
+            return Err(stream_error(error));
+        }
+        let mut events = Vec::new();
+        if !self.started {
+            self.started = true;
+            let text =
+                |key: &str, fallback: &str| chunk[key].as_str().unwrap_or(fallback).to_owned();
+            events.push(ChatEvent::Start {
+                id: text("id", &self.fallback_id),
+                model: text("model", &self.fallback_model),
+                created: chunk["created"].as_i64(),
+            });
+        }
+        Ok((chunk, events))
+    }
+
+    fn note_finish(&mut self, choice: &Value) {
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            self.finish = Some(decode_finish_reason(reason));
+        }
+    }
+
+    /// Maps upstream tool call indices to call order. A new `id` always opens a
+    /// new call, which also copes with servers that reuse index 0 for every call.
+    fn tool_call(&mut self, position: usize, call: &Value, events: &mut Vec<ChatEvent>) {
+        let upstream_index = call["index"].as_u64().unwrap_or(position as u64);
+        let id = call["id"].as_str().filter(|s| !s.is_empty());
+        let name = call["function"]["name"].as_str().unwrap_or("");
+        let existing = match id {
+            Some(id) => self.tools.iter().position(|slot| slot.id == id),
+            None => self
+                .tools
+                .iter()
+                .rposition(|s| s.upstream_index == upstream_index),
+        };
+        let index = match existing {
+            Some(index) => index,
+            None => {
+                let id = id.map_or_else(|| format!("call_{}", self.tools.len()), str::to_owned);
+                self.tools.push(ToolSlot {
+                    upstream_index,
+                    id: id.clone(),
+                });
+                let index = self.tools.len() - 1;
+                events.push(ChatEvent::ToolCallStart {
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    id,
+                    name: name.to_owned(),
+                });
+                index
+            }
+        };
+        let arguments = match &call["function"]["arguments"] {
+            Value::String(text) => text.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        if !arguments.is_empty() {
+            events.push(ChatEvent::ToolCallDelta {
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                arguments,
+            });
+        }
+    }
+}
+
+/// Choices with index 0 (only `n = 1` is supported).
+fn first_choices(chunk: &Value) -> impl Iterator<Item = &Value> {
+    chunk["choices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|choice| choice["index"].as_u64().unwrap_or(0) == 0)
+}
+
+fn push_usage(chunk: &Value, events: &mut Vec<ChatEvent>) {
+    if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
+        events.push(ChatEvent::Usage(decode_usage(usage)));
+    }
+}
+
+#[derive(Deserialize)]
+struct EmbedWire {
+    #[serde(default)]
+    model: Option<String>,
+    data: Vec<EmbedItem>,
+    #[serde(default)]
+    usage: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct EmbedItem {
+    #[serde(default)]
+    index: Option<u32>,
+    embedding: Vec<f32>,
+}
+
+/// Embeddings response body -> [`EmbedResponse`], sorted by input index.
+pub fn decode_embed_response(
+    body: &[u8],
+    fallback_model: &str,
+) -> Result<EmbedResponse, ProviderError> {
+    let wire: EmbedWire = serde_json::from_slice(body)
+        .map_err(|_| ProviderError::Decode("invalid embeddings response".into()))?;
+    let mut data: Vec<Embedding> = wire
+        .data
+        .into_iter()
+        .enumerate()
+        .map(|(position, item)| Embedding {
+            index: item
+                .index
+                .unwrap_or_else(|| u32::try_from(position).unwrap_or(u32::MAX)),
+            vector: item.embedding,
+        })
+        .collect();
+    data.sort_by_key(|embedding| embedding.index);
+    Ok(EmbedResponse {
+        model: wire.model.unwrap_or_else(|| fallback_model.to_owned()),
+        data,
+        usage: wire.usage.as_ref().map(decode_usage).unwrap_or_default(),
+    })
+}
+
+/// `GET /models` body -> discovered models. Reads the context window and
+/// capabilities that vLLM, llama.cpp, Groq, Together and OpenRouter report.
+pub fn decode_models_list(body: &[u8]) -> Result<Vec<DiscoveredModel>, ProviderError> {
+    let list: Value = serde_json::from_slice(body)
+        .map_err(|_| ProviderError::Decode("invalid model list".into()))?;
+    let data = list["data"]
+        .as_array()
+        .ok_or_else(|| ProviderError::Decode("model list has no data array".into()))?;
+    Ok(data.iter().filter_map(decode_model).collect())
+}
+
+fn decode_model(entry: &Value) -> Option<DiscoveredModel> {
+    let id = entry["id"].as_str()?.to_owned();
+    let number = |pointer: &str| {
+        let value = entry.pointer(pointer).and_then(Value::as_u64)?;
+        u32::try_from(value).ok()
+    };
+    let context_window = ["/context_length", "/max_model_len", "/context_window"]
+        .into_iter()
+        .chain(["/meta/n_ctx_train"])
+        .find_map(number);
+    let listed = |pointer: &str, item: &str| {
+        let values = entry.pointer(pointer).and_then(Value::as_array);
+        values.is_some_and(|values| values.iter().any(|v| v == item))
+    };
+    let mut capabilities = Vec::new();
+    for (pointer, item, capability) in [
+        ("/supported_parameters", "tools", ModelCapability::Tools),
+        (
+            "/supported_parameters",
+            "reasoning",
+            ModelCapability::Reasoning,
+        ),
+        (
+            "/supported_parameters",
+            "response_format",
+            ModelCapability::JsonMode,
+        ),
+        (
+            "/supported_parameters",
+            "structured_outputs",
+            ModelCapability::JsonSchema,
+        ),
+        (
+            "/architecture/input_modalities",
+            "image",
+            ModelCapability::Vision,
+        ),
+    ] {
+        if listed(pointer, item) {
+            capabilities.push(capability);
+        }
+    }
+    let embedding = matches!(entry["type"].as_str(), Some("embedding" | "embeddings"))
+        || id.to_ascii_lowercase().contains("embed");
+    Some(DiscoveredModel {
+        display_name: entry["name"].as_str().map(str::to_owned),
+        kind: if embedding {
+            ModelKind::Embedding
+        } else {
+            ModelKind::Chat
+        },
+        capabilities,
+        context_window,
+        max_output_tokens: number("/top_provider/max_completion_tokens"),
+        owned_by: entry["owned_by"].as_str().map(str::to_owned),
+        id,
+    })
+}
+
