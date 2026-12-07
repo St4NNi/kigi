@@ -493,3 +493,287 @@ async fn put_access(
     .await;
     Ok(Json(AccessResponse { access }))
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use axum::{Extension, Router};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::auth::principal::UserRole;
+    use crate::db::mcp::NewServer;
+    use crate::mcp::hub::testing::{Harness, harness, session, upstream};
+
+    /// The admin routes with an admin session principal already attached.
+    pub(crate) async fn admin_app(h: &Harness, router: Router<AppState>) -> Router {
+        let admin = session(UserRole::Admin);
+        sqlx::query("INSERT INTO users (id, login, role, created_at, updated_at) VALUES (?, ?, 'admin', 0, 0)")
+            .bind(&admin.user_id)
+            .bind(&admin.login)
+            .execute(&h.state.db.write)
+            .await
+            .expect("admin user");
+        router.layer(Extension(admin)).with_state(h.state.clone())
+    }
+
+    pub(crate) async fn send(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            request = request.header("content-type", "application/json");
+        }
+        let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+        let response = app
+            .clone()
+            .oneshot(request.body(body).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn only_http_servers_with_allowed_urls_can_be_created() {
+        let h = harness().await;
+        let app = admin_app(&h, routes()).await;
+        for transport in ["stdio", "builtin"] {
+            let (status, body) = send(
+                &app,
+                Method::POST,
+                "/api/admin/mcp/servers",
+                Some(json!({ "slug": "x", "transport": transport, "url": "http://127.0.0.1:9/" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{transport}: {body}");
+        }
+        let (status, _) = send(
+            &app,
+            Method::POST,
+            "/api/admin/mcp/servers",
+            Some(json!({ "slug": "x", "transport": "stdio", "command": "/bin/sh" })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "unknown fields are rejected"
+        );
+        for (url, scope) in [
+            ("http://169.254.169.254/mcp", "public"),
+            ("http://10.0.0.5/mcp", "loopback"),
+            ("http://127.0.0.1:8080/mcp", "loopback"),
+            ("file:///etc/passwd", "loopback"),
+        ] {
+            let (status, body) = send(
+                &app,
+                Method::POST,
+                "/api/admin/mcp/servers",
+                Some(
+                    json!({ "slug": "x", "transport": "http", "url": url, "network_scope": scope }),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{url}: {body}");
+        }
+        let (status, _) = send(
+            &app,
+            Method::POST,
+            "/api/admin/mcp/servers",
+            Some(
+                json!({ "slug": "x", "transport": "http", "url": "http://127.0.0.1:9/",
+                "headers": { "Authorization": "Bearer leak" } }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "credentials belong in auth_secret"
+        );
+        assert_eq!(
+            h.repo().list_servers().await.expect("list").len(),
+            1,
+            "only search"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_sync_approve_grant_and_delete() {
+        let h = harness().await;
+        let up = upstream().await;
+        let app = admin_app(&h, routes()).await;
+        let (status, created) = send(
+            &app,
+            Method::POST,
+            "/api/admin/mcp/servers",
+            Some(
+                json!({ "slug": "up", "transport": "http", "url": up.url, "enabled": true,
+                "auth_secret": "s3cret-token", "auto_approve": true }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let server = &created["server"];
+        assert!(!created.to_string().contains("s3cret-token"));
+        assert_eq!(server["has_auth_secret"], true);
+        assert_eq!(server["tools"][0]["qualified_name"], "up__echo");
+        assert_eq!(server["tools"][0]["pinned"], true);
+        let id = server["id"].as_str().expect("id").to_owned();
+
+        *up.description.lock().expect("lock") = "changed".into();
+        let (status, synced) = send(
+            &app,
+            Method::POST,
+            &format!("/api/admin/mcp/servers/{id}/sync"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{synced}");
+        assert_eq!(synced["tools_changed"], 1);
+        assert_eq!(synced["server"]["tools"][0]["pinned"], false);
+
+        let (status, approved) = send(
+            &app,
+            Method::POST,
+            &format!("/api/admin/mcp/servers/{id}/tools/echo/approve"),
+            Some(json!({ "auto_run": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["tool"]["pinned"], true);
+        assert_eq!(approved["tool"]["auto_run"], true);
+
+        let uri = format!("/api/admin/mcp/servers/{id}/access");
+        let (status, _) = send(
+            &app,
+            Method::PUT,
+            &uri,
+            Some(json!({ "grants": [
+            { "policy_id": "policy_default", "allowed_tools": ["a*b"] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, access) = send(
+            &app,
+            Method::PUT,
+            &uri,
+            Some(json!({ "grants": [
+            { "policy_id": "policy_default", "allowed_tools": ["ec*"] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{access}");
+        assert_eq!(access["access"][0]["allowed_tools"][0], "ec*");
+
+        let (status, patched) = send(
+            &app,
+            Method::PATCH,
+            &format!("/api/admin/mcp/servers/{id}"),
+            Some(json!({ "auth_secret": "", "network_scope": "public" })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "loopback URL in public scope: {patched}"
+        );
+        let (status, patched) = send(
+            &app,
+            Method::PATCH,
+            &format!("/api/admin/mcp/servers/{id}"),
+            Some(json!({ "auth_secret": "", "name": "Renamed" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["server"]["has_auth_secret"], false);
+        assert_eq!(patched["server"]["name"], "Renamed");
+
+        let (status, list) = send(&app, Method::GET, "/api/admin/mcp/servers", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["servers"].as_array().expect("servers").len(), 2);
+        let (status, _) = send(
+            &app,
+            Method::DELETE,
+            &format!("/api/admin/mcp/servers/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let audit = h
+            .state
+            .audit
+            .list(crate::state::AuditQuery {
+                limit: 50,
+                action_prefix: Some("mcp.".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("audit");
+        assert!(audit.items.len() >= 6);
+    }
+
+    #[tokio::test]
+    async fn builtin_and_config_servers_are_protected() {
+        let h = harness().await;
+        let app = admin_app(&h, routes()).await;
+        let builtin = h
+            .repo()
+            .find_by_config_key(search::SERVER_SLUG)
+            .await
+            .expect("query")
+            .expect("builtin");
+        let uri = format!("/api/admin/mcp/servers/{}", builtin.id);
+        let (status, _) = send(&app, Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(&app, Method::PATCH, &uri, Some(json!({ "enabled": true }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let config_server = h
+            .repo()
+            .insert_server(NewServer {
+                slug: "tools".into(),
+                name: "tools".into(),
+                transport: McpTransport::Stdio,
+                url: None,
+                network_scope: NetworkScope::Loopback,
+                auth_secret_id: None,
+                headers: Default::default(),
+                config_key: Some("tools".into()),
+                enabled: false,
+                source: McpSource::Config,
+                tool_timeout_ms: 1_000,
+            })
+            .await
+            .expect("config server");
+        let uri = format!("/api/admin/mcp/servers/{}", config_server.id);
+        let (status, _) = send(
+            &app,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "url": "http://127.0.0.1:9/" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, body) =
+            send(&app, Method::PATCH, &uri, Some(json!({ "enabled": true }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["server"]["enabled"], true);
+        let (status, _) = send(&app, Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+}
