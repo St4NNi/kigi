@@ -1,10 +1,473 @@
 //! `/api/admin/backends` including test, discover and probe-local.
-//! Owned by the routing, discovery and health workstream.
+//!
+//! Live router state (loaded models, discovery cache) comes from an
+//! `Extension<Arc<RouterCatalog>>` layer; without it the handlers fall back
+//! to the database and the plain provider factory.
 
-use axum::Router;
+use std::sync::Arc;
+use std::time::Instant;
 
-use crate::state::AppState;
+use axum::extract::{Path, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::routing::{get, patch, post};
+use axum::{Extension, Json, Router};
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::api::dto::routing::{
+    BackendDto, BackendListResponse, BackendRequest, BackendResponse, BackendTestResponse,
+    DiscoverResponse, ProbeLocalResponse,
+};
+use crate::api::{ApiError, RequestContext, RequireAdmin};
+use crate::auth::principal::Principal;
+use crate::db::backends::{self, BackendRecord, default_priority};
+use crate::error::AppError;
+use crate::ids::BackendId;
+use crate::llm::{LoadedModelInfo, ProviderError};
+use crate::net::HttpClientOptions;
+use crate::providers::{LlmProvider, presets};
+use crate::router::catalog::{RouterCatalog, reveal_snapshot};
+use crate::router::discovery::{discover_backend, probe_local_candidates};
+use crate::state::{AppState, AuditActor, AuditEvent, AuditOutcome};
+
+type LiveRouter = Option<Extension<Arc<RouterCatalog>>>;
+
+/// Headers that carry credentials belong in the encrypted `api_key`.
+const CREDENTIAL_HEADERS: [&str; 6] = [
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "cookie",
+];
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/admin/backends", get(list).post(create))
+        .route("/api/admin/backends/probe-local", post(probe_local))
+        .route("/api/admin/backends/{id}", patch(update).delete(remove))
+        .route("/api/admin/backends/{id}/test", post(test_backend))
+        .route("/api/admin/backends/{id}/discover", post(discover))
+}
+
+/// Appends a successful admin action to the audit log.
+pub(super) async fn record_audit(
+    state: &AppState,
+    admin: &Principal,
+    ctx: &RequestContext,
+    action: &str,
+    target: (&str, &str),
+    details: Value,
+) -> Result<(), AppError> {
+    let mut event = AuditEvent::new(
+        AuditActor::user(admin.user_id.clone()),
+        action,
+        AuditOutcome::Success,
+    )
+    .target(target.0, target.1)
+    .details(details)
+    .request_id(ctx.request_id.clone());
+    if let Some(ip) = ctx.client_ip {
+        event = event.ip(ip.to_string());
+    }
+    state.audit.record(event).await?;
+    Ok(())
+}
+
+fn bad(message: impl Into<String>) -> AppError {
+    AppError::bad_request(message)
+}
+
+fn loaded(router: &LiveRouter, id: &BackendId) -> Vec<LoadedModelInfo> {
+    router
+        .as_ref()
+        .map(|Extension(router)| router.loaded_models_for_backend(id))
+        .unwrap_or_default()
+}
+
+async fn provider_for(
+    state: &AppState,
+    router: &LiveRouter,
+    record: &BackendRecord,
+) -> Result<Arc<dyn LlmProvider>, AppError> {
+    match router {
+        Some(Extension(router)) => router.build_provider(record).await,
+        None => {
+            let snapshot = reveal_snapshot(record, state.secrets.as_ref()).await?;
+            state.providers.build(snapshot).map_err(AppError::Upstream)
+        }
+    }
+}
+
+fn positive(value: i64, field: &str) -> Result<u64, AppError> {
+    u64::try_from(value)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| bad(format!("{field} must be positive")))
+}
+
+/// Copies the fields present in `req` onto `record`.
+fn apply(record: &mut BackendRecord, req: &BackendRequest) -> Result<(), AppError> {
+    if let Some(name) = &req.name {
+        record.name = name.trim().to_owned();
+    }
+    if let Some(kind) = req.kind {
+        record.kind = kind;
+    }
+    if let Some(preset) = &req.preset {
+        record.preset.clone_from(preset);
+    }
+    if let Some(base_url) = &req.base_url {
+        record.base_url = base_url.trim().to_owned();
+    }
+    if let Some(scope) = req.network_scope {
+        record.network_scope = scope;
+    }
+    if let Some(headers) = &req.headers {
+        record.headers.clone_from(headers);
+    }
+    if let Some(params) = &req.extra_params {
+        record.extra_params.clone_from(params);
+    }
+    if let Some(version) = &req.api_version {
+        record.api_version.clone_from(version);
+    }
+    if let Some(weight) = req.weight {
+        record.weight =
+            u32::try_from(weight).map_err(|_| bad("weight must be between 0 and 4294967295"))?;
+    }
+    if let Some(max) = req.max_concurrency {
+        record.max_concurrency = max
+            .map(|n| {
+                u32::try_from(n)
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| bad("max_concurrency must be positive"))
+            })
+            .transpose()?;
+    }
+    for (value, field, slot) in [
+        (
+            req.connect_timeout_ms,
+            "connect_timeout_ms",
+            &mut record.connect_timeout_ms,
+        ),
+        (
+            req.first_byte_timeout_ms,
+            "first_byte_timeout_ms",
+            &mut record.first_byte_timeout_ms,
+        ),
+        (
+            req.idle_timeout_ms,
+            "idle_timeout_ms",
+            &mut record.idle_timeout_ms,
+        ),
+        (
+            req.total_timeout_ms,
+            "total_timeout_ms",
+            &mut record.total_timeout_ms,
+        ),
+    ] {
+        if let Some(value) = value {
+            *slot = positive(value, field)?;
+        }
+    }
+    record.enabled = req.enabled.unwrap_or(record.enabled);
+    record.is_local = req.is_local.unwrap_or(record.is_local);
+    record.priority = req.priority.unwrap_or(record.priority);
+    record.discovery_enabled = req.discovery_enabled.unwrap_or(record.discovery_enabled);
+    Ok(())
+}
+
+/// Static checks; returns the parsed base URL.
+fn validate(record: &BackendRecord) -> Result<Url, AppError> {
+    let name = &record.name;
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(bad("name must be 1 to 64 printable characters"));
+    }
+    if let Some(id) = &record.preset {
+        let preset = presets::find(id).ok_or_else(|| bad(format!("unknown preset {id:?}")))?;
+        if preset.kind != record.kind {
+            return Err(bad("preset does not match kind"));
+        }
+    }
+    let url = Url::parse(&record.base_url).map_err(|e| bad(format!("base_url: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") || url.query().is_some() {
+        return Err(bad("base_url must be an http(s) URL without a query"));
+    }
+    for (name, value) in &record.headers {
+        if CREDENTIAL_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+            return Err(bad(format!(
+                "header {name} carries credentials; use api_key"
+            )));
+        }
+        HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| bad(format!("invalid header name {name:?}")))?;
+        HeaderValue::from_str(value)
+            .map_err(|_| bad(format!("invalid value for header {name}")))?;
+    }
+    let param_ok = |p: &String| {
+        (1..=64).contains(&p.len())
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+    };
+    if !record.extra_params.iter().all(param_ok) {
+        return Err(bad("extra_params must be plain field names"));
+    }
+    if record
+        .api_version
+        .as_ref()
+        .is_some_and(|v| v.is_empty() || v.len() > 64)
+    {
+        return Err(bad("api_version must be 1 to 64 characters"));
+    }
+    Ok(url)
+}
+
+/// Resolves the URL and rejects it unless every address fits the scope.
+async fn check_url(state: &AppState, record: &BackendRecord, url: &Url) -> Result<(), AppError> {
+    let client = state
+        .http
+        .build(&HttpClientOptions::new(record.network_scope))?;
+    client
+        .check(url)
+        .await
+        .map_err(|err| bad(format!("base_url: {err}")))
+}
+
+async fn list(
+    State(state): State<AppState>,
+    RequireAdmin(_): RequireAdmin,
+    router: LiveRouter,
+) -> Result<Json<BackendListResponse>, ApiError> {
+    let backends = backends::list(&state.db)
+        .await?
+        .into_iter()
+        .map(|record| {
+            let loaded = loaded(&router, &record.id);
+            BackendDto::new(record, loaded)
+        })
+        .collect();
+    Ok(Json(BackendListResponse { backends }))
+}
+
+async fn create(
+    State(state): State<AppState>,
+    RequireAdmin(admin): RequireAdmin,
+    ctx: RequestContext,
+    Json(req): Json<BackendRequest>,
+) -> Result<(StatusCode, Json<BackendResponse>), ApiError> {
+    let preset = match req.preset.clone().flatten() {
+        Some(id) => Some(presets::find(&id).ok_or_else(|| bad(format!("unknown preset {id:?}")))?),
+        None => None,
+    };
+    let kind = req
+        .kind
+        .or(preset.map(|p| p.kind))
+        .ok_or_else(|| bad("kind is required"))?;
+    let base_url = req
+        .base_url
+        .clone()
+        .or_else(|| preset.map(|p| p.default_base_url.to_owned()))
+        .ok_or_else(|| bad("base_url is required"))?;
+    let scope = req
+        .network_scope
+        .or(preset.map(|p| p.network_scope))
+        .unwrap_or_default();
+    let name = req.name.clone().ok_or_else(|| bad("name is required"))?;
+    let mut record = BackendRecord::new(name, kind, base_url, scope, state.clock.now_unix());
+    apply(&mut record, &req)?;
+    if req.priority.is_none() {
+        record.priority = default_priority(record.is_local);
+    }
+    if req.discovery_enabled.is_none() {
+        record.discovery_enabled = record.is_local;
+    }
+    let url = validate(&record)?;
+    check_url(&state, &record, &url).await?;
+    let api_key = req
+        .api_key
+        .filter(|key| !key.is_empty())
+        .map(SecretString::from);
+    backends::insert_with_key(&state.db, state.secrets.as_ref(), &mut record, api_key).await?;
+    let details = json!({
+        "name": record.name,
+        "kind": record.kind,
+        "base_url": record.base_url,
+        "network_scope": record.network_scope,
+    });
+    let target = ("backend", record.id.as_str());
+    record_audit(&state, &admin, &ctx, "backend.create", target, details).await?;
+    state.catalog.reload().await?;
+    let backend = BackendDto::new(record, Vec::new());
+    Ok((StatusCode::CREATED, Json(BackendResponse { backend })))
+}
+
+async fn update(
+    State(state): State<AppState>,
+    RequireAdmin(admin): RequireAdmin,
+    ctx: RequestContext,
+    router: LiveRouter,
+    Path(id): Path<BackendId>,
+    Json(req): Json<BackendRequest>,
+) -> Result<Json<BackendResponse>, ApiError> {
+    let mut record = backends::get(&state.db, &id)
+        .await?
+        .ok_or_else(|| AppError::not_found("backend"))?;
+    let before = (record.base_url.clone(), record.network_scope);
+    apply(&mut record, &req)?;
+    let url = validate(&record)?;
+    if before != (record.base_url.clone(), record.network_scope) {
+        check_url(&state, &record, &url).await?;
+    }
+    let old_secret = record.api_key_secret_id.clone();
+    let mut removed = None;
+    match req.api_key.as_deref() {
+        None => {}
+        Some("") => removed = record.api_key_secret_id.take(),
+        Some(key) => {
+            let value = SecretString::from(key.to_owned());
+            let secrets = state.secrets.as_ref();
+            let stored = backends::store_api_key(secrets, old_secret.as_ref(), value).await?;
+            record.api_key_secret_id = Some(stored);
+        }
+    }
+    let now = state.clock.now_unix();
+    if let Err(err) = backends::update(&state.db, &record, now).await {
+        if let (None, Some(created)) = (&old_secret, &record.api_key_secret_id)
+            && let Err(cleanup) = state.secrets.delete(created).await
+        {
+            tracing::warn!(error = %cleanup, "could not remove an unused backend secret");
+        }
+        return Err(err.into());
+    }
+    if let Some(secret_id) = removed {
+        state.secrets.delete(&secret_id).await?;
+    }
+    record.updated_at = now;
+    let details = json!({ "name": record.name, "api_key_changed": req.api_key.is_some() });
+    record_audit(
+        &state,
+        &admin,
+        &ctx,
+        "backend.update",
+        ("backend", id.as_str()),
+        details,
+    )
+    .await?;
+    state.catalog.reload().await?;
+    let backend = BackendDto::new(record, loaded(&router, &id));
+    Ok(Json(BackendResponse { backend }))
+}
+
+async fn remove(
+    State(state): State<AppState>,
+    RequireAdmin(admin): RequireAdmin,
+    ctx: RequestContext,
+    Path(id): Path<BackendId>,
+) -> Result<StatusCode, ApiError> {
+    backends::delete_with_secret(&state.db, state.secrets.as_ref(), &id).await?;
+    record_audit(
+        &state,
+        &admin,
+        &ctx,
+        "backend.delete",
+        ("backend", id.as_str()),
+        json!({}),
+    )
+    .await?;
+    state.catalog.reload().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn failed(err: &ProviderError, latency_ms: u64) -> Json<BackendTestResponse> {
+    Json(BackendTestResponse {
+        ok: false,
+        latency_ms,
+        models_found: 0,
+        loaded_models: Vec::new(),
+        error: Some(err.public_message()),
+    })
+}
+
+async fn test_backend(
+    State(state): State<AppState>,
+    RequireAdmin(_): RequireAdmin,
+    router: LiveRouter,
+    Path(id): Path<BackendId>,
+) -> Result<Json<BackendTestResponse>, ApiError> {
+    let record = backends::get(&state.db, &id)
+        .await?
+        .ok_or_else(|| AppError::not_found("backend"))?;
+    let started = Instant::now();
+    let provider = match provider_for(&state, &router, &record).await {
+        Ok(provider) => provider,
+        Err(AppError::Upstream(err)) => return Ok(failed(&err, elapsed_ms(started))),
+        Err(other) => return Err(other.into()),
+    };
+    if let Err(err) = provider.health().await {
+        return Ok(failed(&err, elapsed_ms(started)));
+    }
+    let latency_ms = elapsed_ms(started);
+    let models = match provider.list_models().await {
+        Ok(models) => models,
+        Err(err) => return Ok(failed(&err, latency_ms)),
+    };
+    Ok(Json(BackendTestResponse {
+        ok: true,
+        latency_ms,
+        models_found: models.len(),
+        loaded_models: provider.loaded_models().await.unwrap_or_default(),
+        error: None,
+    }))
+}
+
+async fn discover(
+    State(state): State<AppState>,
+    RequireAdmin(admin): RequireAdmin,
+    ctx: RequestContext,
+    router: LiveRouter,
+    Path(id): Path<BackendId>,
+) -> Result<Json<DiscoverResponse>, ApiError> {
+    let report = match &router {
+        Some(Extension(router)) => router.discover(&id).await?,
+        None => {
+            let record = backends::get(&state.db, &id)
+                .await?
+                .ok_or_else(|| AppError::not_found("backend"))?;
+            let provider = provider_for(&state, &router, &record).await?;
+            discover_backend(&record, provider.as_ref(), &state.db, state.clock.as_ref()).await?
+        }
+    };
+    let response = DiscoverResponse {
+        discovered: report.discovered,
+        created_models: report.created_models,
+        updated_routes: report.updated_routes,
+    };
+    let details = json!({ "status": report.status, "result": response });
+    record_audit(
+        &state,
+        &admin,
+        &ctx,
+        "backend.discover",
+        ("backend", id.as_str()),
+        details,
+    )
+    .await?;
+    state.catalog.reload().await?;
+    Ok(Json(response))
+}
+
+async fn probe_local(
+    State(state): State<AppState>,
+    RequireAdmin(_): RequireAdmin,
+) -> Result<Json<ProbeLocalResponse>, ApiError> {
+    let candidates = probe_local_candidates(&state.http, &state.db).await?;
+    Ok(Json(ProbeLocalResponse { candidates }))
 }
