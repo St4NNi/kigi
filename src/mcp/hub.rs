@@ -268,15 +268,35 @@ pub async fn sync_server(
 struct Snapshot {
     servers: HashMap<McpServerId, McpServer>,
     tools: Vec<(String, McpTool)>,
+    /// Position in `tools` by exposed name.
+    index: HashMap<String, usize>,
     names: NameTable,
     grants: HashMap<McpServerId, McpGrant>,
 }
 
 impl Snapshot {
+    /// Every server and tool, so a blocked call gets its precise denial.
     async fn load(repo: &McpRepo, principal: &Principal) -> Result<Self, AppError> {
-        let servers: HashMap<McpServerId, McpServer> = repo
-            .list_servers()
-            .await?
+        let servers = repo.list_servers().await?;
+        let tools = repo.list_all_tools().await?;
+        Self::build(repo, principal, servers, tools).await
+    }
+
+    /// Only the enabled, approved tools the principal's policy grants.
+    async fn load_permitted(repo: &McpRepo, principal: &Principal) -> Result<Self, AppError> {
+        let policy = &principal.policy.id;
+        let servers = repo.list_granted_servers(policy).await?;
+        let tools = repo.list_permitted_tools_for_policy(policy).await?;
+        Self::build(repo, principal, servers, tools).await
+    }
+
+    async fn build(
+        repo: &McpRepo,
+        principal: &Principal,
+        servers: Vec<McpServer>,
+        tools: Vec<McpTool>,
+    ) -> Result<Self, AppError> {
+        let servers: HashMap<McpServerId, McpServer> = servers
             .into_iter()
             .map(|server| (server.id.clone(), server))
             .collect();
@@ -287,9 +307,7 @@ impl Snapshot {
             .map(|grant| (grant.server_id.clone(), grant))
             .collect();
         let mut names = NameTable::new();
-        let tools = repo
-            .list_all_tools()
-            .await?
+        let tools: Vec<(String, McpTool)> = tools
             .into_iter()
             .filter_map(|tool| {
                 let server = servers.get(&tool.server_id)?;
@@ -297,9 +315,15 @@ impl Snapshot {
                 Some((qualified, tool))
             })
             .collect();
+        let index = tools
+            .iter()
+            .enumerate()
+            .map(|(position, (qualified, _))| (qualified.clone(), position))
+            .collect();
         Ok(Self {
             servers,
             tools,
+            index,
             names,
             grants,
         })
@@ -308,11 +332,11 @@ impl Snapshot {
     /// The server and tool behind an exposed name, if it is unambiguous.
     fn resolve(&self, qualified: &str) -> Option<(&McpServer, &McpTool)> {
         let target = self.names.resolve(qualified)?;
-        let server = self.servers.get(&target.server_id)?;
-        let (_, tool) = self.tools.iter().find(|(name, tool)| {
-            name == qualified && tool.server_id == target.server_id && tool.name == target.tool_name
-        })?;
-        Some((server, tool))
+        let (_, tool) = self.tools.get(*self.index.get(qualified)?)?;
+        if tool.server_id != target.server_id || tool.name != target.tool_name {
+            return None;
+        }
+        Some((self.servers.get(&target.server_id)?, tool))
     }
 
     fn check(
@@ -625,7 +649,7 @@ impl ToolHub for McpHub {
         if access::check_principal(principal).is_err() {
             return Ok(Vec::new());
         }
-        let snapshot = Snapshot::load(&self.deps.repo(), principal).await?;
+        let snapshot = Snapshot::load_permitted(&self.deps.repo(), principal).await?;
         Ok(snapshot
             .tools
             .iter()

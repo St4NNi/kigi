@@ -570,6 +570,42 @@ impl McpRepo {
         Ok(tool)
     }
 
+    /// Enabled, approved tools of enabled servers that `policy_id` has an
+    /// access grant for, filtered in SQL.
+    pub async fn list_permitted_tools_for_policy(
+        &self,
+        policy_id: &PolicyId,
+    ) -> Result<Vec<McpTool>, AppError> {
+        let sql = format!(
+            "SELECT {TOOL_COLUMNS} FROM mcp_tools \
+             WHERE enabled = 1 AND approved_hash = definition_hash AND server_id IN \
+             (SELECT s.id FROM mcp_servers s JOIN mcp_access a ON a.server_id = s.id \
+             WHERE a.policy_id = ? AND s.enabled = 1) \
+             ORDER BY server_id, name"
+        );
+        let rows: Vec<ToolRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(policy_id)
+            .fetch_all(&self.db.read)
+            .await?;
+        rows.into_iter().map(McpTool::try_from).collect()
+    }
+
+    /// Enabled servers that `policy_id` has an access grant for.
+    pub async fn list_granted_servers(
+        &self,
+        policy_id: &PolicyId,
+    ) -> Result<Vec<McpServer>, AppError> {
+        let sql = format!(
+            "SELECT {SERVER_COLUMNS} FROM mcp_servers WHERE enabled = 1 AND id IN \
+             (SELECT server_id FROM mcp_access WHERE policy_id = ?) ORDER BY slug"
+        );
+        let rows: Vec<ServerRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(policy_id)
+            .fetch_all(&self.db.read)
+            .await?;
+        rows.into_iter().map(McpServer::try_from).collect()
+    }
+
     /// Sets `auto_run` on every tool of a server (used by the built-in search).
     pub async fn set_auto_run(
         &self,
@@ -798,6 +834,78 @@ mod tests {
             .await
             .expect_err("missing");
         assert_eq!(missing.status_code(), 404);
+    }
+
+    #[tokio::test]
+    async fn permitted_tools_are_filtered_in_sql() {
+        let (repo, _) = repo().await;
+        let policy = PolicyId::from(crate::ids::DEFAULT_POLICY_ID);
+        sqlx::query(
+            "INSERT INTO policies (id, name, model_patterns, created_at, updated_at) \
+             VALUES ('other', 'other', '[]', 0, 0)",
+        )
+        .execute(&repo.db.write)
+        .await
+        .expect("policy");
+        let granted = repo.insert_server(http_server("ok")).await.expect("insert");
+        let disabled = repo
+            .insert_server(http_server("off"))
+            .await
+            .expect("insert");
+        let foreign = repo
+            .insert_server(http_server("other"))
+            .await
+            .expect("insert");
+        for server in [&granted, &disabled, &foreign] {
+            repo.sync_tools(&server.id, &[tool("a", "one")], true, None)
+                .await
+                .expect("sync");
+        }
+        repo.sync_tools(
+            &granted.id,
+            &[tool("a", "one"), tool("b", "two")],
+            false,
+            None,
+        )
+        .await
+        .expect("unapproved b");
+        repo.sync_tools(
+            &granted.id,
+            &[tool("a", "one"), tool("b", "two"), tool("c", "three")],
+            true,
+            None,
+        )
+        .await
+        .expect("approved c");
+        sqlx::query("UPDATE mcp_tools SET enabled = 0 WHERE server_id = ? AND name = 'c'")
+            .bind(&granted.id)
+            .execute(&repo.db.write)
+            .await
+            .expect("disable c");
+        repo.set_enabled(&disabled.id, false)
+            .await
+            .expect("disable");
+        for server in [&granted, &disabled] {
+            repo.replace_grants(&server.id, &[(policy.clone(), vec!["*".into()])])
+                .await
+                .expect("grant");
+        }
+        repo.replace_grants(&foreign.id, &[(PolicyId::from("other"), vec!["*".into()])])
+            .await
+            .expect("foreign grant");
+
+        let tools = repo
+            .list_permitted_tools_for_policy(&policy)
+            .await
+            .expect("tools");
+        let names: Vec<_> = tools
+            .iter()
+            .map(|t| (t.server_id.clone(), t.name.as_str()))
+            .collect();
+        assert_eq!(names, vec![(granted.id.clone(), "a")]);
+        let servers = repo.list_granted_servers(&policy).await.expect("servers");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].id, granted.id);
     }
 
     #[tokio::test]

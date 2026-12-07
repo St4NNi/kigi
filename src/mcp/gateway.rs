@@ -133,7 +133,8 @@ impl ServerHandler for GatewayHandler {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let (principal, ..) = caller(&context)?;
+        let (principal, _, ip) = caller(&context)?;
+        let _permit = self.quota.admit(&principal, ip).await.map_err(mcp_error)?;
         let tools = self.tools.list_tools(&principal).await.map_err(mcp_error)?;
         Ok(ListToolsResult::with_all_items(
             tools.iter().map(to_tool).collect(),
@@ -263,6 +264,11 @@ mod tests {
         let tools = list["result"]["tools"].as_array().expect("tools");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "up__echo");
+        assert_eq!(
+            h.quota.admitted.load(Ordering::SeqCst),
+            1,
+            "listing is admitted"
+        );
 
         let (status, call) = post(
             &app,
@@ -273,7 +279,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{call}");
         assert_eq!(call["result"]["content"][0]["text"], "echo: via gateway");
         assert_eq!(call["result"]["isError"], false);
-        assert_eq!(h.quota.admitted.load(Ordering::SeqCst), 1);
+        assert_eq!(h.quota.admitted.load(Ordering::SeqCst), 2);
 
         let (_, denied) = post(
             &app,
