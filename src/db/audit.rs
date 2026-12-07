@@ -617,6 +617,18 @@ mod tests {
         }
         let report = sink.verify_chain().await.expect("verify");
         assert!(report.valid && report.unsigned_entries == 3);
+        let blocked = sqlx::query("DELETE FROM audit_log WHERE id = 2")
+            .execute(&db.write)
+            .await
+            .expect_err("delete trigger");
+        assert!(
+            blocked.to_string().contains("cannot be deleted"),
+            "{blocked}"
+        );
+        sqlx::query("DROP TRIGGER audit_log_no_delete")
+            .execute(&db.write)
+            .await
+            .expect("drop trigger");
         sqlx::query("DELETE FROM audit_log WHERE id = 2")
             .execute(&db.write)
             .await
