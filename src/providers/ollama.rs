@@ -677,3 +677,372 @@ impl LlmProvider for OllamaProvider {
         self.get("version").await.map(drop)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::{body_partial_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::ids::RequestId;
+    use crate::llm::{EmbedRequest, ToolCall, ToolDefinition};
+    use crate::providers::openai_compat::tests::{
+        KEY, backend, chat_call, collect, events, last_body, provider, text,
+    };
+
+    const CHAT: &str = include_str!("../../tests/fixtures/ollama/chat_stream.ndjson");
+    const TOOLS: &str = include_str!("../../tests/fixtures/ollama/tool_stream.ndjson");
+    const GENERATE: &str = include_str!("../../tests/fixtures/ollama/generate_stream.ndjson");
+    const TAGS: &str = include_str!("../../tests/fixtures/ollama/tags.json");
+    const SHOW: &str = include_str!("../../tests/fixtures/ollama/show_qwen3.json");
+    const PS: &str = include_str!("../../tests/fixtures/ollama/ps.json");
+    const EMBED: &str = include_str!("../../tests/fixtures/ollama/embed.json");
+
+    fn ndjson(body: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), "application/x-ndjson")
+    }
+
+    fn json_body(body: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), "application/json")
+    }
+
+    fn ollama(server: &MockServer, extra_params: &[&str]) -> Arc<dyn LlmProvider> {
+        let mut backend = backend(server, ProviderKind::Ollama, "ollama", "");
+        backend.extra_params = extra_params.iter().map(|p| (*p).to_owned()).collect();
+        provider(backend)
+    }
+
+    fn image_request(source: ImageSource) -> ChatRequest {
+        let parts = vec![
+            ContentPart::text("what is this"),
+            ContentPart::Image {
+                source,
+                detail: None,
+            },
+        ];
+        ChatRequest {
+            messages: vec![
+                Message::text(Role::System, "be brief"),
+                Message::new(Role::User, parts),
+            ],
+            max_tokens: Some(32),
+            extra: Map::from_iter([
+                ("keep_alive".to_owned(), json!("10m")),
+                ("num_ctx".to_owned(), json!(8192)),
+                ("evil".to_owned(), json!(1)),
+            ]),
+            ..ChatRequest::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_streams_thinking_text_and_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .and(header("authorization", format!("Bearer {KEY}").as_str()))
+            .respond_with(ndjson(CHAT))
+            .mount(&server)
+            .await;
+        let base64 = ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        };
+        let llm = ollama(&server, &["keep_alive", "num_ctx"]);
+        let stream = llm.chat(chat_call(image_request(base64.clone()), "qwen3:8b", false));
+        let events = events(&collect(stream.await.expect("stream")).await);
+        let start = ChatEvent::Start {
+            id: "chatcmpl-req-1".into(),
+            model: "qwen3:8b".into(),
+            created: Some(1_767_225_600),
+        };
+        assert_eq!(events[0], start);
+        let thinking = ChatEvent::ReasoningDelta {
+            text: "User says hi.".into(),
+        };
+        assert_eq!(events[1], thinking);
+        assert_eq!(text(&events), "Hello there!");
+        let usage = Usage {
+            input_tokens: 26,
+            output_tokens: 12,
+            ..Usage::default()
+        };
+        let finish = ChatEvent::Finish {
+            reason: FinishReason::Stop,
+        };
+        assert_eq!(
+            events[events.len() - 2..],
+            [ChatEvent::Usage(usage), finish]
+        );
+        let body = last_body(&server).await;
+        assert_eq!(
+            (&body["model"], &body["stream"]),
+            (&json!("qwen3:8b"), &json!(true))
+        );
+        assert_eq!(
+            body["messages"][0],
+            json!({"role": "system", "content": "be brief"})
+        );
+        assert_eq!(body["messages"][1]["images"], json!(["AAAA"]));
+        assert_eq!(body["options"], json!({"num_predict": 32, "num_ctx": 8192}));
+        assert_eq!(body["keep_alive"], "10m");
+        assert!(body.get("evil").is_none());
+
+        let llm = ollama(&server, &[]);
+        let stream = llm.chat(chat_call(image_request(base64), "qwen3:8b", false));
+        collect(stream.await.expect("stream")).await;
+        let body = last_body(&server).await;
+        assert!(body.get("keep_alive").is_none());
+        assert_eq!(body["options"], json!({"num_predict": 32}));
+    }
+
+    #[tokio::test]
+    async fn remote_image_urls_are_rejected() {
+        let server = MockServer::start().await;
+        let llm = ollama(&server, &[]);
+        let url = ImageSource::Url {
+            url: "http://169.254.169.254/latest".into(),
+        };
+        let err = llm
+            .chat(chat_call(image_request(url), "qwen3:8b", false))
+            .await;
+        assert!(matches!(err.err(), Some(ProviderError::InvalidRequest(_))));
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("recording")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_calls_get_synthesized_ids() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/chat"))
+            .respond_with(ndjson(TOOLS))
+            .mount(&server)
+            .await;
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.tool_calls = vec![ToolCall {
+            id: "call_ollama_0".into(),
+            name: "get_weather".into(),
+            arguments: "{\"city\":\"Rome\"}".into(),
+        }];
+        let request = ChatRequest {
+            messages: vec![
+                Message::text(Role::User, "weather?"),
+                assistant,
+                Message::tool_result("call_ollama_0", "sunny", false),
+            ],
+            tools: vec![ToolDefinition {
+                name: "get_weather".into(),
+                description: None,
+                parameters: json!({"type": "object"}),
+                strict: None,
+            }],
+            ..ChatRequest::default()
+        };
+        let llm = ollama(&server, &[]);
+        let stream = llm.chat(chat_call(request, "llama3.2", false)).await;
+        let events = events(&collect(stream.expect("stream")).await);
+        let calls: Vec<&ChatEvent> = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    ChatEvent::ToolCallStart { .. } | ChatEvent::ToolCallDelta { .. }
+                )
+            })
+            .collect();
+        let start = |index, id: &str, name: &str| ChatEvent::ToolCallStart {
+            index,
+            id: id.into(),
+            name: name.into(),
+        };
+        let delta = |index, arguments: &str| ChatEvent::ToolCallDelta {
+            index,
+            arguments: arguments.into(),
+        };
+        let expected = [
+            start(0, "call_ollama_0", "get_weather"),
+            delta(0, "{\"city\":\"Paris\"}"),
+            start(1, "call_ollama_1", "get_time"),
+            delta(1, "{\"tz\":\"CET\"}"),
+        ];
+        assert_eq!(calls, expected.iter().collect::<Vec<_>>());
+        let finish = ChatEvent::Finish {
+            reason: FinishReason::ToolCalls,
+        };
+        assert_eq!(events.last(), Some(&finish));
+        let body = last_body(&server).await;
+        let history = &body["messages"];
+        assert_eq!(
+            history[1]["tool_calls"][0]["function"]["arguments"],
+            json!({"city": "Rome"})
+        );
+        assert_eq!(history[2]["tool_name"], "get_weather");
+        assert_eq!(body["tools"][0]["function"]["name"], "get_weather");
+    }
+
+    #[tokio::test]
+    async fn discovery_reads_tags_show_ps_and_version() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/tags"))
+            .respond_with(json_body(TAGS))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/show"))
+            .and(body_partial_json(json!({"model": "qwen3:8b"})))
+            .respond_with(json_body(SHOW))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/ps"))
+            .respond_with(json_body(PS))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/version"))
+            .respond_with(json_body(r#"{"version":"0.13.2"}"#))
+            .mount(&server)
+            .await;
+        let llm = ollama(&server, &[]);
+        let models = llm.list_models().await.expect("models");
+        assert_eq!(models.len(), 2);
+        assert_eq!(
+            (models[0].id.as_str(), models[0].kind),
+            ("qwen3:8b", ModelKind::Chat)
+        );
+        assert_eq!(models[0].context_window, Some(40960));
+        let caps = [
+            ModelCapability::Tools,
+            ModelCapability::Reasoning,
+            ModelCapability::JsonMode,
+            ModelCapability::JsonSchema,
+        ];
+        assert_eq!(models[0].capabilities, caps);
+        assert_eq!(models[1].kind, ModelKind::Embedding);
+        let loaded = LoadedModelInfo {
+            id: "qwen3:8b".into(),
+            size_vram_bytes: Some(6_654_289_920),
+            context_length: Some(8192),
+            expires_at: Some(1_767_225_900),
+        };
+        assert_eq!(llm.loaded_models().await.expect("loaded"), vec![loaded]);
+        llm.health().await.expect("health");
+    }
+
+    fn embed_call(model: &str) -> EmbedCall {
+        EmbedCall {
+            request_id: RequestId::from("req-4"),
+            request: EmbedRequest {
+                input: vec![EmbedInput::Text("a".into()), EmbedInput::Text("b".into())],
+                ..EmbedRequest::default()
+            },
+            upstream_model: model.into(),
+            limits: CallLimits::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn embeddings_fall_back_to_the_legacy_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/embed"))
+            .respond_with(json_body(EMBED))
+            .mount(&server)
+            .await;
+        let response = ollama(&server, &[])
+            .embed(embed_call("nomic-embed-text"))
+            .await;
+        let response = response.expect("embed");
+        assert_eq!(response.data[1].vector, vec![0.04, 0.05, -0.06]);
+        assert_eq!(response.usage.input_tokens, 8);
+        assert_eq!(last_body(&server).await["input"], json!(["a", "b"]));
+
+        let server = MockServer::start().await;
+        Mock::given(path("/api/embed"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("404 page not found"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/embeddings"))
+            .respond_with(json_body(r#"{"embedding":[0.5,0.25]}"#))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let response = ollama(&server, &[])
+            .embed(embed_call("nomic-embed-text"))
+            .await;
+        let response = response.expect("legacy embed");
+        assert_eq!((response.data.len(), response.data[1].index), (2, 1));
+        assert_eq!(last_body(&server).await["prompt"], "b");
+
+        let server = MockServer::start().await;
+        let missing = json!({"error": "model \"x\" not found, try pulling it first"});
+        Mock::given(path("/api/embed"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(missing))
+            .mount(&server)
+            .await;
+        let err = ollama(&server, &[]).embed(embed_call("x")).await.err();
+        assert!(
+            matches!(err, Some(ProviderError::ModelNotFound(_))),
+            "{err:?}"
+        );
+    }
+
+    fn generate_call() -> CompleteCall {
+        CompleteCall {
+            request_id: RequestId::from("req-5"),
+            request: CompleteRequest {
+                prompt: "Once".into(),
+                suffix: Some("The end".into()),
+                ..CompleteRequest::default()
+            },
+            upstream_model: "llama3.2".into(),
+            passthrough: false,
+            limits: CallLimits::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_streams_completions() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/generate"))
+            .respond_with(ndjson(GENERATE))
+            .mount(&server)
+            .await;
+        let llm = ollama(&server, &[]);
+        let events = events(&collect(llm.complete(generate_call()).await.expect("stream")).await);
+        assert_eq!(text(&events), "Once upon a time");
+        let usage = Usage {
+            input_tokens: 3,
+            output_tokens: 4,
+            ..Usage::default()
+        };
+        assert!(events.contains(&ChatEvent::Usage(usage)));
+        let finish = ChatEvent::Finish {
+            reason: FinishReason::Length,
+        };
+        assert_eq!(events.last(), Some(&finish));
+        let body = last_body(&server).await;
+        assert_eq!(
+            (&body["prompt"], &body["suffix"]),
+            (&json!("Once"), &json!("The end"))
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_lines_are_rejected() {
+        let server = MockServer::start().await;
+        let long = format!("{{\"response\":\"{}\",\"done\":false}}\n", "x".repeat(512));
+        Mock::given(path("/api/generate"))
+            .respond_with(ndjson(&long))
+            .mount(&server)
+            .await;
+        let mut call = generate_call();
+        call.limits.max_frame_bytes = 128;
+        let frames = collect(ollama(&server, &[]).complete(call).await.expect("stream")).await;
+        assert!(matches!(
+            frames.last(),
+            Some(Err(ProviderError::TooLarge(_)))
+        ));
+    }
+}
