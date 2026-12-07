@@ -483,3 +483,186 @@ impl SecretStore for DbSecretStore {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::FixedClock;
+    use crate::crypto::MasterKey;
+
+    fn ring() -> KeyRing {
+        MasterKey::from_bytes([5u8; 32]).key_ring().expect("ring")
+    }
+
+    fn crypto(pq: bool, level: PqKemLevel) -> CryptoConfig {
+        CryptoConfig {
+            pq_envelope: pq,
+            kem_level: level,
+            ..CryptoConfig::default()
+        }
+    }
+
+    async fn store(db: &Db, pq: bool) -> DbSecretStore {
+        DbSecretStore::open(
+            db.clone(),
+            &ring(),
+            &crypto(pq, PqKemLevel::MlKem768),
+            Arc::new(FixedClock::at_default()),
+        )
+        .await
+        .expect("store")
+    }
+
+    #[tokio::test]
+    async fn roundtrip_under_pq_dek() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let store = store(&db, true).await;
+        let id = store
+            .put(
+                SecretPurpose::BackendApiKey,
+                SecretString::from("sk-test-1"),
+            )
+            .await
+            .expect("put");
+        assert_eq!(
+            store.get(&id).await.expect("get").expose_secret(),
+            "sk-test-1"
+        );
+        let (algorithm, version, ciphertext): (String, i64, Vec<u8>) =
+            sqlx::query_as("SELECT algorithm, key_version, ciphertext FROM secrets WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&db.read)
+                .await
+                .expect("row");
+        assert_eq!(algorithm, "x25519-mlkem768-aes256gcm");
+        assert_eq!(version, 1);
+        assert!(!ciphertext.windows(9).any(|w| w == b"sk-test-1"));
+        store
+            .replace(&id, SecretString::from("sk-test-2"))
+            .await
+            .expect("replace");
+        assert_eq!(
+            store.get(&id).await.expect("get").expose_secret(),
+            "sk-test-2"
+        );
+        store.delete(&id).await.expect("delete");
+        assert!(matches!(store.get(&id).await, Err(AppError::NotFound(_))));
+        let status = store.pq_status().await.expect("status");
+        assert!(status.enabled);
+        assert_eq!(status.kem_level, Some(PqKemLevel::MlKem768));
+    }
+
+    #[tokio::test]
+    async fn moving_ciphertext_between_rows_fails() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let store = store(&db, true).await;
+        let a = store
+            .put(SecretPurpose::BackendApiKey, SecretString::from("aaa"))
+            .await
+            .expect("a");
+        let b = store
+            .put(SecretPurpose::BackendApiKey, SecretString::from("bbb"))
+            .await
+            .expect("b");
+        sqlx::query(
+            "UPDATE secrets SET nonce = (SELECT nonce FROM secrets WHERE id = ?1), \
+             ciphertext = (SELECT ciphertext FROM secrets WHERE id = ?1) WHERE id = ?2",
+        )
+        .bind(&a)
+        .bind(&b)
+        .execute(&db.write)
+        .await
+        .expect("swap");
+        assert!(matches!(store.get(&b).await, Err(AppError::Crypto(_))));
+        assert_eq!(store.get(&a).await.expect("a").expose_secret(), "aaa");
+    }
+
+    #[tokio::test]
+    async fn reopen_upgrade_and_rotation() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let classical = store(&db, false).await;
+        let id = classical
+            .put(
+                SecretPurpose::OidcClientSecret,
+                SecretString::from("client-secret"),
+            )
+            .await
+            .expect("put");
+        assert_eq!(classical.pq_status().await.expect("status").dek_version, 0);
+
+        let pq = store(&db, true).await;
+        let status = pq.pq_status().await.expect("status");
+        assert_eq!((status.dek_version, status.secrets_on_old_keys), (1, 0));
+        assert_eq!(
+            pq.get(&id).await.expect("get").expose_secret(),
+            "client-secret"
+        );
+
+        let report = pq.rotate_dek().await.expect("rotate");
+        assert_eq!(
+            (
+                report.previous_version,
+                report.new_version,
+                report.secrets_rewrapped
+            ),
+            (1, 2, 1)
+        );
+        assert_eq!(
+            pq.get(&id).await.expect("get").expose_secret(),
+            "client-secret"
+        );
+        assert_ne!(Some(report.kek_fingerprint.clone()), status.kek_fingerprint);
+
+        let reopened = store(&db, true).await;
+        assert_eq!(
+            reopened.get(&id).await.expect("get").expose_secret(),
+            "client-secret"
+        );
+        assert_eq!(reopened.pq_status().await.expect("status").dek_version, 2);
+
+        let wrong_master = DbSecretStore::open(
+            db.clone(),
+            &MasterKey::from_bytes([6u8; 32]).key_ring().expect("ring"),
+            &crypto(true, PqKemLevel::MlKem768),
+            Arc::new(FixedClock::at_default()),
+        )
+        .await;
+        assert!(
+            wrong_master.is_err(),
+            "a different master key must not unwrap the KEK"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotation_can_raise_kem_level() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let low = store(&db, true).await;
+        let id = low
+            .put(SecretPurpose::Generic, SecretString::from("v"))
+            .await
+            .expect("put");
+        drop(low);
+        let high = DbSecretStore::open(
+            db.clone(),
+            &ring(),
+            &crypto(true, PqKemLevel::MlKem1024),
+            Arc::new(FixedClock::at_default()),
+        )
+        .await
+        .expect("open");
+        let report = high.rotate_dek().await.expect("rotate");
+        assert_eq!(report.kem_level, PqKemLevel::MlKem1024);
+        assert_eq!(high.get(&id).await.expect("get").expose_secret(), "v");
+        let status = high.pq_status().await.expect("status");
+        assert_eq!(status.algorithm.as_deref(), Some("x25519-mlkem1024"));
+    }
+
+    #[tokio::test]
+    async fn rotation_requires_pq_envelope() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let classical = store(&db, false).await;
+        assert!(matches!(
+            classical.rotate_dek().await,
+            Err(AppError::BadRequest(_))
+        ));
+    }
+}
