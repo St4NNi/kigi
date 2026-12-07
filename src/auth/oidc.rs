@@ -623,12 +623,14 @@ pub async fn provision(
             "your groups are not allowed to use this service",
         ));
     }
-    let mut mapping = map_groups(settings, &identity.groups);
+    let mapping = map_groups(settings, &identity.groups);
     if let Some(Some(policy)) = &mapping.policy_id
         && !users::policy_exists(&state.db, policy).await?
     {
-        tracing::warn!(policy = %policy, "OIDC group policy does not exist, using the default");
-        mapping.policy_id = Some(None);
+        tracing::warn!(policy = %policy, "OIDC group policy does not exist, login refused");
+        return Err(AppError::forbidden(
+            "the policy mapped to your groups does not exist",
+        ));
     }
     let now = state.clock.now_unix();
     let existing = users::by_oidc(&state.db, &identity.issuer, &identity.subject).await?;
@@ -945,15 +947,12 @@ mod tests {
             .await
             .expect("session")
             .token;
-        let demoted = provision(state, &settings, &identity("sub-9", &["ghost"]))
+        let demoted = provision(state, &settings, &identity("sub-9", &["staff"]))
             .await
             .expect("demote");
         assert_eq!(demoted.role(), UserRole::User);
-        assert_eq!(
-            demoted.policy_id, None,
-            "unknown policies fall back to default"
-        );
-        assert_eq!(demoted.groups(), vec!["ghost".to_owned()]);
+        assert_eq!(demoted.policy_id, None, "unmapped groups get the default");
+        assert_eq!(demoted.groups(), vec!["staff".to_owned()]);
         assert!(
             session::authenticate(state, token.expose_secret())
                 .await
@@ -961,6 +960,13 @@ mod tests {
                 .is_none(),
             "a role change ends existing sessions"
         );
+        let ghost = provision(state, &settings, &identity("sub-9", &["ghost"])).await;
+        assert!(
+            matches!(ghost, Err(AppError::Forbidden(_))),
+            "a missing mapped policy fails closed"
+        );
+        let stored = users::get(&state.db, &admin.id).await.expect("get");
+        assert_eq!(stored.expect("user").groups(), vec!["staff".to_owned()]);
     }
 
     #[tokio::test]
