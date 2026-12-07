@@ -292,19 +292,23 @@ impl RouterCatalog {
     }
 
     /// The client view of a model with live `is_local`, `loaded` and
-    /// `available` flags.
+    /// `available` flags. `is_local` holds only when every enabled route,
+    /// including routes on disabled backends, goes to a local backend.
     pub fn describe(&self, snapshot: &CatalogSnapshot, entry: &ModelEntry) -> CatalogModel {
         let now = self.clock.now_unix();
-        let (mut is_local, mut loaded, mut available) = (false, false, false);
+        let (mut loaded, mut available) = (false, false);
+        let mut routes = 0usize;
+        let mut is_local = true;
         for route in entry.routes.iter().filter(|route| route.enabled) {
             let Some(backend) = snapshot.backends.get(&route.backend_id) else {
                 continue;
             };
+            routes += 1;
+            is_local &= backend.record.is_local;
             if !backend.record.enabled {
                 continue;
             }
             let runtime = &backend.runtime;
-            is_local |= backend.record.is_local;
             loaded |= runtime.is_loaded(&route.upstream_model, now);
             available |= backend.provider.is_some()
                 && runtime.breaker.allows()
@@ -324,7 +328,7 @@ impl RouterCatalog {
             capabilities: record.capabilities.clone(),
             context_window: record.context_window,
             max_output_tokens: record.max_output_tokens,
-            is_local,
+            is_local: is_local && routes > 0,
             loaded,
             available,
             pricing: entry.pricing.clone(),

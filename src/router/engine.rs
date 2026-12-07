@@ -81,7 +81,8 @@ impl RouterCatalog {
     }
 
     /// Runs `call` on the best route, retrying retryable errors on other
-    /// routes (up to [`MAX_ATTEMPTS`] calls) and updating breakers.
+    /// routes (up to [`MAX_ATTEMPTS`] calls) and updating breakers. A model
+    /// shown as local only ever uses local backends, also on retries.
     async fn route_call<T, F, Fut>(
         &self,
         model: &CatalogModel,
@@ -109,6 +110,7 @@ impl RouterCatalog {
                     let backend = snapshot.backends.get(&route.backend_id)?;
                     let runtime = &backend.runtime;
                     let ready = backend.record.enabled
+                        && (backend.record.is_local || !model.is_local)
                         && backend.provider.is_some()
                         && runtime.breaker.allows()
                         && runtime.has_capacity();
@@ -391,6 +393,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_models_never_route_to_cloud_backends() {
+        let (h, mixed, _, cloud) = two_tier().await;
+        assert!(
+            !mixed.is_local,
+            "one cloud route makes the model cloud or hybrid"
+        );
+        let private = h.backend("private", NetworkScope::Loopback).await;
+        let record = h.model("private-model", ModelKind::Chat).await;
+        h.route(&record, &private).await;
+        h.reload().await;
+        let user = principal(UserRole::User, &["*"]);
+        let model = h
+            .router
+            .resolve(&user, "private-model", ModelKind::Chat)
+            .await
+            .expect("model");
+        assert!(model.is_local);
+
+        // A cloud route added after the model was resolved as local.
+        h.route(&record, &cloud).await;
+        h.reload().await;
+        h.builder.behavior("private").fail_next(http(503));
+        h.router
+            .open_chat(&model, ChatRequest::default(), &ctx(false))
+            .await
+            .expect_err("no cloud fallback on retry");
+        assert_eq!(h.builder.behavior("private").calls(), 1);
+        assert_eq!(h.builder.behavior("cloud").calls(), 0);
+
+        let mut off = private.clone();
+        off.enabled = false;
+        backends::update(&h.db, &off, T0_PLUS)
+            .await
+            .expect("disable");
+        h.reload().await;
+        let err = h
+            .router
+            .open_chat(&model, ChatRequest::default(), &ctx(false))
+            .await
+            .expect_err("no cloud route on first selection");
+        assert_eq!(err.code(), "no_available_backend");
+        assert_eq!(h.builder.behavior("cloud").calls(), 0);
+
+        let fresh = h
+            .router
+            .resolve(&user, "private-model", ModelKind::Chat)
+            .await
+            .expect("model");
+        assert!(!fresh.is_local, "routes on disabled backends still count");
+        let routed = h
+            .router
+            .open_chat(&fresh, ChatRequest::default(), &ctx(false))
+            .await
+            .expect("cloud");
+        assert_eq!(routed.target.backend_id, cloud.id);
+    }
+
+    #[tokio::test]
     async fn non_retryable_error_is_returned_without_fallback() {
         let (h, model, _, _) = two_tier().await;
         h.builder
@@ -621,7 +681,11 @@ mod tests {
         let listed = h.router.list_models(&user).await.expect("list");
         assert_eq!(listed.len(), 1);
         let model = &listed[0];
-        assert!(model.is_local && model.loaded && model.available);
+        assert!(
+            !model.is_local,
+            "a cloud route makes the model cloud or hybrid"
+        );
+        assert!(model.loaded && model.available);
         assert_eq!(model.pricing.tiers, tiers.to_vec());
         assert_eq!(model.display_name, "m");
         assert_eq!(h.router.loaded_models_for_backend(&local.id).len(), 1);
