@@ -471,3 +471,236 @@ async fn probe_local(
     let candidates = probe_local_candidates(&state.http, &state.db).await?;
     Ok(Json(ProbeLocalResponse { candidates }))
 }
+
+/// Sends one request to `app` as `principal` and returns status and JSON.
+#[cfg(test)]
+pub(crate) async fn send(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    principal: Arc<Principal>,
+) -> (StatusCode, Value) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            body.map(|b| b.to_string()).unwrap_or_default(),
+        ))
+        .expect("request");
+    request.extensions_mut().insert(principal);
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::auth::principal::UserRole;
+    use crate::net::NetworkScope;
+    use crate::router::catalog::testing::{Harness, principal};
+
+    async fn app(h: &Harness) -> Router {
+        routes()
+            .with_state(h.app_state().await)
+            .layer(Extension(h.router.clone()))
+    }
+
+    fn admin() -> Arc<Principal> {
+        principal(UserRole::Admin, &["*"])
+    }
+
+    async fn count(h: &Harness, sql: &'static str) -> i64 {
+        let row: (i64,) = sqlx::query_as(sql)
+            .fetch_one(&h.db.read)
+            .await
+            .expect("count");
+        row.0
+    }
+
+    #[tokio::test]
+    async fn create_rejects_ssrf_targets_and_bad_values() {
+        let h = Harness::new().await;
+        let app = app(&h).await;
+        let cases = [
+            json!({"name": "a", "kind": "openai_compat", "base_url": "http://127.0.0.1:8000/v1", "network_scope": "public"}),
+            json!({"name": "a", "kind": "openai_compat", "base_url": "http://169.254.169.254/latest", "network_scope": "public"}),
+            json!({"name": "a", "kind": "openai_compat", "base_url": "http://169.254.169.254/", "network_scope": "loopback"}),
+            json!({"name": "a", "kind": "openai_compat", "base_url": "http://[::ffff:169.254.169.254]/", "network_scope": "private"}),
+            json!({"name": "a", "kind": "openai_compat", "base_url": "http://user:pw@127.0.0.1:9/"}),
+            json!({"name": "a", "kind": "openai_compat", "base_url": "file:///etc/passwd"}),
+            json!({"name": "a", "preset": "ollama", "headers": {"Authorization": "Bearer sk-x"}}),
+            json!({"name": "a", "preset": "ollama", "weight": -1}),
+            json!({"name": "a", "preset": "ollama", "connect_timeout_ms": 0}),
+            json!({"name": "a", "preset": "ollama", "max_concurrency": -2}),
+            json!({"name": "", "preset": "ollama"}),
+            json!({"name": "a", "preset": "nope"}),
+            json!({"name": "a", "preset": "ollama", "kind": "anthropic"}),
+        ];
+        for body in cases {
+            let (status, reply) = send(
+                &app,
+                "POST",
+                "/api/admin/backends",
+                Some(body.clone()),
+                admin(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {reply}");
+        }
+        assert_eq!(count(&h, "SELECT count(*) FROM backends").await, 0);
+        assert_eq!(
+            count(
+                &h,
+                "SELECT count(*) FROM secrets WHERE purpose = 'backend_api_key'"
+            )
+            .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn crud_never_exposes_api_keys_and_cleans_up_secrets() {
+        let h = Harness::new().await;
+        let app = app(&h).await;
+        let body = json!({"name": "local", "preset": "ollama", "api_key": "sk-secret-1"});
+        let (status, reply) = send(&app, "POST", "/api/admin/backends", Some(body), admin()).await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        let backend = &reply["backend"];
+        assert_eq!(backend["kind"], "ollama");
+        assert_eq!(backend["base_url"], "http://127.0.0.1:11434");
+        assert_eq!(backend["priority"], 0);
+        assert_eq!(backend["has_api_key"], true);
+        assert!(!reply.to_string().contains("sk-secret"));
+        let id = backend["id"].as_str().expect("id").to_owned();
+        assert!(
+            h.router
+                .snapshot()
+                .backends
+                .contains_key(&BackendId::from(id.as_str()))
+        );
+
+        let (_, listed) = send(&app, "GET", "/api/admin/backends", None, admin()).await;
+        assert_eq!(listed["backends"].as_array().map(Vec::len), Some(1));
+        assert!(!listed.to_string().contains("sk-secret"));
+
+        let uri = format!("/api/admin/backends/{id}");
+        let patch = json!({"weight": 3, "api_key": "", "max_concurrency": 2});
+        let (status, reply) = send(&app, "PATCH", &uri, Some(patch), admin()).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["backend"]["has_api_key"], false);
+        assert_eq!(reply["backend"]["weight"], 3);
+        assert_eq!(
+            count(
+                &h,
+                "SELECT count(*) FROM secrets WHERE purpose = 'backend_api_key'"
+            )
+            .await,
+            0
+        );
+
+        let patch = json!({"api_key": "sk-secret-2", "max_concurrency": null});
+        let (_, reply) = send(&app, "PATCH", &uri, Some(patch), admin()).await;
+        assert_eq!(reply["backend"]["has_api_key"], true);
+        assert_eq!(reply["backend"]["max_concurrency"], Value::Null);
+        let patch = json!({"network_scope": "public"});
+        let (status, _) = send(&app, "PATCH", &uri, Some(patch), admin()).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "loopback URL in public scope"
+        );
+
+        let (status, _) = send(&app, "DELETE", &uri, None, admin()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            count(
+                &h,
+                "SELECT count(*) FROM secrets WHERE purpose = 'backend_api_key'"
+            )
+            .await,
+            0
+        );
+        assert!(h.router.snapshot().backends.is_empty());
+        let (status, _) = send(&app, "DELETE", &uri, None, admin()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            count(
+                &h,
+                "SELECT count(*) FROM audit_log WHERE action LIKE 'backend.%'"
+            )
+            .await,
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn test_and_discover_report_live_backend_state() {
+        let h = Harness::new().await;
+        let app = app(&h).await;
+        let backend = h.backend("gpu", NetworkScope::Loopback).await;
+        h.builder
+            .behavior("gpu")
+            .serve(&["qwen3:8b"], &["qwen3:8b"]);
+        h.reload().await;
+        let base = format!("/api/admin/backends/{}", backend.id);
+
+        let (status, reply) = send(&app, "POST", &format!("{base}/test"), None, admin()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["models_found"], 1);
+        assert_eq!(reply["loaded_models"][0]["id"], "qwen3:8b");
+
+        let (status, reply) = send(&app, "POST", &format!("{base}/discover"), None, admin()).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(
+            reply,
+            json!({"discovered": 1, "created_models": 1, "updated_routes": 1})
+        );
+        assert!(h.router.snapshot().model_by_name("qwen3:8b").is_some());
+        let (_, listed) = send(&app, "GET", "/api/admin/backends", None, admin()).await;
+        assert_eq!(listed["backends"][0]["loaded_models"][0]["id"], "qwen3:8b");
+        assert_eq!(listed["backends"][0]["health_status"], "healthy");
+
+        h.builder.behavior("gpu").down.store(true, Ordering::SeqCst);
+        let (_, reply) = send(&app, "POST", &format!("{base}/test"), None, admin()).await;
+        assert_eq!(reply["ok"], false);
+        assert!(
+            reply["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("refused"))
+        );
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/admin/backends/missing/test",
+            None,
+            admin(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn non_admins_are_rejected() {
+        let h = Harness::new().await;
+        let app = app(&h).await;
+        let user = principal(UserRole::User, &["*"]);
+        let (status, _) = send(&app, "GET", "/api/admin/backends", None, user).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+}
