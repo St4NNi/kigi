@@ -339,3 +339,343 @@ async fn configured_settings(state: &AppState) -> Result<OidcSettings, AppError>
     }
 }
 
+/// The IdP authorization URL and the sealed state cookie.
+#[derive(Debug, Clone)]
+pub struct LoginRedirect {
+    pub location: String,
+    pub set_cookie: HeaderValue,
+}
+
+pub async fn begin_login(
+    state: &AppState,
+    return_to: Option<&str>,
+) -> Result<LoginRedirect, AppError> {
+    let settings = configured_settings(state).await?;
+    let prepared = prepare(state, &settings).await?;
+    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+    let mut request = prepared
+        .client
+        .authorize_url(
+            CoreAuthenticationFlow::AuthorizationCode,
+            CsrfToken::new_random,
+            Nonce::new_random,
+        )
+        .set_pkce_challenge(challenge);
+    for scope in settings.scopes.iter().filter(|s| s.as_str() != "openid") {
+        request = request.add_scope(Scope::new(scope.clone()));
+    }
+    let (url, csrf, nonce) = request.url();
+    let login = LoginState {
+        state: csrf.secret().clone(),
+        nonce: nonce.secret().clone(),
+        pkce_verifier: verifier.secret().clone(),
+        return_to: safe_return_to(return_to),
+        expires_at: state.clock.now_unix() + LOGIN_TTL_SECS,
+    };
+    let sealed = seal_login(state, &login)?;
+    let set_cookie =
+        CookiePolicy::from_config(&state.config).set_cookie(LOGIN_COOKIE, &sealed, LOGIN_TTL_SECS);
+    Ok(LoginRedirect {
+        location: url.to_string(),
+        set_cookie,
+    })
+}
+
+/// Query parameters of `GET /auth/oidc/callback`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CallbackParams {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+}
+
+/// The verified identity from an ID token.
+#[derive(Debug, Clone, Default)]
+pub struct OidcIdentity {
+    pub issuer: String,
+    pub subject: String,
+    pub email: Option<String>,
+    pub name: Option<String>,
+    pub preferred_username: Option<String>,
+    pub groups: Vec<String>,
+}
+
+/// Completes a login: checks the sealed state, exchanges the code with the
+/// PKCE verifier, verifies the ID token and provisions the account.
+/// Returns the user and the validated `return_to` path.
+pub async fn finish_login(
+    state: &AppState,
+    params: &CallbackParams,
+    sealed: Option<&str>,
+) -> Result<(UserRow, String), AppError> {
+    let sealed =
+        sealed.ok_or_else(|| AppError::bad_request("the login attempt expired, try again"))?;
+    let login = open_login(state, sealed)?;
+    if login.expires_at <= state.clock.now_unix() {
+        return Err(AppError::bad_request(
+            "the login attempt expired, try again",
+        ));
+    }
+    let presented = params.state.as_deref().unwrap_or("");
+    if !constant_time_eq(login.state.as_bytes(), presented.as_bytes()) {
+        return Err(AppError::forbidden("login state mismatch"));
+    }
+    if let Some(error) = &params.error {
+        return Err(sso_failed("authorization", truncated(error.clone())));
+    }
+    let code = params
+        .code
+        .as_deref()
+        .filter(|code| !code.is_empty())
+        .ok_or_else(|| AppError::bad_request("missing authorization code"))?;
+    let settings = configured_settings(state).await?;
+    let prepared = prepare(state, &settings).await?;
+    let token = prepared
+        .client
+        .exchange_code(AuthorizationCode::new(code.to_owned()))
+        .map_err(|err| sso_failed("token endpoint", err))?
+        .set_pkce_verifier(PkceCodeVerifier::new(login.pkce_verifier.clone()))
+        .request_async(&prepared.http)
+        .await
+        .map_err(|err| sso_failed("code exchange", err))?;
+    let id_token = token
+        .id_token()
+        .ok_or_else(|| sso_failed("token response", "no ID token"))?;
+    let clock = state.clock.clone();
+    let verifier = prepared
+        .client
+        .id_token_verifier()
+        .set_allowed_algs(prepared.algs.clone())
+        .set_time_fn(move || clock.now_utc());
+    let nonce = Nonce::new(login.nonce.clone());
+    let claims = id_token
+        .claims(&verifier, &nonce)
+        .map_err(|err| sso_failed("ID token", err))?;
+    let identity = OidcIdentity {
+        issuer: claims.issuer().as_str().to_owned(),
+        subject: claims.subject().as_str().to_owned(),
+        email: claims.email().map(|email| email.as_str().to_owned()),
+        name: claims
+            .name()
+            .and_then(|name| name.get(None))
+            .map(|name| name.as_str().to_owned()),
+        preferred_username: claims
+            .preferred_username()
+            .map(|name| name.as_str().to_owned()),
+        groups: extract_groups(&claims.additional_claims().other, &settings.groups_claim),
+    };
+    let user = provision(state, &settings, &identity).await?;
+    let event = AuditEvent::new(
+        AuditActor::user(user.id.clone()),
+        "auth.login",
+        AuditOutcome::Success,
+    )
+    .target("user", user.id.as_str())
+    .details(json!({ "method": "oidc", "reason": "ok" }));
+    if let Err(err) = state.audit.record(event).await {
+        tracing::error!(error = ?err, "could not record a login audit event");
+    }
+    Ok((user, login.return_to))
+}
+
+/// Group names from a claim (exact name first, then a dotted path). Arrays
+/// and single strings are accepted.
+pub fn extract_groups(claims: &Map<String, Value>, claim: &str) -> Vec<String> {
+    let found = claims.get(claim).or_else(|| {
+        let mut parts = claim.split('.');
+        let first = claims.get(parts.next()?)?;
+        parts.try_fold(first, |value, part| value.get(part))
+    });
+    match found {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::String(group)) => vec![group.clone()],
+        _ => Vec::new(),
+    }
+}
+
+/// Role and policy derived from groups. `None` keeps the stored value: the
+/// role is group-driven only with `admin_groups`, the policy only with
+/// `group_policies`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMapping {
+    pub role: Option<UserRole>,
+    pub policy_id: Option<Option<PolicyId>>,
+}
+
+pub fn map_groups(settings: &OidcSettings, groups: &[String]) -> GroupMapping {
+    let has = |group: &String| groups.contains(group);
+    let role = (!settings.admin_groups.is_empty()).then(|| {
+        if settings.admin_groups.iter().any(has) {
+            UserRole::Admin
+        } else {
+            UserRole::User
+        }
+    });
+    let policy_id = (!settings.group_policies.is_empty()).then(|| {
+        settings
+            .group_policies
+            .iter()
+            .find(|(group, _)| has(group))
+            .map(|(_, policy)| policy.clone())
+    });
+    GroupMapping { role, policy_id }
+}
+
+fn login_candidate(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+        .take(MAX_LOGIN_CHARS - 9)
+        .collect()
+}
+
+async fn choose_login(state: &AppState, identity: &OidcIdentity) -> Result<String, AppError> {
+    let base = identity
+        .preferred_username
+        .as_deref()
+        .or(identity.email.as_deref())
+        .map(login_candidate)
+        .filter(|login| !login.is_empty())
+        .unwrap_or_else(|| "sso-user".to_owned());
+    let digest = Sha256::digest(format!("{}\n{}", identity.issuer, identity.subject).as_bytes());
+    let suffixed = format!("{base}-{}", hex::encode(&digest[..4]));
+    for candidate in [base, suffixed] {
+        if users::by_login(&state.db, &candidate).await?.is_none() {
+            return Ok(candidate);
+        }
+    }
+    Err(AppError::conflict("no free login name for this identity"))
+}
+
+/// Finds the account for `(issuer, subject)` and refreshes it, or creates
+/// it when auto-provisioning is on.
+pub async fn provision(
+    state: &AppState,
+    settings: &OidcSettings,
+    identity: &OidcIdentity,
+) -> Result<UserRow, AppError> {
+    if !settings.allowed_groups.is_empty()
+        && !settings
+            .allowed_groups
+            .iter()
+            .any(|group| identity.groups.contains(group))
+    {
+        return Err(AppError::forbidden(
+            "your groups are not allowed to use this service",
+        ));
+    }
+    let mut mapping = map_groups(settings, &identity.groups);
+    if let Some(Some(policy)) = &mapping.policy_id
+        && !users::policy_exists(&state.db, policy).await?
+    {
+        tracing::warn!(policy = %policy, "OIDC group policy does not exist, using the default");
+        mapping.policy_id = Some(None);
+    }
+    let now = state.clock.now_unix();
+    let existing = users::by_oidc(&state.db, &identity.issuer, &identity.subject).await?;
+    let user = match existing {
+        Some(user) => {
+            if !user.is_active() {
+                return Err(AppError::forbidden("this account is disabled"));
+            }
+            let profile = OidcProfile {
+                email: identity.email.clone().or(user.email.clone()),
+                display_name: identity
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| user.display_name.clone()),
+                groups: identity.groups.clone(),
+                role: mapping.role.unwrap_or(user.role()),
+                policy_id: mapping.policy_id.unwrap_or(user.policy_id.clone()),
+            };
+            users::sync_oidc(&state.db, &user.id, &profile, now)
+                .await?
+                .user
+        }
+        None => {
+            if !settings.auto_provision {
+                return Err(AppError::forbidden(
+                    "no account exists for this identity, ask an administrator",
+                ));
+            }
+            let login = choose_login(state, identity).await?;
+            let user = users::insert(
+                &state.db,
+                &NewUser {
+                    display_name: identity.name.clone().unwrap_or_else(|| login.clone()),
+                    login,
+                    email: identity.email.clone(),
+                    role: mapping.role.unwrap_or(UserRole::User),
+                    policy_id: mapping.policy_id.flatten(),
+                    password_hash: None,
+                    oidc: Some(OidcLink {
+                        issuer: identity.issuer.clone(),
+                        subject: identity.subject.clone(),
+                    }),
+                    oidc_groups: identity.groups.clone(),
+                },
+                now,
+            )
+            .await?;
+            let event = AuditEvent::new(
+                AuditActor::user(user.id.clone()),
+                "user.provision",
+                AuditOutcome::Success,
+            )
+            .target("user", user.id.as_str())
+            .details(json!({ "login": user.login, "issuer": identity.issuer }));
+            if let Err(err) = state.audit.record(event).await {
+                tracing::error!(error = ?err, "could not record a provisioning audit event");
+            }
+            user
+        }
+    };
+    users::record_login(&state.db, &user.id, now).await?;
+    Ok(user)
+}
+
+/// `POST /api/admin/oidc/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionReport {
+    pub ok: bool,
+    pub issuer: Option<String>,
+    pub authorization_endpoint: Option<String>,
+    pub jwks_uri: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Runs discovery (and the JWKS fetch) against the configured issuer.
+pub async fn test_connection(state: &AppState, settings: &OidcSettings) -> ConnectionReport {
+    let failed = |error: String| ConnectionReport {
+        ok: false,
+        issuer: None,
+        authorization_endpoint: None,
+        jwks_uri: None,
+        error: Some(truncated(error)),
+    };
+    if settings.issuer_url.is_empty() {
+        return failed("no issuer URL is configured".into());
+    }
+    let http = match state.http.oidc(settings.network_scope) {
+        Ok(http) => http,
+        Err(err) => return failed(err.to_string()),
+    };
+    let issuer = match IssuerUrl::new(settings.issuer_url.clone()) {
+        Ok(issuer) => issuer,
+        Err(_) => return failed("invalid issuer URL".into()),
+    };
+    match CoreProviderMetadata::discover_async(issuer, &http).await {
+        Ok(metadata) => ConnectionReport {
+            ok: true,
+            issuer: Some(metadata.issuer().as_str().to_owned()),
+            authorization_endpoint: Some(metadata.authorization_endpoint().as_str().to_owned()),
+            jwks_uri: Some(metadata.jwks_uri().as_str().to_owned()),
+            error: None,
+        },
+        Err(err) => failed(format!("discovery failed: {err}")),
+    }
+}
+
