@@ -490,3 +490,149 @@ fn check_row(
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::FixedClock;
+    use crate::crypto::MasterKey;
+
+    async fn sink(db: &Db, signing: bool) -> DbAuditSink {
+        let ring = MasterKey::from_bytes([8u8; 32]).key_ring().expect("ring");
+        let crypto = CryptoConfig {
+            pq_audit_signing: signing,
+            ..CryptoConfig::default()
+        };
+        DbAuditSink::open(
+            db.clone(),
+            &ring,
+            &crypto,
+            Arc::new(FixedClock::at_default()),
+        )
+        .await
+        .expect("sink")
+    }
+
+    fn event(action: &str) -> AuditEvent {
+        AuditEvent::new(AuditActor::user(UserId::from("u1")), action, AuditOutcome::Success)
+            .target("backend", "b1")
+            .details(serde_json::json!({"name": "local", "api_key": "sk-secret", "nested": {"Password": "x"}}))
+    }
+
+    #[tokio::test]
+    async fn chain_is_signed_and_verifies() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let sink = sink(&db, true).await;
+        for i in 0..5 {
+            sink.record(event(&format!("backend.update.{i}")))
+                .await
+                .expect("record");
+        }
+        let report = sink.verify_chain().await.expect("verify");
+        assert!(report.valid, "{report:?}");
+        assert_eq!((report.entries_checked, report.signatures_verified), (5, 5));
+        let status = sink.status().await.expect("status");
+        assert_eq!((status.entries_total, status.entries_signed), (5, 5));
+        assert_eq!(status.algorithm, "ML-DSA-65");
+
+        let page = sink
+            .list(AuditQuery {
+                limit: 2,
+                ..AuditQuery::default()
+            })
+            .await
+            .expect("list");
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].action, "backend.update.4");
+        assert_eq!(page.items[0].details["api_key"], "[redacted]");
+        assert_eq!(page.items[0].details["nested"]["Password"], "[redacted]");
+        assert_eq!(page.items[0].details["name"], "local");
+        let next = sink
+            .list(AuditQuery {
+                limit: 10,
+                before_id: page.next_before_id,
+                ..AuditQuery::default()
+            })
+            .await
+            .expect("next page");
+        assert_eq!(next.items.len(), 3);
+        assert!(next.next_before_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn tampering_is_detected() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let sink = sink(&db, true).await;
+        for i in 0..4 {
+            sink.record(event(&format!("user.login.{i}")))
+                .await
+                .expect("record");
+        }
+        let blocked = sqlx::query("UPDATE audit_log SET action = 'x' WHERE id = 2")
+            .execute(&db.write)
+            .await;
+        assert!(blocked.is_err(), "immutability trigger must block updates");
+
+        sqlx::query("DROP TRIGGER audit_log_immutable")
+            .execute(&db.write)
+            .await
+            .expect("drop trigger");
+        sqlx::query("UPDATE audit_log SET action = 'user.logout' WHERE id = 2")
+            .execute(&db.write)
+            .await
+            .expect("tamper");
+        let report = sink.verify_chain().await.expect("verify");
+        assert!(!report.valid);
+        assert_eq!(report.first_invalid_id, Some(2));
+
+        sqlx::query("UPDATE audit_log SET action = 'user.login.1' WHERE id = 2")
+            .execute(&db.write)
+            .await
+            .expect("restore");
+        assert!(sink.verify_chain().await.expect("verify").valid);
+
+        sqlx::query("UPDATE audit_log SET pq_sig = (SELECT pq_sig FROM audit_log WHERE id = 1) WHERE id = 3")
+            .execute(&db.write)
+            .await
+            .expect("swap signature");
+        let report = sink.verify_chain().await.expect("verify");
+        assert_eq!(report.first_invalid_id, Some(3));
+        assert!(
+            report
+                .failure
+                .as_deref()
+                .is_some_and(|f| f.contains("signature"))
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_middle_row_breaks_the_chain() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let sink = sink(&db, false).await;
+        for i in 0..3 {
+            sink.record(event(&format!("policy.update.{i}")))
+                .await
+                .expect("record");
+        }
+        let report = sink.verify_chain().await.expect("verify");
+        assert!(report.valid && report.unsigned_entries == 3);
+        sqlx::query("DELETE FROM audit_log WHERE id = 2")
+            .execute(&db.write)
+            .await
+            .expect("delete");
+        let report = sink.verify_chain().await.expect("verify");
+        assert_eq!(report.first_invalid_id, Some(3));
+    }
+
+    #[tokio::test]
+    async fn signing_key_persists_across_reopen() {
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let first = sink(&db, true).await;
+        first.record(event("a")).await.expect("record");
+        let key_id = first.signer_key_id().map(str::to_owned);
+        drop(first);
+        let second = sink(&db, true).await;
+        assert_eq!(second.signer_key_id().map(str::to_owned), key_id);
+        second.record(event("b")).await.expect("record");
+        assert!(second.verify_chain().await.expect("verify").valid);
+    }
+}
