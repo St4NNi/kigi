@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
 use url::Url;
 
-use super::openai_compat::{frame_error, guard_body, redact_errors};
+use super::openai_compat::{check_image_urls, frame_error, guard_body, redact_errors};
 use super::{BackendSnapshot, CallLimits, ChatCall, LlmProvider, ProviderConfig, ProviderKind};
 use crate::dialect::anthropic::{
     self, DEFAULT_API_VERSION, EncodeOptions, StreamDecoder, short_message, upstream_error,
@@ -171,6 +171,7 @@ impl AnthropicProvider {
     /// The upstream body for a chat call: the client's own body in
     /// same-dialect passthrough, otherwise an encoding of the IR.
     fn chat_body(&self, call: &ChatCall) -> Result<(Value, bool), ProviderError> {
+        check_image_urls(&self.backend, &call.request)?;
         let options = EncodeOptions {
             upstream_model: &call.upstream_model,
             api_version: self.api_version(),
@@ -970,6 +971,47 @@ mod tests {
             let requests = endless.received_requests().await.expect("recording");
             assert_eq!(requests.len(), pages);
         }
+    }
+
+    #[tokio::test]
+    async fn local_backends_reject_remote_image_urls() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(sse(FIXTURE))
+            .mount(&server)
+            .await;
+        let mut request = simple_request();
+        request.messages[0]
+            .content
+            .push(crate::llm::ContentPart::Image {
+                source: crate::llm::ImageSource::Url {
+                    url: "http://10.0.0.5/admin.png".into(),
+                },
+                detail: None,
+            });
+        let mut local = backend(&server.uri());
+        local.is_local = true;
+        let err = provider(local.clone())
+            .chat(call(request.clone(), false))
+            .await
+            .err()
+            .expect("rejected");
+        assert!(matches!(err, ProviderError::InvalidRequest(_)), "{err:?}");
+        let err = provider(local.clone())
+            .count_tokens(call(request.clone(), false))
+            .await
+            .expect_err("rejected");
+        assert!(matches!(err, ProviderError::InvalidRequest(_)), "{err:?}");
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("recording")
+                .is_empty()
+        );
+        local.extra_params = vec!["allow_remote_image_urls".into()];
+        let stream = provider(local).chat(call(request, false)).await;
+        assert!(stream.is_ok(), "allowed by the admin");
     }
 
     #[tokio::test]
