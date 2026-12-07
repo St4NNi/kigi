@@ -126,7 +126,7 @@ async fn full_router_builds() {
     let app = kigi::api::router(ctx.state.clone());
     let response = app
         .oneshot(
-            Request::get("/nothing-here")
+            Request::get("/api/nothing-here")
                 .body(Body::empty())
                 .expect("request"),
         )
