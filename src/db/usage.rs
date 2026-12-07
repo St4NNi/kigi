@@ -1,6 +1,7 @@
 //! `usage_events` and `usage_daily` repository.
 //! Owned by the quota, pricing and usage workstream.
 
+use serde::Serialize;
 use sqlx::{SqliteConnection, SqliteExecutor};
 
 use crate::error::AppError;
@@ -276,5 +277,216 @@ pub async fn model_pricing<'e>(
                 cache_write_micro_usd_per_mtok: row.cache_write_micro_usd_per_mtok,
             })
             .collect(),
+    })
+}
+
+/// The sums every usage aggregate reports.
+macro_rules! sums {
+    () => {
+        "COALESCE(SUM(requests), 0) AS requests, \
+         COALESCE(SUM(failed_requests), 0) AS failed_requests, \
+         COALESCE(SUM(input_tokens), 0) AS input_tokens, \
+         COALESCE(SUM(output_tokens), 0) AS output_tokens, \
+         COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, \
+         COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens, \
+         COALESCE(SUM(cost_nusd), 0) AS cost_nusd"
+    };
+}
+
+/// Settled usage summed over a period.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct UsageTotals {
+    pub requests: i64,
+    pub failed_requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub cost_nusd: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct DailyUsage {
+    /// `YYYY-MM-DD` (UTC).
+    pub day: String,
+    pub requests: i64,
+    pub failed_requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_nusd: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct ModelUsage {
+    pub model_name: String,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_nusd: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct UserUsage {
+    pub user_id: UserId,
+    /// Empty when the user has been deleted.
+    pub login: String,
+    pub display_name: String,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_nusd: i64,
+}
+
+/// Totals since `since_day` (inclusive), for one user or everyone.
+pub async fn totals<'e>(
+    executor: impl SqliteExecutor<'e>,
+    user_id: Option<&UserId>,
+    since_day: &str,
+) -> Result<UsageTotals, AppError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        sums!(),
+        " FROM usage_daily WHERE day >= ?1 AND (?2 IS NULL OR user_id = ?2)"
+    ))
+    .bind(since_day)
+    .bind(user_id)
+    .fetch_one(executor)
+    .await?)
+}
+
+/// One entry per day with usage, oldest first.
+pub async fn daily<'e>(
+    executor: impl SqliteExecutor<'e>,
+    user_id: Option<&UserId>,
+    since_day: &str,
+) -> Result<Vec<DailyUsage>, AppError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT day, ",
+        sums!(),
+        " FROM usage_daily WHERE day >= ?1 AND (?2 IS NULL OR user_id = ?2) \
+         GROUP BY day ORDER BY day"
+    ))
+    .bind(since_day)
+    .bind(user_id)
+    .fetch_all(executor)
+    .await?)
+}
+
+/// Usage per model, most expensive first.
+pub async fn by_model<'e>(
+    executor: impl SqliteExecutor<'e>,
+    user_id: Option<&UserId>,
+    since_day: &str,
+) -> Result<Vec<ModelUsage>, AppError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT model_name, ",
+        sums!(),
+        " FROM usage_daily WHERE day >= ?1 AND (?2 IS NULL OR user_id = ?2) \
+         GROUP BY model_name ORDER BY cost_nusd DESC, requests DESC, model_name"
+    ))
+    .bind(since_day)
+    .bind(user_id)
+    .fetch_all(executor)
+    .await?)
+}
+
+/// Usage per user, most expensive first.
+pub async fn by_user<'e>(
+    executor: impl SqliteExecutor<'e>,
+    since_day: &str,
+) -> Result<Vec<UserUsage>, AppError> {
+    Ok(sqlx::query_as(
+        "SELECT d.user_id AS user_id, COALESCE(u.login, '') AS login, \
+         COALESCE(u.display_name, '') AS display_name, \
+         COALESCE(SUM(d.requests), 0) AS requests, \
+         COALESCE(SUM(d.input_tokens), 0) AS input_tokens, \
+         COALESCE(SUM(d.output_tokens), 0) AS output_tokens, \
+         COALESCE(SUM(d.cost_nusd), 0) AS cost_nusd \
+         FROM usage_daily d LEFT JOIN users u ON u.id = d.user_id \
+         WHERE d.day >= ? GROUP BY d.user_id \
+         ORDER BY cost_nusd DESC, requests DESC, d.user_id",
+    )
+    .bind(since_day)
+    .fetch_all(executor)
+    .await?)
+}
+
+/// One usage event as listed in the portal and admin console.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct UsageEventRecord {
+    pub id: UsageEventId,
+    pub request_id: RequestId,
+    pub user_id: UserId,
+    pub api_key_id: Option<ApiKeyId>,
+    pub model_name: String,
+    pub backend_id: Option<BackendId>,
+    pub upstream_model: Option<String>,
+    pub endpoint: String,
+    pub status: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub usage_estimated: bool,
+    pub cost_nusd: i64,
+    pub error_code: Option<String>,
+    pub latency_ms: Option<i64>,
+    pub created_at: i64,
+    pub settled_at: Option<i64>,
+}
+
+/// Filters for a newest-first page of usage events.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventQuery {
+    pub user_id: Option<UserId>,
+    pub model_name: Option<String>,
+    pub status: Option<UsageStatus>,
+    /// Return events with `id < before_id` (IDs are time-ordered UUIDv7).
+    pub before_id: Option<UsageEventId>,
+    /// 0 means [`DEFAULT_PAGE`]; larger values are capped at [`MAX_PAGE`].
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EventPage {
+    pub items: Vec<UsageEventRecord>,
+    /// Pass as `before_id` for the next page; `None` at the end.
+    pub next_before_id: Option<UsageEventId>,
+}
+
+pub async fn list_events<'e>(
+    executor: impl SqliteExecutor<'e>,
+    query: &EventQuery,
+) -> Result<EventPage, AppError> {
+    let limit = match query.limit {
+        0 => DEFAULT_PAGE,
+        n => n.min(MAX_PAGE),
+    };
+    let mut items: Vec<UsageEventRecord> = sqlx::query_as(
+        "SELECT id, request_id, user_id, api_key_id, model_name, backend_id, upstream_model, \
+         endpoint, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, \
+         reasoning_tokens, usage_estimated, cost_nusd, error_code, latency_ms, created_at, \
+         settled_at FROM usage_events \
+         WHERE (?1 IS NULL OR id < ?1) AND (?2 IS NULL OR user_id = ?2) \
+         AND (?3 IS NULL OR model_name = ?3) AND (?4 IS NULL OR status = ?4) \
+         ORDER BY id DESC LIMIT ?5",
+    )
+    .bind(query.before_id.as_ref())
+    .bind(query.user_id.as_ref())
+    .bind(query.model_name.as_deref())
+    .bind(query.status.map(UsageStatus::as_str))
+    .bind(i64::from(limit) + 1)
+    .fetch_all(executor)
+    .await?;
+    let next_before_id = if items.len() > limit as usize {
+        items.truncate(limit as usize);
+        items.last().map(|event| event.id.clone())
+    } else {
+        None
+    };
+    Ok(EventPage {
+        items,
+        next_before_id,
     })
 }
