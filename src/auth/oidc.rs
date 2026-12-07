@@ -16,10 +16,10 @@ use openidconnect::core::{
     CoreTokenIntrospectionResponse, CoreTokenType,
 };
 use openidconnect::{
-    AdditionalClaims, AuthorizationCode, Client, ClientId, ClientSecret, CsrfToken,
+    AdditionalClaims, AuthorizationCode, Client, ClientId, ClientSecret, CsrfToken, DiscoveryError,
     EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet, IdTokenFields, IssuerUrl,
-    Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, StandardErrorResponse,
-    StandardTokenResponse, TokenResponse,
+    Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RequestTokenError, Scope,
+    StandardErrorResponse, StandardTokenResponse, TokenResponse,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -264,9 +264,48 @@ fn truncated(text: String) -> String {
     text.chars().take(MAX_ERROR_CHARS).collect()
 }
 
-fn sso_failed(stage: &str, err: impl std::fmt::Display) -> AppError {
-    tracing::warn!(stage, error = %err, "single sign-on failed");
+/// Logs the stage and a fixed category only: provider responses can carry
+/// echoed codes and arbitrary text.
+fn sso_failed(stage: &str, category: &'static str) -> AppError {
+    tracing::warn!(stage, category, "single sign-on failed");
     AppError::forbidden("single sign-on failed")
+}
+
+/// A registered OAuth 2.0 or OpenID Connect error code, or `other`.
+fn oauth_error_code(code: &str) -> &'static str {
+    const KNOWN: [&str; 16] = [
+        "invalid_request",
+        "unauthorized_client",
+        "access_denied",
+        "unsupported_response_type",
+        "invalid_scope",
+        "server_error",
+        "temporarily_unavailable",
+        "invalid_client",
+        "invalid_grant",
+        "unsupported_grant_type",
+        "interaction_required",
+        "login_required",
+        "account_selection_required",
+        "consent_required",
+        "invalid_request_uri",
+        "invalid_request_object",
+    ];
+    KNOWN
+        .into_iter()
+        .find(|known| *known == code)
+        .unwrap_or("other")
+}
+
+fn token_failure<RE: std::error::Error + 'static>(
+    err: &RequestTokenError<RE, StandardErrorResponse<CoreErrorResponseType>>,
+) -> &'static str {
+    match err {
+        RequestTokenError::ServerResponse(response) => oauth_error_code(response.error().as_ref()),
+        RequestTokenError::Request(_) => "token_request_failed",
+        RequestTokenError::Parse(..) => "token_response_unreadable",
+        RequestTokenError::Other(_) => "token_exchange_failed",
+    }
 }
 
 /// Only signatures with the provider's public keys; never HMAC or `none`.
@@ -348,17 +387,24 @@ async fn discover(
     let issuer = IssuerUrl::new(settings.issuer_url.clone())
         .map_err(|_| AppError::bad_request("invalid issuer URL"))?;
     if settings.network_scope == NetworkScope::Public && issuer.url().scheme() != "https" {
-        return Err(sso_failed("discovery", "a public issuer must use https"));
+        return Err(sso_failed("discovery", "issuer_not_https"));
     }
     let metadata = CoreProviderMetadata::discover_async(issuer, &http)
         .await
         .map_err(|err| {
-            tracing::warn!(error = %err, "OIDC discovery failed");
+            let (category, status) = match &err {
+                DiscoveryError::Request(_) => ("unreachable", None),
+                DiscoveryError::Response(status, ..) => ("bad_status", Some(status.as_u16())),
+                DiscoveryError::Parse(_) => ("unreadable", None),
+                DiscoveryError::Validation(_) => ("invalid_metadata", None),
+                _ => ("failed", None),
+            };
+            tracing::warn!(category, status, "OIDC discovery failed");
             AppError::Unavailable("the identity provider could not be reached".into())
         })?;
     check_endpoints(state, settings.network_scope, &metadata)
         .await
-        .map_err(|err| sso_failed("discovery", err))?;
+        .map_err(|_| sso_failed("discovery", "endpoint_not_allowed"))?;
     Ok((metadata, http))
 }
 
@@ -476,7 +522,7 @@ pub async fn finish_login(
         return Err(AppError::forbidden("login state mismatch"));
     }
     if let Some(error) = &params.error {
-        return Err(sso_failed("authorization", truncated(error.clone())));
+        return Err(sso_failed("authorization", oauth_error_code(error)));
     }
     let code = params
         .code
@@ -489,14 +535,14 @@ pub async fn finish_login(
     let token = prepared
         .client
         .exchange_code(AuthorizationCode::new(code.to_owned()))
-        .map_err(|err| sso_failed("token endpoint", err))?
+        .map_err(|_| sso_failed("token endpoint", "token_endpoint_missing"))?
         .set_pkce_verifier(PkceCodeVerifier::new(login.pkce_verifier.clone()))
         .request_async(&prepared.http)
         .await
-        .map_err(|err| sso_failed("code exchange", err))?;
+        .map_err(|err| sso_failed("code exchange", token_failure(&err)))?;
     let id_token = token
         .id_token()
-        .ok_or_else(|| sso_failed("token response", "no ID token"))?;
+        .ok_or_else(|| sso_failed("token response", "id_token_missing"))?;
     let clock = state.clock.clone();
     let verifier = prepared
         .client
@@ -506,7 +552,7 @@ pub async fn finish_login(
     let nonce = Nonce::new(login.nonce.clone());
     let claims = id_token
         .claims(&verifier, &nonce)
-        .map_err(|err| sso_failed("ID token", err))?;
+        .map_err(|_| sso_failed("ID token", "id_token_invalid"))?;
     let identity = OidcIdentity {
         issuer: claims.issuer().as_str().to_owned(),
         subject: claims.subject().as_str().to_owned(),
@@ -1185,6 +1231,80 @@ mod tests {
             .expect("token request");
         let body = String::from_utf8_lossy(&token_call.body);
         assert!(body.contains("code_verifier="), "PKCE verifier is sent");
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_failures_log_no_provider_text() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let server = idp(&["RS256"]).await;
+        configure(state, &server).await;
+        testing::user(state, "root", UserRole::Admin).await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "invalid_grant",
+                "error_description": "code c0de-echo is invalid",
+                "error_uri": "https://idp.example.org/leak",
+            })))
+            .mount(&server)
+            .await;
+        let login = LoginState {
+            state: "st".into(),
+            nonce: "n".into(),
+            pkce_verifier: "v".into(),
+            return_to: "/".into(),
+            expires_at: T0 + LOGIN_TTL_SECS,
+        };
+        let sealed = seal_login(state, &login).expect("seal");
+        let exchange = CallbackParams {
+            code: Some("c0de-echo".into()),
+            state: Some("st".into()),
+            error: None,
+        };
+        let result = finish_login(state, &exchange, Some(&sealed)).await;
+        assert!(matches!(result, Err(AppError::Forbidden(_))), "{result:?}");
+        let denied = CallbackParams {
+            code: None,
+            state: Some("st".into()),
+            error: Some("access_denied: see https://idp.example.org/leak".into()),
+        };
+        let result = finish_login(state, &denied, Some(&sealed)).await;
+        assert!(matches!(result, Err(AppError::Forbidden(_))), "{result:?}");
+        let logs = String::from_utf8(captured.0.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            logs.contains("code exchange") && logs.contains("invalid_grant"),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("authorization") && logs.contains("other"),
+            "{logs}"
+        );
+        assert!(
+            !logs.contains("c0de-echo") && !logs.contains("idp.example.org/leak"),
+            "{logs}"
+        );
     }
 
     #[tokio::test]

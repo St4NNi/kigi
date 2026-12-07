@@ -120,35 +120,26 @@ async fn write(
             return Err(AppError::bad_request(format!("unknown policy {policy}")).into());
         }
     }
-    let mut secret_id = current.client_secret_id.clone();
-    let secret_change = match &request.client_secret {
-        None => "kept",
-        Some(secret) if secret.expose_secret().is_empty() => {
-            if let Some(id) = secret_id.take() {
-                state.secrets.delete(&id).await?;
-            }
-            "cleared"
-        }
+    let display_name = clean(&request.display_name, "display_name", true)?;
+    let groups_claim = clean(&request.groups_claim, "groups_claim", true)?;
+    let admin_groups = clean_list(&request.admin_groups, "admin group")?;
+    // Only valid updates get here. A new secret gets a new ID, so the stored
+    // settings never point the previous issuer at it.
+    let (secret_id, secret_change) = match &request.client_secret {
+        None => (current.client_secret_id.clone(), "kept"),
+        Some(secret) if secret.expose_secret().is_empty() => (None, "cleared"),
         Some(secret) => {
-            match &secret_id {
-                Some(id) => state.secrets.replace(id, secret.clone()).await?,
-                None => {
-                    let id = state
-                        .secrets
-                        .put(SecretPurpose::OidcClientSecret, secret.clone())
-                        .await?;
-                    secret_id = Some(id);
-                }
-            }
-            "set"
+            let purpose = SecretPurpose::OidcClientSecret;
+            let id = state.secrets.put(purpose, secret.clone()).await?;
+            (Some(id), "set")
         }
     };
     let settings = OidcSettings {
         enabled: request.enabled,
-        display_name: clean(&request.display_name, "display_name", true)?,
+        display_name,
         issuer_url,
         client_id,
-        client_secret_id: secret_id,
+        client_secret_id: secret_id.clone(),
         client_secret_env: if secret_change == "cleared" {
             None
         } else {
@@ -156,13 +147,28 @@ async fn write(
         },
         network_scope: request.network_scope,
         scopes,
-        groups_claim: clean(&request.groups_claim, "groups_claim", true)?,
-        admin_groups: clean_list(&request.admin_groups, "admin group")?,
+        groups_claim,
+        admin_groups,
         group_policies: request.group_policies,
         allowed_groups: current.allowed_groups.clone(),
         auto_provision: request.auto_provision,
     };
-    oidc::save_settings(&state, &settings).await?;
+    if let Err(err) = oidc::save_settings(&state, &settings).await {
+        if secret_change == "set"
+            && let Some(created) = &secret_id
+            && let Err(cleanup) = state.secrets.delete(created).await
+        {
+            tracing::warn!(error = %cleanup, "could not remove an unused OIDC client secret");
+        }
+        return Err(err.into());
+    }
+    // The previous secret goes once the saved settings no longer use it.
+    if secret_change != "kept"
+        && let Some(previous) = &current.client_secret_id
+        && let Err(err) = state.secrets.delete(previous).await
+    {
+        tracing::warn!(error = %err, "could not remove the previous OIDC client secret");
+    }
     let event = audit_event(&admin, &ctx, "oidc.update", AuditOutcome::Success)
         .target("settings", oidc::SETTINGS_KEY)
         .details(json!({
@@ -346,6 +352,57 @@ mod tests {
         let cleared = put(cleared).await;
         assert_eq!(cleared.status, 200, "{:?}", cleared.json);
         assert_eq!(cleared.json["has_client_secret"], false);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_update_keeps_the_stored_secret() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let admin = testing::user(state, "root", UserRole::Admin).await;
+        let browser = &sign_in(state, &admin).await;
+        let put = move |body: Value| {
+            call(
+                state,
+                Method::PUT,
+                "/api/admin/oidc",
+                Some(browser),
+                Some(body),
+            )
+        };
+        let stored = || async {
+            let settings = oidc::load_settings(state).await.expect("load");
+            let secret = oidc::client_secret(state, &settings).await.expect("secret");
+            let secret = secret.map(|s| s.expose_secret().to_owned());
+            (settings.issuer_url, settings.client_secret_id, secret)
+        };
+        let mut first = body("http://127.0.0.1:9", "loopback");
+        first["client_secret"] = json!("old-secret");
+        assert_eq!(put(first).await.status, 200);
+        let (_, old_id, _) = stored().await;
+        let old_id = old_id.expect("secret id");
+
+        let mut invalid = body("http://127.0.0.1:10", "loopback");
+        invalid["client_secret"] = json!("new-secret");
+        invalid["groups_claim"] = json!("");
+        let reply = put(invalid).await;
+        assert_eq!(reply.status, 400, "{:?}", reply.json);
+        let (issuer, id, secret) = stored().await;
+        assert_eq!(issuer, "http://127.0.0.1:9");
+        assert_eq!(id.as_ref(), Some(&old_id));
+        assert_eq!(secret.as_deref(), Some("old-secret"));
+
+        let mut moved = body("http://127.0.0.1:10", "loopback");
+        moved["client_secret"] = json!("new-secret");
+        assert_eq!(put(moved).await.status, 200);
+        let (issuer, id, secret) = stored().await;
+        assert_eq!(issuer, "http://127.0.0.1:10");
+        assert!(
+            id.is_some_and(|id| id != old_id),
+            "a new secret gets a new ID"
+        );
+        assert_eq!(secret.as_deref(), Some("new-secret"));
+        let removed = state.secrets.get(&old_id).await;
+        assert!(matches!(removed, Err(AppError::NotFound(_))), "{removed:?}");
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ const group = computed(() => auth.status?.pq_preferred_group || 'X25519MLKEM768'
 const https = window.location.protocol === 'https:'
 const label = computed(() => {
   if (!https) return active.value ? 'HTTP, outbound PQ-TLS preferred' : 'Plain HTTP'
-  return active.value ? `PQ-TLS preferred: ${group.value}` : 'Classical TLS'
+  return active.value ? `PQ-TLS preferred: ${group.value}` : 'Configured: classical TLS'
 })
 const title = computed(() => {
   if (!https) {

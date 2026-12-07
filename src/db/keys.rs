@@ -532,6 +532,82 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_grace_keys_cannot_be_rotated_again() {
+        let (db, user, _) = setup().await;
+        let exec = |sql: String| {
+            let db = db.clone();
+            async move {
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(&db.write)
+                    .await
+                    .expect("sql");
+            }
+        };
+        // Grace rotations as written before successor links existed.
+        let audited = create(&db, &new_key(&user, 1), 10, 0).await.expect("key");
+        let successor = create(&db, &new_key(&user, 2), 10, 10).await.expect("key");
+        let unaudited = create(&db, &new_key(&user, 3), 10, 0).await.expect("key");
+        let mut twin = new_key(&user, 4);
+        twin.name = unaudited.name.clone();
+        let twin = create(&db, &twin, 10, 20).await.expect("key");
+        for (old, at) in [(&audited, 10), (&unaudited, 20)] {
+            exec(format!(
+                "UPDATE api_keys SET expires_at = 1000, updated_at = {at} WHERE id = '{}'",
+                old.id.as_str()
+            ))
+            .await;
+        }
+        exec(format!(
+            "INSERT INTO audit_log (ts, actor_type, action, target_type, target_id, outcome, \
+             details) VALUES (10, 'user', 'api_key.rotate', 'api_key', '{}', 'success', \
+             '{{\"previous_key_id\":\"{}\",\"grace_secs\":990}}')",
+            successor.id.as_str(),
+            audited.id.as_str()
+        ))
+        .await;
+        let scheduled = create(&db, &new_key(&user, 5), 10, 0).await.expect("key");
+        exec(format!(
+            "UPDATE api_keys SET revoked_at = 1000 WHERE id = '{}'",
+            scheduled.id.as_str()
+        ))
+        .await;
+        let untouched = create(&db, &new_key(&user, 6), 10, 0).await.expect("key");
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/0006_legacy_rotation_fence.sql"
+        ))
+        .execute(&db.write)
+        .await
+        .expect("fence");
+        let links: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT id, superseded_by FROM api_keys")
+                .fetch_all(&db.read)
+                .await
+                .expect("links");
+        let link = |id: &ApiKeyId| {
+            links
+                .iter()
+                .find(|(key, _)| key == id.as_str())
+                .and_then(|(_, by)| by.clone())
+        };
+        assert_eq!(link(&audited.id).as_deref(), Some(successor.id.as_str()));
+        assert_eq!(link(&unaudited.id).as_deref(), Some(twin.id.as_str()));
+        assert_eq!(link(&untouched.id), None);
+
+        let grace = OldKeyFate::ExpireAt(900);
+        for (old, digest) in [(&audited, 7), (&unaudited, 8)] {
+            let again =
+                rotate_for_user(&db, &user, &old.id, &new_key(&user, digest), grace, 30).await;
+            assert!(matches!(again, Err(AppError::Conflict(_))), "{again:?}");
+        }
+        let again = rotate_for_user(&db, &user, &scheduled.id, &new_key(&user, 9), grace, 30).await;
+        assert!(matches!(again, Err(AppError::NotFound(_))), "{again:?}");
+        rotate_for_user(&db, &user, &untouched.id, &new_key(&user, 10), grace, 30)
+            .await
+            .expect("a key without a successor rotates");
+    }
+
+    #[tokio::test]
     async fn last_used_is_throttled() {
         let (db, user, _) = setup().await;
         let key = create(&db, &new_key(&user, 1), 10, 0).await.expect("key");

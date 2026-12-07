@@ -323,6 +323,10 @@ impl GuardedOidcClient {
         let (parts, body) = request.into_parts();
         let url = Url::parse(&parts.uri.to_string())
             .map_err(|e| OidcHttpError::Request(e.to_string()))?;
+        // Covers the JWKS request that discovery sends before Kigi sees the metadata.
+        if self.http.scope() == NetworkScope::Public && url.scheme() != "https" {
+            return Err(NetError::Blocked("public OIDC requests must use https".into()).into());
+        }
         self.http.guard().check_url(&url, self.http.scope()).await?;
         let response = self
             .http
@@ -443,6 +447,28 @@ mod tests {
         let server = tokio::spawn(async move { other.accept().await.map(|_| ()) });
         let reached = client.inner().get(url).send().await;
         assert!(server.await.expect("join").is_ok(), "{reached:?}");
+    }
+
+    #[tokio::test]
+    async fn public_oidc_requests_need_https() {
+        use openidconnect::AsyncHttpClient as _;
+        let factory = factory(Vec::new());
+        let public = factory.oidc(NetworkScope::Public).expect("client");
+        // An unresolvable name: a DNS lookup or connect would fail differently.
+        let request = http::Request::get("http://idp.invalid/jwks")
+            .body(Vec::new())
+            .expect("request");
+        let err = public.call(request).await.expect_err("refused");
+        assert!(
+            matches!(&err, OidcHttpError::Net(NetError::Blocked(m)) if m.contains("https")),
+            "{err:?}"
+        );
+        let loopback = factory.oidc(NetworkScope::Loopback).expect("client");
+        let request = http::Request::get("http://127.0.0.1:1/jwks")
+            .body(Vec::new())
+            .expect("request");
+        let err = loopback.call(request).await.expect_err("nothing listens");
+        assert!(!err.to_string().contains("https"), "{err:?}");
     }
 
     #[tokio::test]

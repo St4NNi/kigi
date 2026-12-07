@@ -12,7 +12,7 @@ use secrecy::SecretString;
 use tokio::task::JoinHandle;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::sensitive_headers::SetSensitiveHeadersLayer;
-use tower_http::timeout::RequestBodyTimeoutLayer;
+use tower_http::timeout::{DeadlineBody, RequestBodyTimeoutLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::clock::{Clock, SystemClock};
@@ -30,7 +30,7 @@ use crate::net::{HttpClientFactory, NetGuard};
 use crate::providers::ProviderFactory;
 use crate::quota::budget::QuotaService;
 use crate::router::catalog::RouterCatalog;
-use crate::state::{AppState, ModelCatalog, SecretStore};
+use crate::state::{AppState, ModelCatalog, SecretPurpose, SecretStore};
 use crate::telemetry::SENSITIVE_HEADERS;
 use crate::web::SecurityHeaders;
 
@@ -42,6 +42,10 @@ const SHUTDOWN_GRACE_SECS: u64 = 10;
 const HEADER_READ_SECS: u64 = 15;
 /// How long a request body may send no data before the read fails.
 const BODY_IDLE_SECS: u64 = 30;
+/// How long a whole request body may take on `/v1` and `/mcp`.
+const DATA_BODY_SECS: u64 = 120;
+/// How long a whole request body may take on every other route.
+const OTHER_BODY_SECS: u64 = 30;
 
 /// The fully wired application: shared state plus the concrete services
 /// that need lifecycle calls.
@@ -142,8 +146,12 @@ impl Runtime {
         let headers = SecurityHeaders {
             hsts: SecurityHeaders::from_config(config).hsts || config.tls.inbound_enabled(),
         };
-        let body_idle = Duration::from_secs(BODY_IDLE_SECS);
-        limit_slow_bodies(crate::api::router(self.state.clone()), body_idle)
+        let limits = BodyLimits {
+            idle: Duration::from_secs(BODY_IDLE_SECS),
+            data_plane: Duration::from_secs(DATA_BODY_SECS),
+            other: Duration::from_secs(OTHER_BODY_SECS),
+        };
+        limit_slow_bodies(crate::api::router(self.state.clone()), limits)
             .layer(axum::Extension(self.router.clone()))
             .layer(CatchPanicLayer::new())
             .layer(map_response_with_state(
@@ -205,10 +213,41 @@ fn limit_slow_clients<A: axum_server::Address, Acc>(
     server.first_request_timeout(timeout)
 }
 
-/// Fails request body reads that stall. Response streams, such as SSE, are
-/// not affected.
-fn limit_slow_bodies(router: Router, idle: Duration) -> Router {
-    router.layer(RequestBodyTimeoutLayer::new(idle))
+/// Time limits for reading one request body.
+#[derive(Debug, Clone, Copy)]
+struct BodyLimits {
+    /// The longest gap between two frames.
+    idle: Duration,
+    /// The whole body on `/v1` and `/mcp`.
+    data_plane: Duration,
+    /// The whole body on every other route.
+    other: Duration,
+}
+
+impl BodyLimits {
+    fn total(&self, path: &str) -> Duration {
+        let data_plane = ["/v1", "/mcp"].iter().any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        if data_plane {
+            self.data_plane
+        } else {
+            self.other
+        }
+    }
+}
+
+/// Fails request body reads that stall or exceed the total time for their
+/// route. Response streams, such as SSE, are not affected.
+fn limit_slow_bodies(router: Router, limits: BodyLimits) -> Router {
+    let deadline = move |request: axum::extract::Request| async move {
+        let total = limits.total(request.uri().path());
+        request.map(|body| axum::body::Body::new(DeadlineBody::new(total, body)))
+    };
+    router
+        .layer(RequestBodyTimeoutLayer::new(limits.idle))
+        .layer(axum::middleware::map_request(deadline))
 }
 
 fn spawn_session_purge(db: Db, clock: Arc<dyn Clock>) -> JoinHandle<()> {
@@ -247,17 +286,7 @@ async fn sync_static_backends(
                 tracing::warn!(backend = %name, "a non-config backend has this name; skipped");
                 continue;
             }
-            Some(row) => {
-                let mut record = row.clone();
-                apply_static(&mut record, spec);
-                if let Some(key) = api_key {
-                    let current = record.api_key_secret_id.as_ref();
-                    record.api_key_secret_id =
-                        Some(backends::store_api_key(secrets, current, key).await?);
-                }
-                backends::update(db, &record, now).await?;
-                record
-            }
+            Some(row) => resync_static(db, secrets, row, spec, api_key, now).await?,
             None => {
                 let base_url = spec.base_url.as_str();
                 let mut record =
@@ -282,6 +311,50 @@ async fn sync_static_backends(
         }
     }
     Ok(())
+}
+
+/// Applies the config to an existing config backend. A stored key never
+/// follows the backend to another origin or kind: without a key from the
+/// environment it is removed. A key gets a new secret ID, and the previous
+/// secret is deleted once the row no longer uses it.
+async fn resync_static(
+    db: &Db,
+    secrets: &dyn SecretStore,
+    row: &BackendRecord,
+    spec: &StaticBackendConfig,
+    api_key: Option<SecretString>,
+    now: i64,
+) -> Result<BackendRecord, AppError> {
+    let mut record = row.clone();
+    apply_static(&mut record, spec);
+    let moved = record.kind != row.kind
+        || !url::Url::parse(&row.base_url).is_ok_and(|old| old.origin() == spec.base_url.origin());
+    let previous = row.api_key_secret_id.clone();
+    match api_key {
+        Some(key) => {
+            let id = secrets.put(SecretPurpose::BackendApiKey, key).await?;
+            record.api_key_secret_id = Some(id);
+        }
+        None if moved => record.api_key_secret_id = None,
+        None => {}
+    }
+    let replaced = record.api_key_secret_id != previous;
+    if let Err(err) = backends::update(db, &record, now).await {
+        if replaced
+            && let Some(created) = &record.api_key_secret_id
+            && let Err(cleanup) = secrets.delete(created).await
+        {
+            tracing::warn!(error = %cleanup, "could not remove an unused backend secret");
+        }
+        return Err(err);
+    }
+    if replaced
+        && let Some(old) = &previous
+        && let Err(err) = secrets.delete(old).await
+    {
+        tracing::warn!(backend = %record.name, error = %err, "could not remove a replaced backend secret");
+    }
+    Ok(record)
 }
 
 fn apply_static(record: &mut BackendRecord, spec: &StaticBackendConfig) {
@@ -544,9 +617,14 @@ mod tests {
                 }
             })
         };
+        let limits = BodyLimits {
+            idle: Duration::from_millis(300),
+            data_plane: Duration::from_secs(30),
+            other: Duration::from_secs(30),
+        };
         let app = limit_slow_bodies(
             Router::new().route("/echo", axum::routing::post(echo)),
-            Duration::from_millis(300),
+            limits,
         );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -588,5 +666,161 @@ mod tests {
             "{body}"
         );
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn slow_bodies_hit_the_total_deadline() {
+        use axum::response::sse::{Event, Sse};
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+
+        let echo = |body: String| async move {
+            Sse::new(async_stream::stream! {
+                for i in 0..4 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data(format!("{}-{i}", body.len())));
+                }
+            })
+        };
+        let limits = BodyLimits {
+            idle: Duration::from_secs(5),
+            data_plane: Duration::from_secs(30),
+            other: Duration::from_millis(300),
+        };
+        let app = limit_slow_bodies(
+            Router::new()
+                .route("/echo", axum::routing::post(echo))
+                .route("/v1/echo", axum::routing::post(echo)),
+            limits,
+        );
+        // One byte every 10 ms never looks idle.
+        let drip = |bytes: usize| {
+            axum::body::Body::from_stream(async_stream::stream! {
+                for _ in 0..bytes {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"x"));
+                }
+            })
+        };
+        let send = |path: &str, body: axum::body::Body| {
+            let request = http::Request::post(path).body(body).expect("request");
+            tokio::time::timeout(Duration::from_secs(30), app.clone().oneshot(request))
+        };
+        let cut = send("/echo", drip(1_000))
+            .await
+            .expect("answers")
+            .expect("infallible");
+        assert_eq!(cut.status(), http::StatusCode::BAD_REQUEST);
+        let data = send("/v1/echo", drip(40))
+            .await
+            .expect("answers")
+            .expect("infallible");
+        assert_eq!(
+            data.status(),
+            http::StatusCode::OK,
+            "the data plane allows longer bodies"
+        );
+
+        let quick = axum::body::Body::from("ping");
+        let response = send("/echo", quick)
+            .await
+            .expect("answers")
+            .expect("infallible");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let streamed =
+            tokio::time::timeout(Duration::from_secs(30), response.into_body().collect())
+                .await
+                .expect("stream ends")
+                .expect("stream")
+                .to_bytes();
+        let streamed = String::from_utf8_lossy(&streamed);
+        assert!(
+            (0..4).all(|i| streamed.contains(&format!("data: 4-{i}"))),
+            "the response outlives the body deadline: {streamed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn static_backends_drop_keys_when_the_destination_moves() {
+        use crate::config::{CryptoConfig, ProviderKind};
+        use crate::ids::SecretId;
+        use crate::net::NetworkScope;
+
+        async fn value(secrets: &DbSecretStore, id: &SecretId) -> Result<String, AppError> {
+            use secrecy::ExposeSecret as _;
+            Ok(secrets.get(id).await?.expose_secret().to_owned())
+        }
+        let db = Db::in_memory_for_tests().await.expect("db");
+        let ring = MasterKey::from_bytes([7u8; 32]).key_ring().expect("ring");
+        let clock: Arc<dyn Clock> = Arc::new(crate::clock::FixedClock::at_default());
+        let secrets = DbSecretStore::open(db.clone(), &ring, &CryptoConfig::default(), clock)
+            .await
+            .expect("secrets");
+        let spec = |url: &str| StaticBackendConfig {
+            kind: ProviderKind::OpenaiCompat,
+            preset: None,
+            base_url: url.parse().expect("url"),
+            network_scope: NetworkScope::Public,
+            api_key_env: None,
+            enabled: true,
+            priority: 0,
+            weight: 1,
+            models: Vec::new(),
+        };
+        let key = |value: &str| Some(SecretString::from(value.to_owned()));
+        let mut row = BackendRecord::new(
+            "upstream",
+            ProviderKind::OpenaiCompat,
+            "https://a.example/v1",
+            NetworkScope::Public,
+            0,
+        );
+        row.source = BackendSource::Config;
+        backends::insert_with_key(&db, &secrets, &mut row, key("key-a"))
+            .await
+            .expect("insert");
+        let first = row.api_key_secret_id.clone().expect("secret");
+
+        let same = resync_static(&db, &secrets, &row, &spec("https://a.example/v2"), None, 1)
+            .await
+            .expect("same origin");
+        assert_eq!(same.api_key_secret_id.as_ref(), Some(&first));
+
+        let moved = resync_static(&db, &secrets, &same, &spec("https://b.example/v1"), None, 2)
+            .await
+            .expect("new origin");
+        let stored = backends::get(&db, &row.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert!(moved.api_key_secret_id.is_none() && stored.api_key_secret_id.is_none());
+        assert!(matches!(
+            value(&secrets, &first).await,
+            Err(AppError::NotFound(_))
+        ));
+
+        let spec_c = spec("https://c.example/v1");
+        let keyed = resync_static(&db, &secrets, &stored, &spec_c, key("key-c"), 3)
+            .await
+            .expect("new key");
+        let second = keyed.api_key_secret_id.clone().expect("secret");
+        let rekeyed = resync_static(&db, &secrets, &keyed, &spec_c, key("key-c2"), 4)
+            .await
+            .expect("replaced key");
+        let third = rekeyed.api_key_secret_id.clone().expect("secret");
+        assert_ne!(second, third, "a replacement key gets a new secret ID");
+        assert!(matches!(
+            value(&secrets, &second).await,
+            Err(AppError::NotFound(_))
+        ));
+        assert_eq!(
+            value(&secrets, &third).await.expect("stored").as_str(),
+            "key-c2"
+        );
+        let stored = backends::get(&db, &row.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(stored.api_key_secret_id, Some(third));
     }
 }

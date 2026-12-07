@@ -32,11 +32,20 @@ pub enum AssetSource {
 }
 
 impl AssetSource {
-    /// Uses the override directory when it resolves to a directory.
+    /// Uses the override directory when it resolves to a directory. Only
+    /// Linux can confirm which file a descriptor opened, so other platforms
+    /// refuse the override.
     pub fn from_config(web_dir: Option<&Path>) -> Self {
         let Some(dir) = web_dir else {
             return Self::Embedded;
         };
+        if !cfg!(target_os = "linux") {
+            tracing::error!(
+                web_dir = %dir.display(),
+                "web_dir override requires Linux descriptor confinement, using the embedded UI"
+            );
+            return Self::Embedded;
+        }
         match std::fs::canonicalize(dir) {
             Ok(root) if root.is_dir() => Self::Directory(root),
             _ => {
@@ -93,9 +102,10 @@ fn opened_path(file: &std::fs::File, _path: &Path) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
 }
 
+/// Without the descriptor's path, the opened file cannot be confirmed.
 #[cfg(not(target_os = "linux"))]
-fn opened_path(_file: &std::fs::File, path: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(path).ok()
+fn opened_path(_file: &std::fs::File, _path: &Path) -> Option<PathBuf> {
+    None
 }
 
 /// True for paths the API owns (`/api`, `/api/...`, but not `/apis`).
@@ -213,7 +223,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn confined_read_checks_the_opened_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -248,9 +258,11 @@ mod tests {
             AssetSource::from_config(Some(&missing)),
             AssetSource::Embedded
         );
-        assert_eq!(
-            AssetSource::from_config(Some(dir.path())),
+        let expected = if cfg!(target_os = "linux") {
             AssetSource::Directory(std::fs::canonicalize(dir.path()).unwrap())
-        );
+        } else {
+            AssetSource::Embedded
+        };
+        assert_eq!(AssetSource::from_config(Some(dir.path())), expected);
     }
 }
