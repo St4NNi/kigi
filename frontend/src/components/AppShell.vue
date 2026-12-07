@@ -34,7 +34,7 @@ const router = useRouter()
 const open = ref(false)
 
 const workspace = [
-  { to: { name: 'dashboard' }, label: 'Dashboard', icon: LayoutDashboard },
+  { to: { name: 'dashboard' }, label: 'Dashboard', icon: LayoutDashboard, exact: true },
   { to: { name: 'chat' }, label: 'Lite Chat', icon: MessagesSquare },
   { to: { name: 'keys' }, label: 'API keys', icon: KeyRound },
   { to: { name: 'usage' }, label: 'Usage and costs', icon: ChartColumn },
@@ -48,6 +48,8 @@ const admin = [
   { to: { name: 'admin-security' }, label: 'Security and PQC', icon: ShieldCheck },
   { to: { name: 'admin-audit' }, label: 'Audit log', icon: ScrollText },
 ]
+// The dashboard sits on the parent path, so only an exact match marks it active.
+const isCurrent = (item: { label: string; exact?: boolean }, active: boolean, exact: boolean) => (item.exact ? exact : active)
 const sections = computed(() =>
   auth.isAdmin
     ? [
@@ -103,16 +105,16 @@ async function logout(): Promise<void> {
       <nav class="flex-1 space-y-5 overflow-y-auto px-2 py-4">
         <div v-for="section in sections" :key="section.title">
           <p class="section-label mb-1.5">{{ section.title }}</p>
-          <RouterLink v-for="item in section.items" :key="item.label" v-slot="{ href, navigate, isActive }" :to="item.to" custom>
+          <RouterLink v-for="item in section.items" :key="item.label" v-slot="{ href, navigate, isActive, isExactActive }" :to="item.to" custom>
             <a
               :href="href"
               class="group relative flex h-8 items-center gap-2.5 rounded-lg px-3 text-[13px] transition-colors"
-              :class="isActive ? 'bg-raised font-medium text-fg' : 'text-muted hover:bg-raised/60 hover:text-fg'"
-              :aria-current="isActive ? 'page' : undefined"
+              :class="isCurrent(item, isActive, isExactActive) ? 'bg-raised font-medium text-fg' : 'text-muted hover:bg-raised/60 hover:text-fg'"
+              :aria-current="isCurrent(item, isActive, isExactActive) ? 'page' : undefined"
               @click="navigate"
             >
-              <span v-if="isActive" class="absolute top-1.5 bottom-1.5 left-0 w-0.5 rounded-full bg-accent" />
-              <component :is="item.icon" :size="15" :class="isActive ? 'text-accent' : 'text-faint group-hover:text-muted'" />
+              <span v-if="isCurrent(item, isActive, isExactActive)" class="absolute top-1.5 bottom-1.5 left-0 w-0.5 rounded-full bg-accent" />
+              <component :is="item.icon" :size="15" :class="isCurrent(item, isActive, isExactActive) ? 'text-accent' : 'text-faint group-hover:text-muted'" />
               {{ item.label }}
             </a>
           </RouterLink>
