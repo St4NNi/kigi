@@ -10,7 +10,9 @@ use std::time::Instant;
 use futures::StreamExt;
 
 use crate::error::AppError;
-use crate::llm::{ChatEvent, ChatStream, ContentPart, FinishReason, Message, Role, ToolCall, Usage};
+use crate::llm::{
+    ChatEvent, ChatStream, ContentPart, FinishReason, Message, Role, ToolCall, Usage,
+};
 
 /// A complete assistant response.
 #[derive(Debug, Clone, PartialEq)]
@@ -271,7 +273,9 @@ mod tests {
                 created: Some(7),
             })),
             Ok(StreamFrame::events(vec![
-                ChatEvent::ReasoningDelta { text: "think".into() },
+                ChatEvent::ReasoningDelta {
+                    text: "think".into(),
+                },
                 ChatEvent::ReasoningDelta { text: "ing".into() },
                 ChatEvent::ReasoningSignature {
                     signature: "sig-1".into(),
@@ -279,7 +283,9 @@ mod tests {
                 ChatEvent::RedactedReasoning {
                     data: "opaque".into(),
                 },
-                ChatEvent::ReasoningDelta { text: "more".into() },
+                ChatEvent::ReasoningDelta {
+                    text: "more".into(),
+                },
             ])),
             Ok(StreamFrame::events(vec![
                 ChatEvent::TextDelta { text: "Hel".into() },
@@ -384,7 +390,9 @@ mod tests {
     async fn upstream_error_fails_the_aggregate() {
         let err = aggregate_chat_stream(
             stream_of(vec![
-                Ok(StreamFrame::event(ChatEvent::TextDelta { text: "x".into() })),
+                Ok(StreamFrame::event(ChatEvent::TextDelta {
+                    text: "x".into(),
+                })),
                 Err(ProviderError::Timeout("idle".into())),
             ]),
             "m",
