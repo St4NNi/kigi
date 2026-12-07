@@ -20,6 +20,8 @@
   --info: #1f6fd1;
   --warn: #a35d00;
   --danger: #c4372d;
+  /* Chart marks, validated against the surface (dataviz lightness band). */
+  --chart: #0c8a5c;
   color-scheme: light;
 }
 
@@ -40,6 +42,7 @@
   --info: #66a9ff;
   --warn: #f0b44a;
   --danger: #f2736b;
+  --chart: #2bb47b;
   color-scheme: dark;
 }
 
@@ -60,6 +63,7 @@
   --color-info: var(--info);
   --color-warn: var(--warn);
   --color-danger: var(--danger);
+  --color-chart: var(--chart);
   --font-sans: Inter, 'Inter Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   --font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
