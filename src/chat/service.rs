@@ -457,3 +457,407 @@ struct Turn {
     connected: bool,
 }
 
+impl Turn {
+    fn user(&self) -> UserId {
+        self.caller.principal.user_id.clone()
+    }
+
+    fn now(&self) -> i64 {
+        self.state.clock.now_unix()
+    }
+
+    async fn emit(&mut self, event: ChatStreamEvent) {
+        if self.connected && self.events.send(event).await.is_err() {
+            self.connected = false;
+        }
+    }
+
+    async fn emit_failure(&mut self, message_id: MessageId, error: &AppError) {
+        self.emit(ChatStreamEvent::Error {
+            code: error.code().to_owned(),
+            message: error.public_message(),
+        })
+        .await;
+        self.emit(ChatStreamEvent::Done {
+            message_id,
+            status: DoneStatus::Error,
+        })
+        .await;
+    }
+
+    /// Model calls until the model answers, waits for approval or a limit
+    /// stops it. `anchor` names the turn in `done` if no reply was created.
+    async fn run(mut self, anchor: MessageId) {
+        let max_iterations = toolloop::max_iterations(&self.state.config.inference);
+        let mut guard = LoopGuard::default();
+        let mut last = anchor;
+        for iteration in 1..=max_iterations {
+            match self.step(iteration >= max_iterations, &mut guard).await {
+                Ok((id, Next::Continue)) => last = id,
+                Ok((id, Next::Stop(status))) => {
+                    self.emit(ChatStreamEvent::Done {
+                        message_id: id,
+                        status,
+                    })
+                    .await;
+                    return;
+                }
+                Err(failure) => {
+                    let id = failure.message_id.unwrap_or(last);
+                    self.emit_failure(id, &failure.error).await;
+                    return;
+                }
+            }
+            if !self.connected {
+                return;
+            }
+        }
+    }
+
+    /// Finishes a paused turn: runs the approved calls (or records the
+    /// denial) and, when approved, continues with the model.
+    async fn resume(mut self, message: StoredMessage, approved: bool) {
+        let results = if approved {
+            toolloop::execute_tool_calls(
+                self.state.tools.as_ref(),
+                &self.caller.principal,
+                &self.caller.request_id,
+                &message.tool_calls,
+                &self.tools,
+            )
+            .await
+        } else {
+            message
+                .tool_calls
+                .iter()
+                .map(|call| ToolResult::error(call, DENIED))
+                .collect()
+        };
+        if let Err(error) = self.record_results(results).await {
+            self.emit_failure(message.id, &error).await;
+            return;
+        }
+        if approved {
+            self.run(message.id).await;
+        } else {
+            self.emit(ChatStreamEvent::Done {
+                message_id: message.id,
+                status: DoneStatus::Complete,
+            })
+            .await;
+        }
+    }
+
+    /// Stores tool results, then reports them.
+    async fn record_results(&mut self, results: Vec<ToolResult>) -> Result<(), AppError> {
+        let (user, conversation) = (self.user(), self.conversation.id.clone());
+        for result in &results {
+            let message =
+                NewMessage::tool_result(&result.call_id, &result.content, result.is_error);
+            self.repo
+                .append(&user, &conversation, message, self.now())
+                .await?;
+        }
+        for result in results {
+            self.emit(ChatStreamEvent::ToolResult {
+                call_id: result.call_id,
+                name: result.name,
+                content: result.content,
+                is_error: result.is_error,
+            })
+            .await;
+        }
+        Ok(())
+    }
+
+    async fn history(&self) -> Result<Vec<Message>, AppError> {
+        let stored = self
+            .repo
+            .messages(&self.user(), &self.conversation.id)
+            .await?;
+        let mut messages = Vec::with_capacity(stored.len() + 1);
+        if let Some(prompt) = self
+            .conversation
+            .system_prompt
+            .as_deref()
+            .filter(|prompt| !prompt.trim().is_empty())
+        {
+            messages.push(Message::text(Role::System, prompt));
+        }
+        messages.extend(
+            stored
+                .iter()
+                .filter(|m| in_history(m))
+                .map(StoredMessage::to_message),
+        );
+        Ok(messages)
+    }
+
+    fn request(
+        &self,
+        model: &CatalogModel,
+        messages: Vec<Message>,
+        last_step: bool,
+    ) -> ChatRequest {
+        let tools = toolloop::tool_definitions(&self.tools);
+        let reasoning = self
+            .options
+            .reasoning_effort
+            .clone()
+            .map(|effort| ReasoningConfig {
+                mode: if effort == "none" {
+                    ReasoningMode::Disabled
+                } else {
+                    ReasoningMode::Adaptive
+                },
+                budget_tokens: None,
+                effort: Some(effort),
+            });
+        ChatRequest {
+            model: model.name.clone(),
+            messages,
+            max_tokens: self.options.max_tokens,
+            temperature: self.options.temperature,
+            tool_choice: (last_step && !tools.is_empty()).then_some(ToolChoice::None),
+            tools,
+            reasoning,
+            stream: true,
+            include_usage: true,
+            ..ChatRequest::default()
+        }
+    }
+
+    /// Stores the final state of an assistant message.
+    async fn finish(
+        &self,
+        id: &MessageId,
+        chat: &AggregatedChat,
+        keep_tool_calls: bool,
+        status: MessageStatus,
+        usage: Option<&Usage>,
+        error: Option<String>,
+    ) -> Result<(), AppError> {
+        let update = MessageUpdate {
+            content: chat.content_parts(),
+            tool_calls: if keep_tool_calls {
+                chat.tool_calls.clone()
+            } else {
+                Vec::new()
+            },
+            status,
+            input_tokens: usage.map(|u| to_i64(u.total_input_tokens())),
+            output_tokens: usage.map(|u| to_i64(u.output_tokens)),
+            error,
+        };
+        self.repo
+            .finish_message(&self.user(), &self.conversation.id, id, update)
+            .await
+    }
+
+    /// Marks a failed assistant message, keeping what was streamed.
+    async fn fail(&self, id: &MessageId, partial: Aggregator, error: AppError) -> StepFailure {
+        let chat = partial.finish();
+        let message = Some(error.public_message());
+        let stored = self
+            .finish(id, &chat, false, MessageStatus::Error, None, message)
+            .await;
+        if let Err(err) = stored {
+            tracing::warn!(error = %err, "could not store the failed chat message");
+        }
+        StepFailure::at(id, error)
+    }
+
+    /// One model call and what follows from its answer.
+    async fn step(
+        &mut self,
+        last_step: bool,
+        guard: &mut LoopGuard,
+    ) -> Result<(MessageId, Next), StepFailure> {
+        let model = self
+            .model
+            .clone()
+            .ok_or_else(|| StepFailure::before(AppError::internal("turn without a model")))?;
+        let (user, conversation) = (self.user(), self.conversation.id.clone());
+        let history = self.history().await.map_err(StepFailure::before)?;
+        let request = self.request(&model, history, last_step);
+        let estimate = estimate_input_tokens(&request);
+        let reply = self
+            .repo
+            .append(
+                &user,
+                &conversation,
+                NewMessage::assistant(&model.name),
+                self.now(),
+            )
+            .await
+            .map_err(StepFailure::before)?;
+        let id = reply.id;
+        self.emit(ChatStreamEvent::MessageStart {
+            message_id: id.clone(),
+            conversation_id: conversation.clone(),
+            model: model.name.clone(),
+        })
+        .await;
+        let started = Instant::now();
+        let mut aggregator = Aggregator::started_at(&model.name, started);
+        let ctx = InferenceContext {
+            principal: self.caller.principal.clone(),
+            request_id: self.caller.request_id.clone(),
+            client_dialect: Dialect::OpenAi,
+            endpoint: UsageEndpoint::PortalChat,
+            client_ip: self.caller.client_ip,
+            mcp: McpMode::Off,
+        };
+        let mut stream = match self.state.inference.chat(ctx, request).await {
+            Ok(response) => response.stream,
+            Err(error) => return Err(self.fail(&id, aggregator, error).await),
+        };
+        while let Some(item) = stream.next().await {
+            let frame = match item {
+                Ok(frame) => frame,
+                Err(err) => return Err(self.fail(&id, aggregator, AppError::Upstream(err)).await),
+            };
+            for event in frame.events {
+                aggregator.push(&event);
+                match event {
+                    ChatEvent::TextDelta { text } => {
+                        self.emit(ChatStreamEvent::TextDelta { text }).await;
+                    }
+                    ChatEvent::ReasoningDelta { text } => {
+                        self.emit(ChatStreamEvent::ReasoningDelta { text }).await;
+                    }
+                    _ => {}
+                }
+            }
+            if !self.connected {
+                let cancelled = AppError::Upstream(ProviderError::Cancelled);
+                return Err(self.fail(&id, aggregator, cancelled).await);
+            }
+        }
+        let chat = aggregator.finish();
+        let (usage, estimated) = reported_usage(&chat, estimate);
+        let cost = cost_nusd(&model.pricing, &usage);
+        let report = UsageReport::new(&usage, cost, chat.ttft_ms, chat.duration_ms, estimated);
+        self.emit(ChatStreamEvent::Usage(report)).await;
+
+        let store = |keep, status| self.finish(&id, &chat, keep, status, Some(&usage), None);
+        if self.tools.is_empty() || !toolloop::runnable_tool_calls(&chat) {
+            store(false, MessageStatus::Complete)
+                .await
+                .map_err(|e| StepFailure::at(&id, e))?;
+            return Ok((id, Next::Stop(DoneStatus::Complete)));
+        }
+        let stopped = if last_step {
+            Some(LIMIT_REACHED)
+        } else if guard.record(&chat.tool_calls) {
+            Some(REPEATED)
+        } else {
+            None
+        };
+        let needs_approval = chat.tool_calls.iter().any(|call| {
+            self.tools
+                .get(&call.name)
+                .is_some_and(|tool| !tool.auto_run)
+        });
+        let status = if stopped.is_none() && needs_approval {
+            MessageStatus::PendingApproval
+        } else {
+            MessageStatus::Complete
+        };
+        store(true, status)
+            .await
+            .map_err(|e| StepFailure::at(&id, e))?;
+        if let Some(reason) = stopped {
+            let results = chat
+                .tool_calls
+                .iter()
+                .map(|call| ToolResult::error(call, reason))
+                .collect();
+            self.record_results(results)
+                .await
+                .map_err(|e| StepFailure::at(&id, e))?;
+            return Ok((id, Next::Stop(DoneStatus::Complete)));
+        }
+        if needs_approval {
+            self.emit(ChatStreamEvent::ToolApprovalRequired {
+                message_id: id.clone(),
+                tool_calls: chat.tool_calls.iter().map(PendingToolCall::from).collect(),
+            })
+            .await;
+            return Ok((id, Next::Stop(DoneStatus::PendingApproval)));
+        }
+        for call in &chat.tool_calls {
+            self.emit(ChatStreamEvent::ToolCall {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+                auto_run: true,
+            })
+            .await;
+        }
+        let results = toolloop::execute_tool_calls(
+            self.state.tools.as_ref(),
+            &self.caller.principal,
+            &self.caller.request_id,
+            &chat.tool_calls,
+            &self.tools,
+        )
+        .await;
+        self.record_results(results)
+            .await
+            .map_err(|e| StepFailure::at(&id, e))?;
+        Ok((id, Next::Continue))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::PriceTier;
+
+    #[test]
+    fn titles_are_short_single_lines() {
+        assert_eq!(title_from("  Hello\n\nworld  "), "Hello world");
+        let long = "word ".repeat(40);
+        let title = title_from(&long);
+        assert!(title.chars().count() <= TITLE_MAX_CHARS);
+        assert!(title.ends_with("word…"));
+        let unbroken = "x".repeat(200);
+        assert_eq!(title_from(&unbroken).chars().count(), TITLE_MAX_CHARS);
+        let wide = "é".repeat(100);
+        assert_eq!(title_from(&wide).chars().count(), TITLE_MAX_CHARS);
+    }
+
+    #[test]
+    fn cost_uses_the_tier_and_rounds_up() {
+        let pricing = ModelPricing {
+            tiers: vec![
+                PriceTier {
+                    min_input_tokens: 0,
+                    input_micro_usd_per_mtok: 3_000_000,
+                    output_micro_usd_per_mtok: 15_000_000,
+                    cache_read_micro_usd_per_mtok: 300_000,
+                    cache_write_micro_usd_per_mtok: 3_750_000,
+                },
+                PriceTier {
+                    min_input_tokens: 200_000,
+                    input_micro_usd_per_mtok: 6_000_000,
+                    ..PriceTier::default()
+                },
+            ],
+        };
+        let usage = Usage {
+            input_tokens: 1000,
+            output_tokens: 100,
+            cache_read_input_tokens: 1,
+            ..Usage::default()
+        };
+        assert_eq!(cost_nusd(&pricing, &usage), 3_000_000 + 1_500_000 + 300);
+        let long = Usage {
+            input_tokens: 200_000,
+            ..Usage::default()
+        };
+        assert_eq!(cost_nusd(&pricing, &long), 1_200_000_000);
+        assert_eq!(cost_nusd(&ModelPricing::free(), &usage), 0);
+    }
+}
