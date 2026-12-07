@@ -443,3 +443,242 @@ fn encode_reasoning(request: &ChatRequest, body: &mut Map<String, Value>) {
         body.insert("output_config".into(), Value::Object(output));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialect::anthropic::{DEFAULT_API_VERSION, decode_request};
+    use crate::llm::{ReasoningConfig, ToolCall, ToolDefinition};
+
+    const FULL_REQUEST: &str = include_str!("../../../tests/fixtures/anthropic/request_full.json");
+
+    fn options<'a>(api_version: &'a str, extra: &'a [String]) -> EncodeOptions<'a> {
+        EncodeOptions {
+            upstream_model: "claude-upstream",
+            api_version,
+            extra_params: extra,
+        }
+    }
+
+    fn fixture() -> Value {
+        serde_json::from_str(FULL_REQUEST).expect("fixture")
+    }
+
+    #[test]
+    fn roundtrip_preserves_conversation_shape() {
+        let request = decode_request(fixture()).expect("decode");
+        let body = encode_request(&request, &options(DEFAULT_API_VERSION, &[])).expect("encode");
+        let original = fixture();
+        assert_eq!(body["system"], original["system"]);
+        assert_eq!(body["messages"][0], original["messages"][0]);
+        assert_eq!(body["messages"][1], original["messages"][1]);
+        let user = body["messages"][2]["content"].as_array().expect("content");
+        assert_eq!(user.len(), 3);
+        assert_eq!(user[0]["tool_use_id"], "toolu_1");
+        assert_eq!(
+            user[0]["content"],
+            json!([{"type": "text", "text": "18 C and sunny"}])
+        );
+        assert_eq!(user[1]["is_error"], true);
+        assert_eq!(user[2], json!({"type": "text", "text": "Summarize both."}));
+        assert_eq!(body["thinking"], original["thinking"]);
+        assert_eq!(body["output_config"], original["output_config"]);
+        assert_eq!(body["tool_choice"], original["tool_choice"]);
+        assert_eq!(body["tools"], json!([original["tools"][0]]));
+        assert_eq!(body["metadata"], original["metadata"]);
+        assert_eq!(body["model"], "claude-upstream");
+        assert_eq!(body["stream"], true);
+        assert!(body.get("service_tier").is_none());
+    }
+
+    #[test]
+    fn hoists_system_and_developer_and_merges_tool_results() {
+        let mut assistant = Message::new(
+            Role::Assistant,
+            vec![
+                ContentPart::text("calling"),
+                ContentPart::Thinking {
+                    text: "unsigned".into(),
+                    signature: None,
+                },
+                ContentPart::Thinking {
+                    text: "signed".into(),
+                    signature: Some("s".into()),
+                },
+            ],
+        );
+        assistant.tool_calls = vec![ToolCall {
+            id: "call_1".into(),
+            name: "lookup".into(),
+            arguments: String::new(),
+        }];
+        let request = ChatRequest {
+            messages: vec![
+                Message::text(Role::System, "sys"),
+                Message::text(Role::User, "hi"),
+                Message::text(Role::Developer, "dev"),
+                assistant,
+                Message::tool_result("call_1", "one", false),
+                Message::tool_result("call_2", "two", true),
+                Message::text(Role::User, "next"),
+            ],
+            ..ChatRequest::default()
+        };
+        let body = encode_request(&request, &options(DEFAULT_API_VERSION, &[])).expect("encode");
+        assert_eq!(
+            body["system"],
+            json!([{"type": "text", "text": "sys"}, {"type": "text", "text": "dev"}])
+        );
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 3);
+        let assistant = &messages[1]["content"];
+        assert_eq!(assistant[0]["type"], "thinking");
+        assert_eq!(assistant[0]["thinking"], "signed");
+        assert_eq!(assistant[1]["type"], "text");
+        assert_eq!(
+            assistant[2],
+            json!({"type": "tool_use", "id": "call_1", "name": "lookup", "input": {}})
+        );
+        let user = &messages[2]["content"];
+        assert_eq!(user[0]["tool_use_id"], "call_1");
+        assert_eq!(user[1]["tool_use_id"], "call_2");
+        assert_eq!(user[2]["text"], "next");
+        assert_eq!(body["max_tokens"], DEFAULT_MAX_TOKENS);
+    }
+
+    #[test]
+    fn invalid_tool_arguments_are_bad_requests() {
+        let mut assistant = Message::text(Role::Assistant, "x");
+        assistant.tool_calls = vec![ToolCall {
+            id: "c".into(),
+            name: "n".into(),
+            arguments: "{not json".into(),
+        }];
+        let request = ChatRequest {
+            messages: vec![assistant],
+            ..ChatRequest::default()
+        };
+        let err = encode_request(&request, &options(DEFAULT_API_VERSION, &[]))
+            .expect_err("invalid arguments");
+        assert!(matches!(err, ProviderError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn new_api_version_strips_sampling_and_maps_choices() {
+        let request = ChatRequest {
+            messages: vec![Message::text(Role::User, "hi")],
+            temperature: Some(0.2),
+            top_p: Some(0.9),
+            top_k: Some(5),
+            tools: vec![ToolDefinition {
+                name: "t".into(),
+                description: None,
+                parameters: Value::Null,
+                strict: Some(true),
+            }],
+            tool_choice: Some(ToolChoice::Required),
+            reasoning: Some(ReasoningConfig {
+                mode: ReasoningMode::Enabled,
+                budget_tokens: Some(8000),
+                effort: Some("minimal".into()),
+            }),
+            ..ChatRequest::default()
+        };
+        let old = encode_request(&request, &options(DEFAULT_API_VERSION, &[])).expect("encode");
+        assert_eq!(old["temperature"], 0.2);
+        assert_eq!(old["top_k"], 5);
+        let new = encode_request(&request, &options("2026-10-21", &[])).expect("encode");
+        for field in SAMPLING_FIELDS {
+            assert!(new.get(field).is_none(), "{field} kept");
+        }
+        assert_eq!(new["tool_choice"], json!({"type": "any"}));
+        assert_eq!(new["tools"][0]["input_schema"]["type"], "object");
+        assert_eq!(
+            new["thinking"],
+            json!({"type": "enabled", "budget_tokens": 8000})
+        );
+        assert_eq!(new["output_config"], json!({"effort": "low"}));
+        assert_eq!(new["max_tokens"], 8000 + DEFAULT_MAX_TOKENS);
+    }
+
+    #[test]
+    fn passthrough_allowlists_fields_and_forces_model_and_stream() {
+        let mut body = fixture();
+        body["unknown_field"] = json!(1);
+        body["temperature"] = json!(0.5);
+        body["stream"] = json!(false);
+        body[CLIENT_BETAS_KEY] = json!(["b"]);
+        body.as_object_mut().expect("object").remove("max_tokens");
+        let allowed = vec!["web_search_20250305".to_owned(), "service_tier".to_owned()];
+        let out = encode_passthrough(&body, &options(DEFAULT_API_VERSION, &allowed))
+            .expect("passthrough");
+        assert_eq!(out["model"], "claude-upstream");
+        assert_eq!(out["stream"], true);
+        assert_eq!(out["service_tier"], "auto");
+        assert_eq!(out["temperature"], 0.5);
+        assert_eq!(out["max_tokens"], DEFAULT_MAX_TOKENS);
+        assert_eq!(out["messages"], body["messages"]);
+        assert!(out.get("unknown_field").is_none());
+        assert!(out.get(CLIENT_BETAS_KEY).is_none());
+
+        let stripped = encode_passthrough(&body, &options("2026-10-21", &allowed)).expect("ok");
+        assert!(stripped.get("temperature").is_none());
+        let no_extras = encode_passthrough(
+            &json!({"messages": [], "service_tier": "auto"}),
+            &options(DEFAULT_API_VERSION, &[]),
+        )
+        .expect("ok");
+        assert!(no_extras.get("service_tier").is_none());
+    }
+
+    #[test]
+    fn passthrough_rejects_server_tools_unless_allowed() {
+        let err = encode_passthrough(&fixture(), &options(DEFAULT_API_VERSION, &[]))
+            .expect_err("server tool");
+        assert!(err.to_string().contains("web_search_20250305"));
+        let computer =
+            json!({"messages": [], "tools": [{"type": "computer_20251124", "name": "computer"}]});
+        assert!(encode_passthrough(&computer, &options(DEFAULT_API_VERSION, &[])).is_err());
+    }
+
+    #[test]
+    fn count_tokens_body_keeps_accepted_fields() {
+        let request = decode_request(fixture()).expect("decode");
+        let body = encode_request(&request, &options(DEFAULT_API_VERSION, &[])).expect("encode");
+        let counted = count_tokens_body(body);
+        let mut keys: Vec<&String> = counted.as_object().expect("object").keys().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "messages",
+                "model",
+                "system",
+                "thinking",
+                "tool_choice",
+                "tools"
+            ]
+        );
+    }
+
+    #[test]
+    fn data_urls_become_base64_images() {
+        let request = ChatRequest {
+            messages: vec![Message::new(
+                Role::User,
+                vec![ContentPart::Image {
+                    source: ImageSource::Url {
+                        url: "data:image/jpeg;base64,AAAA".into(),
+                    },
+                    detail: None,
+                }],
+            )],
+            ..ChatRequest::default()
+        };
+        let body = encode_request(&request, &options(DEFAULT_API_VERSION, &[])).expect("encode");
+        assert_eq!(
+            body["messages"][0]["content"][0]["source"],
+            json!({"type": "base64", "media_type": "image/jpeg", "data": "AAAA"})
+        );
+    }
+}
