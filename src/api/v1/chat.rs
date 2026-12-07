@@ -495,3 +495,279 @@ pub fn mcp_mode(headers: &HeaderMap, principal: &Principal) -> Result<McpMode, A
     Ok(McpMode::Auto)
 }
 
+pub(crate) fn finish_reason(reason: &FinishReason) -> String {
+    match reason {
+        FinishReason::Stop | FinishReason::StopSequence | FinishReason::PauseTurn => "stop",
+        FinishReason::Length => "length",
+        FinishReason::ToolCalls => "tool_calls",
+        FinishReason::ContentFilter | FinishReason::Refusal => "content_filter",
+        FinishReason::Other(other) => other,
+    }
+    .to_owned()
+}
+
+/// OpenAI usage: `prompt_tokens` counts uncached, cache read and cache write.
+pub(crate) fn usage_json(usage: &Usage) -> Value {
+    let prompt = usage.total_input_tokens();
+    json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": usage.output_tokens,
+        "total_tokens": prompt.saturating_add(usage.output_tokens),
+        "prompt_tokens_details": {"cached_tokens": usage.cache_read_input_tokens},
+        "completion_tokens_details": {"reasoning_tokens": usage.reasoning_tokens},
+    })
+}
+
+/// A `text/event-stream` response over encoded frames.
+pub(crate) fn sse_response<S>(frames: S) -> Response
+where
+    S: Stream<Item = Bytes> + Send + 'static,
+{
+    let mut response =
+        Body::from_stream(frames.map(Ok::<_, std::convert::Infallible>)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    response
+}
+
+/// A raw upstream frame to forward; `None` for the upstream `[DONE]`, which
+/// is always re-sent once at the end.
+pub(crate) fn raw_openai_frame(raw: &RawFrame) -> Option<Bytes> {
+    let data = String::from_utf8_lossy(&raw.data);
+    if data.trim() == "[DONE]" {
+        return None;
+    }
+    Some(encode_event(&SseEvent {
+        event: raw.event.clone(),
+        data: data.into_owned(),
+        ..SseEvent::default()
+    }))
+}
+
+pub(crate) fn error_frame(err: crate::llm::ProviderError) -> Bytes {
+    encode_json(None, &openai_error_body(&AppError::Upstream(err)))
+}
+
+/// Encodes chat events as `chat.completion.chunk` frames.
+struct ChunkEncoder {
+    id: String,
+    created: i64,
+    model: String,
+    include_usage: bool,
+    usage: Usage,
+    role_sent: bool,
+}
+
+impl ChunkEncoder {
+    fn chunk(&self, delta: Value, finish: Option<String>) -> Bytes {
+        encode_json(
+            None,
+            &json!({
+                "id": self.id,
+                "object": "chat.completion.chunk",
+                "created": self.created,
+                "model": self.model,
+                "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish}],
+            }),
+        )
+    }
+
+    fn delta(&mut self, mut delta: Value, out: &mut Vec<Bytes>) {
+        if !self.role_sent {
+            self.role_sent = true;
+            delta["role"] = json!("assistant");
+        }
+        out.push(self.chunk(delta, None));
+    }
+
+    fn encode(&mut self, event: ChatEvent, out: &mut Vec<Bytes>) {
+        match event {
+            ChatEvent::Start { id, created, .. } => {
+                if !self.role_sent {
+                    if !id.is_empty() {
+                        self.id = id;
+                    }
+                    if let Some(created) = created {
+                        self.created = created;
+                    }
+                    self.delta(json!({"content": ""}), out);
+                }
+            }
+            ChatEvent::TextDelta { text } => self.delta(json!({"content": text}), out),
+            ChatEvent::ReasoningDelta { text } => {
+                self.delta(json!({"reasoning_content": text}), out);
+            }
+            ChatEvent::ToolCallStart { index, id, name } => self.delta(
+                json!({"tool_calls": [{
+                    "index": index,
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": ""},
+                }]}),
+                out,
+            ),
+            ChatEvent::ToolCallDelta { index, arguments } => self.delta(
+                json!({"tool_calls": [{"index": index, "function": {"arguments": arguments}}]}),
+                out,
+            ),
+            ChatEvent::Usage(usage) => self.usage.merge_cumulative(&usage),
+            ChatEvent::Finish { reason } => {
+                out.push(self.chunk(json!({}), Some(finish_reason(&reason))));
+            }
+            ChatEvent::ReasoningSignature { .. } | ChatEvent::RedactedReasoning { .. } => {}
+        }
+    }
+
+    fn finish(&self, out: &mut Vec<Bytes>) {
+        if self.include_usage {
+            out.push(encode_json(
+                None,
+                &json!({
+                    "id": self.id,
+                    "object": "chat.completion.chunk",
+                    "created": self.created,
+                    "model": self.model,
+                    "choices": [],
+                    "usage": usage_json(&self.usage),
+                }),
+            ));
+        }
+        out.push(done_frame());
+    }
+}
+
+fn stream_chat(response: InferenceStream, include_usage: bool, id: String, now: i64) -> Response {
+    let InferenceStream {
+        mut stream,
+        model,
+        passthrough,
+        ..
+    } = response;
+    let mut encoder = ChunkEncoder {
+        id,
+        created: now,
+        model,
+        include_usage,
+        usage: Usage::default(),
+        role_sent: false,
+    };
+    let frames = async_stream::stream! {
+        let mut forwarded_raw = false;
+        while let Some(item) = stream.next().await {
+            let frame = match item {
+                Ok(frame) => frame,
+                Err(err) => {
+                    yield error_frame(err);
+                    return;
+                }
+            };
+            if passthrough
+                && let Some(raw) = frame.raw.as_ref().filter(|raw| raw.dialect == Dialect::OpenAi)
+            {
+                forwarded_raw = true;
+                if let Some(bytes) = raw_openai_frame(raw) {
+                    yield bytes;
+                }
+                continue;
+            }
+            let mut out = Vec::new();
+            for event in frame.events {
+                encoder.encode(event, &mut out);
+            }
+            for bytes in out {
+                yield bytes;
+            }
+        }
+        if forwarded_raw {
+            yield done_frame();
+        } else {
+            let mut out = Vec::new();
+            encoder.finish(&mut out);
+            for bytes in out {
+                yield bytes;
+            }
+        }
+    };
+    sse_response(frames)
+}
+
+async fn complete_chat(response: InferenceStream, id: String, now: i64) -> Result<Value, AppError> {
+    let chat = aggregate_chat_stream(response.stream, &response.model).await?;
+    let content = if chat.text.is_empty() && !chat.tool_calls.is_empty() {
+        Value::Null
+    } else {
+        json!(chat.text)
+    };
+    let mut message = json!({"role": "assistant", "content": content, "refusal": null});
+    if !chat.reasoning.is_empty() {
+        message["reasoning_content"] = json!(chat.reasoning);
+    }
+    if !chat.tool_calls.is_empty() {
+        message["tool_calls"] = chat
+            .tool_calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments},
+                })
+            })
+            .collect();
+    }
+    Ok(json!({
+        "id": if chat.id.is_empty() { id } else { chat.id.clone() },
+        "object": "chat.completion",
+        "created": chat.created.unwrap_or(now),
+        "model": chat.model,
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "logprobs": null,
+            "finish_reason": finish_reason(&chat.finish_reason),
+        }],
+        "usage": usage_json(&chat.usage),
+    }))
+}
+
+async fn chat_completions(
+    State(state): State<AppState>,
+    RequireInferenceScope(principal): RequireInferenceScope,
+    context: RequestContext,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let mcp = mcp_mode(&headers, &principal).map_err(ApiError::openai)?;
+    let request = read_object(body)
+        .and_then(|object| decode_chat_request(&object))
+        .map_err(ApiError::openai)?;
+    let (stream, include_usage) = (request.stream, request.include_usage);
+    let ctx = InferenceContext {
+        principal,
+        request_id: context.request_id.clone(),
+        client_dialect: Dialect::OpenAi,
+        endpoint: UsageEndpoint::Chat,
+        client_ip: context.client_ip,
+        mcp,
+    };
+    let response = state
+        .inference
+        .chat(ctx, request)
+        .await
+        .map_err(ApiError::openai)?;
+    let id = format!("chatcmpl-{}", context.request_id);
+    let now = state.clock.now_unix();
+    if stream {
+        return Ok(stream_chat(response, include_usage, id, now));
+    }
+    let body = complete_chat(response, id, now)
+        .await
+        .map_err(ApiError::openai)?;
+    Ok(Json(body).into_response())
+}
+
