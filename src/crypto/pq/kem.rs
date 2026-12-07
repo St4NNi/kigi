@@ -13,7 +13,7 @@ use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha512;
 use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::config::PqKemLevel;
 use crate::crypto::seal::{NONCE_LEN, SealedBox, Sealer};
@@ -229,10 +229,9 @@ impl HybridKemKeypair {
     fn from_parts(level: PqKemLevel, private: &[u8; PRIVATE_LEN]) -> Self {
         let mut seed = Zeroizing::new([0u8; MLKEM_SEED_LEN]);
         seed.copy_from_slice(&private[..MLKEM_SEED_LEN]);
-        let mut x25519_bytes = [0u8; 32];
+        let mut x25519_bytes = Zeroizing::new([0u8; 32]);
         x25519_bytes.copy_from_slice(&private[MLKEM_SEED_LEN..]);
-        let x25519 = StaticSecret::from(x25519_bytes);
-        x25519_bytes.zeroize();
+        let x25519 = StaticSecret::from(*x25519_bytes);
         let public = HybridPublicKey {
             level,
             mlkem: mlkem_public(level, &seed),

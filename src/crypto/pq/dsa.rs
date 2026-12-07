@@ -38,7 +38,8 @@ impl PqAuditSigner {
     }
 
     pub fn from_seed(seed: &[u8; 32]) -> Self {
-        let signing_key = SigningKey::<MlDsa65>::from_seed(&ml_dsa::Seed::from(*seed));
+        let xi = Zeroizing::new(ml_dsa::Seed::from(*seed));
+        let signing_key = SigningKey::<MlDsa65>::from_seed(&xi);
         let verifying_key = signing_key.expanded_key().verifying_key().encode().to_vec();
         let key_id = key_id_for(&verifying_key);
         Self {

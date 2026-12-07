@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
+use zeroize::Zeroizing;
 
 use super::Db;
 use super::settings::{get_json_in, keys, set_json_in};
@@ -230,9 +231,10 @@ impl DbAuditSink {
                 Some(stored) => {
                     let sealed = SealedBox::from_bytes(&stored.sealed_seed)?;
                     let seed = sealer.open(&sealed, &seed_aad(&stored.key_id))?;
-                    let seed: [u8; 32] = seed.as_slice().try_into().map_err(|_| {
-                        AppError::Crypto(CryptoError::InvalidKey("audit seed length".into()))
-                    })?;
+                    let seed: Zeroizing<[u8; 32]> =
+                        Zeroizing::new(seed.as_slice().try_into().map_err(|_| {
+                            AppError::Crypto(CryptoError::InvalidKey("audit seed length".into()))
+                        })?);
                     let signer = PqAuditSigner::from_seed(&seed);
                     if signer.key_id() != stored.key_id {
                         return Err(AppError::Crypto(CryptoError::InvalidKey(
