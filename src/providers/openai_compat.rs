@@ -849,4 +849,252 @@ pub(crate) mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn azure_uses_deployment_urls_and_api_key_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/openai/deployments/gpt-4o-prod/chat/completions"))
+            .and(query_param("api-version", "2025-04-01-preview"))
+            .and(header("api-key", KEY))
+            .respond_with(sse(CHAT_SSE))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openai/models"))
+            .and(header("api-key", KEY))
+            .respond_with(json_body(r#"{"data":[]}"#))
+            .mount(&server)
+            .await;
+        let mut azure = backend(&server, ProviderKind::OpenaiCompat, "azure", "/openai/v1");
+        azure.api_version = Some("2025-04-01-preview".into());
+        let llm = provider(azure);
+        let stream = llm.chat(chat_call(hello(), "gpt-4o-prod", false)).await;
+        assert_eq!(
+            text(&events(&collect(stream.expect("stream")).await)),
+            "Hello there!"
+        );
+        for bad in ["../../admin", "..", "a b", "x?api-version=1"] {
+            let err = llm.chat(chat_call(hello(), bad, false)).await.err();
+            assert!(
+                matches!(err, Some(ProviderError::InvalidRequest(_))),
+                "{bad}"
+            );
+        }
+        llm.health().await.expect("health");
+        let requests = server.received_requests().await.expect("recording");
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.headers.get("authorization").is_none())
+        );
+        assert!(llm.list_models().await.expect("models").is_empty());
+    }
+
+    #[tokio::test]
+    async fn llamacpp_health_props_and_slots() {
+        let server = MockServer::start().await;
+        let loading = json!({"error": {"code": 503, "message": "Loading model"}});
+        Mock::given(path("/health"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(loading))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/health"))
+            .respond_with(json_body(r#"{"status":"ok"}"#))
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/models"))
+            .respond_with(json_body(MODELS))
+            .mount(&server)
+            .await;
+        Mock::given(path("/props"))
+            .respond_with(json_body(PROPS))
+            .mount(&server)
+            .await;
+        Mock::given(path("/slots"))
+            .respond_with(ResponseTemplate::new(501))
+            .mount(&server)
+            .await;
+        let llm = provider(backend(
+            &server,
+            ProviderKind::OpenaiCompat,
+            "llamacpp",
+            "/v1",
+        ));
+        let err = llm.health().await.expect_err("loading");
+        assert!(matches!(err, ProviderError::Overloaded(_)), "{err:?}");
+        llm.health().await.expect("healthy");
+        let loaded = llm.loaded_models().await.expect("loaded");
+        let expected = LoadedModelInfo {
+            id: "qwen3-8b-q4_k_m.gguf".into(),
+            size_vram_bytes: None,
+            context_length: Some(16384),
+            expires_at: None,
+        };
+        assert_eq!(loaded, vec![expected]);
+
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/models"))
+            .respond_with(json_body(MODELS))
+            .mount(&server)
+            .await;
+        Mock::given(path("/slots"))
+            .respond_with(json_body(SLOTS))
+            .mount(&server)
+            .await;
+        let llm = provider(backend(
+            &server,
+            ProviderKind::OpenaiCompat,
+            "llamacpp",
+            "/v1",
+        ));
+        let loaded = llm.loaded_models().await.expect("loaded");
+        assert_eq!(loaded[0].context_length, Some(8192));
+    }
+
+    #[tokio::test]
+    async fn health_falls_back_to_the_model_list() {
+        let server = MockServer::start().await;
+        Mock::given(path("/health"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/models"))
+            .respond_with(json_body(MODELS))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let llm = provider(backend(&server, ProviderKind::OpenaiCompat, "vllm", "/v1"));
+        llm.health().await.expect("healthy");
+    }
+
+    #[tokio::test]
+    async fn completions_embeddings_and_models() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/completions"))
+            .respond_with(sse(COMPLETION_SSE))
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/embeddings"))
+            .respond_with(json_body(EMBEDDINGS))
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/models"))
+            .respond_with(json_body(MODELS))
+            .mount(&server)
+            .await;
+        let llm = provider(backend(
+            &server,
+            ProviderKind::OpenaiCompat,
+            "lmstudio",
+            "/v1",
+        ));
+        let call = CompleteCall {
+            request_id: RequestId::from("req-2"),
+            request: CompleteRequest {
+                prompt: "Once".into(),
+                ..CompleteRequest::default()
+            },
+            upstream_model: "llama-3.2-3b".into(),
+            passthrough: false,
+            limits: CallLimits::default(),
+        };
+        let events = events(&collect(llm.complete(call).await.expect("stream")).await);
+        assert_eq!(text(&events), "Once upon a time");
+        let finish = ChatEvent::Finish {
+            reason: FinishReason::Length,
+        };
+        assert_eq!(events.last(), Some(&finish));
+        assert_eq!(last_body(&server).await["prompt"], "Once");
+
+        let call = EmbedCall {
+            request_id: RequestId::from("req-3"),
+            request: EmbedRequest {
+                input: vec![EmbedInput::Text("a".into()), EmbedInput::Text("b".into())],
+                ..EmbedRequest::default()
+            },
+            upstream_model: "nomic-embed-text-v1.5".into(),
+            limits: CallLimits::default(),
+        };
+        let response = llm.embed(call).await.expect("embed");
+        assert_eq!(response.data.len(), 2);
+        assert_eq!(response.data[1].vector, vec![0.4, 0.5, -0.6]);
+        assert_eq!(response.usage.input_tokens, 6);
+
+        let models = llm.list_models().await.expect("models");
+        assert_eq!(models[0].context_window, Some(40960));
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_are_rejected() {
+        let server = MockServer::start().await;
+        let long = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
+            "x".repeat(512)
+        );
+        Mock::given(method("POST"))
+            .respond_with(sse(&long))
+            .mount(&server)
+            .await;
+        let llm = provider(backend(&server, ProviderKind::OpenaiCompat, "vllm", "/v1"));
+        let mut call = chat_call(hello(), "qwen3-8b", false);
+        call.limits.max_frame_bytes = 128;
+        let frames = collect(llm.chat(call).await.expect("stream")).await;
+        assert!(matches!(
+            frames.last(),
+            Some(Err(ProviderError::TooLarge(_)))
+        ));
+    }
+
+    fn context(limits: CallLimits, deadline: Instant) -> StreamContext {
+        StreamContext {
+            limits,
+            deadline,
+            decoder: StreamDecoder::new(&[], "id", "m"),
+            passthrough: false,
+            completion: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_streams_hit_idle_and_total_timeouts() {
+        let chunk =
+            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n");
+        let short = Duration::from_millis(20);
+        let long = Instant::now() + Duration::from_secs(600);
+        for (limits, deadline, expected) in [
+            (
+                CallLimits {
+                    idle_timeout: short,
+                    ..CallLimits::default()
+                },
+                long,
+                "idle",
+            ),
+            (CallLimits::default(), Instant::now() + short, "total"),
+        ] {
+            let body =
+                stream::iter([Ok::<_, std::io::Error>(chunk.clone())]).chain(stream::pending());
+            let frames = collect(event_stream(body, context(limits, deadline))).await;
+            assert!(frames[0].is_ok());
+            let last = frames.last().expect("frames");
+            assert!(
+                matches!(last, Err(ProviderError::Timeout(m)) if m.contains(expected)),
+                "{last:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_streams_are_errors() {
+        let chunk =
+            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n");
+        let body = stream::iter([Ok::<_, std::io::Error>(chunk)]);
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let frames = collect(event_stream(body, context(CallLimits::default(), deadline))).await;
+        assert!(matches!(frames.last(), Some(Err(ProviderError::Decode(_)))));
+    }
 }
