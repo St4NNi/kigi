@@ -52,7 +52,7 @@ fn hard_limited(principal: &Principal) -> bool {
 
 /// Prompt tokens to reserve for a chat request: a strict upper bound when a
 /// hard limit may apply, otherwise the estimate.
-fn reserved_input_tokens(principal: &Principal, request: &ChatRequest) -> u64 {
+pub(super) fn reserved_input_tokens(principal: &Principal, request: &ChatRequest) -> u64 {
     if hard_limited(principal) {
         estimate::upper_bound_input_tokens(request)
     } else {

@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::aggregate::{AggregatedChat, Aggregator};
 use super::service::{
-    Meter, estimate_input_tokens, provider_error, settle_open_failure, settle_status,
+    Meter, provider_error, reserved_input_tokens, settle_open_failure, settle_status,
 };
 use crate::auth::principal::Principal;
 use crate::clock::Clock;
@@ -405,7 +405,7 @@ pub async fn run_auto_tool_loop(
             if iteration >= max_iterations {
                 request.tool_choice = Some(ToolChoice::None);
             }
-            let estimate = estimate_input_tokens(&request);
+            let estimate = reserved_input_tokens(&ctx.principal, &request);
             let reserved = services
                 .quota
                 .reserve(ReservationRequest {
@@ -540,7 +540,13 @@ mod tests {
         assert_eq!(history[2].role, Role::Tool);
         assert_eq!(history[2].text_content(), "result of srv__search");
 
-        assert_eq!(harness.quota.reservations().len(), 2);
+        // An API key may carry a budget: every iteration reserves the strict bound.
+        let reservations = harness.quota.reservations();
+        assert_eq!(reservations.len(), 2);
+        for (reservation, (request, _)) in reservations.iter().zip(&requests) {
+            let bound = crate::quota::estimate::upper_bound_input_tokens(request);
+            assert_eq!(reservation.estimated_input_tokens, bound);
+        }
         let settled = harness.quota.settled();
         assert_eq!(settled.len(), 2);
         assert!(settled.iter().all(|o| o.status == UsageStatus::Completed));
