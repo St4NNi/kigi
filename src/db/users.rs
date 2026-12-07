@@ -295,6 +295,7 @@ fn last_admin_error() -> AppError {
 
 /// Applies an admin patch atomically. Refuses to remove the last active
 /// admin and revokes every session when role, status or password change.
+/// A new password also clears the lockout.
 pub async fn update(
     db: &Db,
     id: &UserId,
@@ -327,7 +328,10 @@ pub async fn update(
     };
     let sql = format!(
         "UPDATE users SET display_name = ?, email = ?, role = ?, status = ?, policy_id = ?, \
-         password_hash = ?, password_changed_at = ?, updated_at = ? WHERE id = ?{RETURNING_USER}"
+         password_hash = ?, password_changed_at = ?, \
+         failed_logins = CASE WHEN ? THEN 0 ELSE failed_logins END, \
+         locked_until = CASE WHEN ? THEN NULL ELSE locked_until END, \
+         updated_at = ? WHERE id = ?{RETURNING_USER}"
     );
     let user = sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(sql))
         .bind(display_name)
@@ -337,6 +341,8 @@ pub async fn update(
         .bind(policy_id.as_ref().map(PolicyId::as_str))
         .bind(password_hash)
         .bind(password_changed_at)
+        .bind(patch.password_hash.is_some())
+        .bind(patch.password_hash.is_some())
         .bind(now)
         .bind(id.as_str())
         .fetch_one(&mut *tx)
@@ -734,5 +740,19 @@ pub(crate) mod tests {
         let row = get(&db, &user.id).await.expect("get").expect("user");
         assert_eq!(row.password_changed_at, Some(9));
         assert_eq!(row.password_hash.as_deref(), Some("$argon2id$new"));
+
+        record_failed_login(&db, &user.id, 10, 1, 60)
+            .await
+            .expect("lock");
+        let reset = UserPatch {
+            password_hash: Some("$argon2id$reset".into()),
+            ..UserPatch::default()
+        };
+        let unlocked = update(&db, &user.id, &reset, 11).await.expect("reset");
+        assert_eq!(
+            (unlocked.user.failed_logins, unlocked.user.locked_until),
+            (0, None),
+            "a new password clears the lockout"
+        );
     }
 }
