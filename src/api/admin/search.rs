@@ -76,6 +76,9 @@ async fn put_search(
     if config.enabled && config.provider.needs_api_key() && !has_key {
         return Err(AppError::bad_request("this search provider needs an API key").into());
     }
+    // A new key gets a new ID; the stored one stays intact until the saved
+    // settings name the new one.
+    let mut created = None;
     let old_secret = match body.api_key.as_deref() {
         None => None,
         Some("") => config.api_key_secret_id.take(),
@@ -87,10 +90,18 @@ async fn put_search(
                     SecretString::from(value.to_owned()),
                 )
                 .await?;
+            created = Some(id.clone());
             config.api_key_secret_id.replace(id)
         }
     };
-    config.save(&settings).await?;
+    if let Err(err) = config.save(&settings).await {
+        if let Some(id) = &created
+            && let Err(cleanup) = state.secrets.delete(id).await
+        {
+            tracing::warn!(error = %cleanup, "could not delete an unused search API key");
+        }
+        return Err(err.into());
+    }
     if let Some(old) = &old_secret
         && let Err(err) = state.secrets.delete(old).await
     {
@@ -164,7 +175,7 @@ mod tests {
     use super::routes;
     use crate::api::admin::mcp::tests::{admin_app, send};
     use crate::mcp::hub::testing::harness;
-    use crate::mcp::search;
+    use crate::mcp::search::{self, SearchConfig};
 
     fn settings(base_url: &str, provider: &str, scope: &str) -> Value {
         json!({
@@ -239,6 +250,45 @@ mod tests {
         moved["api_key"] = json!("new-secret");
         let (status, reply) = send(&app, Method::PUT, "/api/admin/search", Some(moved)).await;
         assert_eq!(status, StatusCode::OK, "a new key may move: {reply}");
+    }
+
+    #[tokio::test]
+    async fn failed_updates_keep_the_stored_key() {
+        let h = harness().await;
+        let app = admin_app(&h, routes()).await;
+        let mut body = settings("http://127.0.0.1:9", "brave", "loopback");
+        body["api_key"] = json!("first-key");
+        let (status, _) = send(&app, Method::PUT, "/api/admin/search", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        let settings_repo = h.deps().settings();
+        let stored = SearchConfig::load(&settings_repo).await.expect("load");
+        let old = stored.api_key_secret_id.clone().expect("key");
+        let count = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM secrets")
+                .fetch_one(&h.state.db.read)
+                .await
+                .expect("count")
+        };
+        let before = count().await;
+        sqlx::query(
+            "CREATE TRIGGER refuse_search BEFORE UPDATE ON settings \
+             WHEN OLD.key = 'search.config' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&h.state.db.write)
+        .await
+        .expect("trigger");
+        for base_url in ["http://127.0.0.1:9", "http://127.0.0.1:10"] {
+            body["api_key"] = json!("second-key");
+            body["base_url"] = json!(base_url);
+            let (status, reply) =
+                send(&app, Method::PUT, "/api/admin/search", Some(body.clone())).await;
+            assert!(status.is_server_error(), "{status}: {reply}");
+            let current = SearchConfig::load(&settings_repo).await.expect("load");
+            assert_eq!(current, stored);
+            let value = h.state.secrets.get(&old).await.expect("old key");
+            assert_eq!(secrecy::ExposeSecret::expose_secret(&value), "first-key");
+            assert_eq!(count().await, before, "the new key was removed");
+        }
     }
 
     #[tokio::test]
