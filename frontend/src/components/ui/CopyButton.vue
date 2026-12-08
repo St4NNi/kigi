@@ -4,7 +4,7 @@ import { ref } from 'vue'
 
 import { useToastStore } from '../../stores/toast'
 
-const props = withDefaults(defineProps<{ text: string; label?: string }>(), { label: 'Copy' })
+const props = withDefaults(defineProps<{ text: string; label?: string; quiet?: boolean }>(), { label: 'Copy', quiet: false })
 const copied = ref(false)
 const toast = useToastStore()
 
@@ -20,7 +20,7 @@ async function copy(): Promise<void> {
 </script>
 
 <template>
-  <button type="button" class="btn btn-sm" :aria-label="label" @click="copy">
+  <button type="button" class="btn btn-sm" :class="quiet ? 'btn-ghost' : ''" :aria-label="label" @click="copy">
     <component :is="copied ? Check : Copy" :size="13" :class="copied ? 'text-accent' : ''" />
     {{ copied ? 'Copied' : label }}
   </button>

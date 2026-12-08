@@ -359,6 +359,17 @@
   color: transparent;
   animation: sweep 2s linear infinite;
 }
+/* Message actions appear on hover where a pointer can hover, and stay visible on touch screens. */
+@media (hover: hover) {
+  .turn-action {
+    opacity: 0;
+    transition: opacity 150ms;
+  }
+  .chat-turn:hover .turn-action,
+  .chat-turn:focus-within .turn-action {
+    opacity: 1;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .stream-caret,
   .wait-dots > span,
