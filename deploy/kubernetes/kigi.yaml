@@ -1,0 +1,238 @@
+# Kigi on Kubernetes behind an Ingress controller that terminates TLS.
+#
+# Before applying, create the master key Secret once and back the value up.
+# Without it, stored secrets cannot be decrypted:
+#
+#   kubectl create namespace kigi
+#   kubectl -n kigi create secret generic kigi-master-key \
+#     --from-literal=master-key="$(openssl rand -hex 32)"
+#
+# The Secret is not part of this file, so a later `kubectl apply` never
+# replaces the key. Then adjust the image, host names and trusted_proxies
+# below and run:
+#
+#   kubectl apply -f deploy/kubernetes/kigi.yaml
+#   kubectl -n kigi logs deploy/kigi    # prints the one-time setup token
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kigi
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kigi-config
+  namespace: kigi
+  labels:
+    app.kubernetes.io/name: kigi
+data:
+  kigi.toml: |
+    # The image sets server.listen, database.path and
+    # crypto.master_key_file through KIGI__* environment variables, which
+    # take precedence over this file.
+
+    [server]
+    # The URL users open. Used for OIDC redirects, the Secure cookie
+    # attribute and the Host check of the MCP gateway.
+    public_url = "https://kigi.example.com"
+    # TLS ends at the Ingress controller. Kigi serves plain HTTP inside the
+    # cluster network.
+    allow_insecure_http = true
+    # Peers allowed to set X-Forwarded-For and Forwarded. Narrow this to the
+    # pod network of your Ingress controller.
+    trusted_proxies = ["10.0.0.0/8"]
+
+    [logging]
+    format = "json"
+
+    [backends]
+    # Nothing else listens on the loopback interface of the pod.
+    discover_local = false
+
+    # A model server in the cluster or on the LAN. Service and node
+    # addresses are private, so the backend needs the "private" scope.
+    # [backends.static.ollama]
+    # kind = "ollama"
+    # base_url = "http://ollama.ollama.svc.cluster.local:11434"
+    # network_scope = "private"
+
+    # Single sign-on. The client secret comes from the kigi-oidc Secret.
+    # [oidc]
+    # enabled = true
+    # issuer_url = "https://login.example.com/realms/main"
+    # client_id = "kigi"
+    # client_secret_env = "KIGI_OIDC_CLIENT_SECRET"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kigi-data
+  namespace: kigi
+  labels:
+    app.kubernetes.io/name: kigi
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kigi
+  namespace: kigi
+  labels:
+    app.kubernetes.io/name: kigi
+spec:
+  # SQLite holds an exclusive lock on the database file. Run one replica and
+  # stop the old pod before the new one starts.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kigi
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kigi
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kigi
+          # Replace with the image you built and pushed.
+          image: registry.example.com/kigi:0.1.0
+          imagePullPolicy: IfNotPresent
+          args: ["serve", "--config", "/etc/kigi/kigi.toml"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            # A Secret volume mounts files through symlinks, which Kigi
+            # refuses for the key file. The environment variable avoids that.
+            - name: KIGI_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kigi-master-key
+                  key: master-key
+            - name: KIGI_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: kigi-oidc
+                  key: client-secret
+                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /etc/kigi
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: kigi-data
+        - name: config
+          configMap:
+            name: kigi-config
+        # Scratch space for temporary files, as the root filesystem is
+        # read-only.
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kigi
+  namespace: kigi
+  labels:
+    app.kubernetes.io/name: kigi
+spec:
+  selector:
+    app.kubernetes.io/name: kigi
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+---
+# Example for ingress-nginx. Other controllers need the same settings:
+# no response buffering and long read timeouts.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kigi
+  namespace: kigi
+  labels:
+    app.kubernetes.io/name: kigi
+  annotations:
+    # Pass server-sent events through as they arrive.
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    # Local models can take minutes to load before the first token.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    # Matches server.max_v1_body_bytes (32 MiB).
+    nginx.ingress.kubernetes.io/proxy-body-size: "32m"
+    # cert-manager.io/cluster-issuer: letsencrypt
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: ["kigi.example.com"]
+      secretName: kigi-tls
+  rules:
+    - host: kigi.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: kigi
+                port:
+                  name: http
