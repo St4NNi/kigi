@@ -1,0 +1,33 @@
+# Build output and installed dependencies
+target/
+**/target/
+frontend/node_modules/
+frontend/dist/
+
+# Local state and secrets
+**/*.db
+**/*.db-*
+**/*.db.lock
+**/*.audit-head
+**/*.audit-head.tmp
+**/kigi.master.key
+**/kigi.toml
+**/.env
+**/.env.*
+
+# Repository metadata, documentation and deployment files
+.git/
+.github/
+docs/
+deploy/
+assets/
+*.md
+
+# Editor and agent files
+.idea/
+.vscode/
+.claude/
+.codex/
+.agents/
+.opencode/
+.cursor/
