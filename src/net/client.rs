@@ -484,7 +484,12 @@ mod tests {
         let err = client.validate(&literal).expect_err("literal blocked");
         assert!(matches!(err, NetError::Blocked(_)), "{err}");
         // The raw client skips the static checks; the peer check still refuses.
-        let err = client.inner().get(literal).send().await.expect_err("blocked");
+        let err = client
+            .inner()
+            .get(literal)
+            .send()
+            .await
+            .expect_err("blocked");
         assert!(error_chain(&err).contains("blocked range"), "{err:?}");
 
         let resolver = GuardedResolver {

@@ -1,0 +1,454 @@
+//! Built-in public web page fetch (`web__fetch_url`).
+//!
+//! Every request goes through a guarded client in public scope with the
+//! admin-blocked ranges. Redirects are followed by hand, and every hop is
+//! checked again: scheme, domain lists, scope and blocked ranges.
+
+use std::time::Duration;
+
+use reqwest::{Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use url::{Host, Url};
+
+use crate::db::SettingsRepo;
+use crate::error::AppError;
+use crate::llm::ProviderError;
+use crate::net::guard::parse_blocked_cidrs;
+use crate::net::{GuardedHttpClient, HttpClientFactory, HttpClientOptions, NetError, NetworkScope};
+
+/// Slug of the built-in fetch server.
+pub const SERVER_SLUG: &str = "web";
+/// Config key of the built-in fetch server.
+pub const CONFIG_KEY: &str = "web_fetch";
+/// Name of the one tool the built-in server exposes.
+pub const TOOL_NAME: &str = "fetch_url";
+/// `settings` key of [`FetchConfig`].
+pub const SETTINGS_KEY: &str = "fetch.config";
+/// Most entries in each domain list.
+pub const MAX_DOMAINS: usize = 256;
+/// Hard upper bound of `max_output_chars` and the `max_chars` argument.
+pub const MAX_OUTPUT_CHARS: usize = 100_000;
+const MAX_URL_CHARS: usize = 4096;
+const ACCEPT: &str = "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.7";
+
+/// Stored in `settings` under [`SETTINGS_KEY`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FetchConfig {
+    pub enabled: bool,
+    pub auto_run: bool,
+    /// Plain `http` URLs; `https` only when false.
+    pub allow_http: bool,
+    /// IP addresses and CIDR ranges refused on top of the public scope.
+    pub blocked_cidrs: Vec<String>,
+    /// When not empty, only these domains may be fetched.
+    pub allowed_domains: Vec<String>,
+    /// `example.com` matches that host only; `.example.com` also matches
+    /// every subdomain.
+    pub blocked_domains: Vec<String>,
+    pub max_response_bytes: usize,
+    pub max_output_chars: usize,
+    pub timeout_ms: u64,
+    pub max_redirects: u8,
+}
+
+impl Default for FetchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_run: false,
+            allow_http: false,
+            blocked_cidrs: Vec::new(),
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            max_response_bytes: 262_144,
+            max_output_chars: 24_000,
+            timeout_ms: 15_000,
+            max_redirects: 0,
+        }
+    }
+}
+
+impl FetchConfig {
+    /// The stored config with limits clamped, or the defaults.
+    pub async fn load(settings: &SettingsRepo) -> Result<Self, AppError> {
+        Ok(Self::stored(settings).await?.unwrap_or_default().clamped())
+    }
+
+    /// The stored config, if an admin ever saved one.
+    pub async fn stored(settings: &SettingsRepo) -> Result<Option<Self>, AppError> {
+        settings.get_json(SETTINGS_KEY).await
+    }
+
+    pub async fn save(&self, settings: &SettingsRepo) -> Result<(), AppError> {
+        settings.set_json(SETTINGS_KEY, self).await
+    }
+
+    fn clamped(mut self) -> Self {
+        self.max_response_bytes = self.max_response_bytes.clamp(4096, 2_097_152);
+        self.max_output_chars = self.max_output_chars.clamp(500, MAX_OUTPUT_CHARS);
+        self.timeout_ms = self.timeout_ms.clamp(1_000, 60_000);
+        self.max_redirects = self.max_redirects.min(5);
+        self
+    }
+
+    /// Checks every field and returns the config with normalized lists.
+    pub fn validated(mut self) -> Result<Self, AppError> {
+        let range = |name: &str, value: u64, min: u64, max: u64| {
+            if (min..=max).contains(&value) {
+                Ok(())
+            } else {
+                Err(AppError::bad_request(format!(
+                    "{name} must be {min} to {max}"
+                )))
+            }
+        };
+        let to_u64 = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
+        range(
+            "max_response_bytes",
+            to_u64(self.max_response_bytes),
+            4096,
+            2_097_152,
+        )?;
+        range(
+            "max_output_chars",
+            to_u64(self.max_output_chars),
+            500,
+            to_u64(MAX_OUTPUT_CHARS),
+        )?;
+        range("timeout_ms", self.timeout_ms, 1_000, 60_000)?;
+        range("max_redirects", u64::from(self.max_redirects), 0, 5)?;
+        self.blocked_cidrs = parse_blocked_cidrs(&self.blocked_cidrs)?
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        self.allowed_domains = normalize_domains("allowed_domains", &self.allowed_domains)?;
+        self.blocked_domains = normalize_domains("blocked_domains", &self.blocked_domains)?;
+        Ok(self)
+    }
+
+    /// The guarded public-scope client with the blocked ranges and timeout.
+    pub fn client(&self, http: &HttpClientFactory) -> Result<GuardedHttpClient, AppError> {
+        let mut options = HttpClientOptions::new(NetworkScope::Public);
+        options.request_timeout = Some(Duration::from_millis(self.timeout_ms));
+        options.blocked_cidrs = parse_blocked_cidrs(&self.blocked_cidrs)?;
+        Ok(http.build(&options)?)
+    }
+
+    /// Scheme, credentials and domain lists for one hop.
+    fn check_target(&self, url: &Url) -> Result<(), AppError> {
+        match url.scheme() {
+            "https" => {}
+            "http" if self.allow_http => {}
+            "http" => {
+                return Err(AppError::bad_request(
+                    "only https URLs may be fetched; plain http is disabled",
+                ));
+            }
+            other => {
+                return Err(AppError::bad_request(format!(
+                    "scheme {other:?} is not allowed"
+                )));
+            }
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(AppError::bad_request("credentials in URLs are not allowed"));
+        }
+        let host = match url.host() {
+            Some(Host::Domain(name)) => Some(name.trim_end_matches('.').to_ascii_lowercase()),
+            Some(_) => None,
+            None => return Err(AppError::bad_request("the URL has no host")),
+        };
+        let matches = |rules: &[String]| {
+            host.as_deref()
+                .is_some_and(|host| rules.iter().any(|rule| domain_matches(host, rule)))
+        };
+        if matches(&self.blocked_domains) {
+            return Err(AppError::NetworkBlocked(format!(
+                "{} is on the blocked domain list",
+                url.host_str().unwrap_or_default()
+            )));
+        }
+        if !self.allowed_domains.is_empty() && !matches(&self.allowed_domains) {
+            return Err(AppError::NetworkBlocked(format!(
+                "{} is not on the allowed domain list",
+                url.host_str().unwrap_or_default()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `example.com` matches only that host; `.example.com` matches it and every
+/// subdomain.
+fn domain_matches(host: &str, rule: &str) -> bool {
+    match rule.strip_prefix('.') {
+        Some(base) => host == base || host.ends_with(rule),
+        None => host == rule,
+    }
+}
+
+/// Lowercase ASCII (punycode) names, optional leading dot, no IP literals.
+fn normalize_domains(field: &str, entries: &[String]) -> Result<Vec<String>, AppError> {
+    if entries.len() > MAX_DOMAINS {
+        return Err(AppError::bad_request(format!(
+            "{field} holds at most {MAX_DOMAINS} entries"
+        )));
+    }
+    let mut out: Vec<String> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let text = entry.trim().trim_end_matches('.');
+        let (dot, name) = match text.strip_prefix('.') {
+            Some(rest) => (".", rest),
+            None => ("", text),
+        };
+        let invalid = || AppError::bad_request(format!("{field}: invalid domain {entry:?}"));
+        let domain = match Host::parse(name).map_err(|_| invalid())? {
+            Host::Domain(domain) => domain.to_ascii_lowercase(),
+            _ => return Err(invalid()),
+        };
+        let labels_ok = domain.len() <= 253
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            });
+        if !labels_ok {
+            return Err(invalid());
+        }
+        let rule = format!("{dot}{domain}");
+        if !out.contains(&rule) {
+            out.push(rule);
+        }
+    }
+    Ok(out)
+}
+
+/// One fetched page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FetchedPage {
+    /// The final URL, after redirects.
+    pub url: String,
+    pub status: u16,
+    pub content_type: String,
+    pub title: Option<String>,
+    pub content: String,
+    pub bytes_read: usize,
+    /// The body or the extracted text was cut at a limit.
+    pub truncated: bool,
+}
+
+impl FetchedPage {
+    /// Plain text for models: a short header, then the content.
+    pub fn to_text(&self) -> String {
+        let mut text = String::new();
+        if let Some(title) = &self.title {
+            text.push_str(&format!("Title: {title}\n"));
+        }
+        text.push_str(&format!(
+            "URL: {}\nStatus: {}\nContent-Type: {}\n",
+            self.url, self.status, self.content_type
+        ));
+        if self.truncated {
+            text.push_str("Truncated: yes\n");
+        }
+        text.push('\n');
+        text.push_str(&self.content);
+        text
+    }
+}
+
+/// Fetches `url` with the public-scope client of `config`.
+pub async fn fetch(
+    http: &HttpClientFactory,
+    config: &FetchConfig,
+    url: &str,
+    max_chars: Option<usize>,
+) -> Result<FetchedPage, AppError> {
+    let client = config.client(http)?;
+    fetch_with(&client, config, url, max_chars).await
+}
+
+/// Fetches `url` through `client`; the whole fetch is bounded by `timeout_ms`.
+pub async fn fetch_with(
+    client: &GuardedHttpClient,
+    config: &FetchConfig,
+    url: &str,
+    max_chars: Option<usize>,
+) -> Result<FetchedPage, AppError> {
+    let url = url.trim();
+    if url.is_empty() || url.chars().count() > MAX_URL_CHARS {
+        return Err(AppError::bad_request(format!(
+            "url must be 1 to {MAX_URL_CHARS} characters"
+        )));
+    }
+    let start = Url::parse(url).map_err(|e| AppError::bad_request(format!("invalid URL: {e}")))?;
+    let limit = max_chars
+        .unwrap_or(config.max_output_chars)
+        .clamp(1, config.max_output_chars);
+    let timeout = Duration::from_millis(config.timeout_ms);
+    tokio::time::timeout(timeout, follow(client, config, start, limit))
+        .await
+        .map_err(|_| AppError::Upstream(ProviderError::Timeout("web fetch".into())))?
+}
+
+async fn follow(
+    client: &GuardedHttpClient,
+    config: &FetchConfig,
+    start: Url,
+    limit: usize,
+) -> Result<FetchedPage, AppError> {
+    let mut current = start;
+    let mut hops = 0u8;
+    loop {
+        config.check_target(&current)?;
+        client.check(&current).await.map_err(net_error)?;
+        let response = client
+            .get(current.clone())
+            .map_err(net_error)?
+            .header(reqwest::header::ACCEPT, ACCEPT)
+            .send()
+            .await
+            .map_err(|e| net_error(NetError::Request(e.without_url().to_string())))?;
+        let status = response.status();
+        if !is_redirect(status) {
+            return read_page(response, &current, config.max_response_bytes, limit).await;
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| AppError::bad_request(format!("HTTP {status} without a Location")))?;
+        let next = current
+            .join(location)
+            .map_err(|e| AppError::bad_request(format!("invalid redirect target: {e}")))?;
+        if hops >= config.max_redirects {
+            let shown: String = next.as_str().chars().take(500).collect();
+            return Err(AppError::bad_request(format!(
+                "the page redirects to {shown}; at most {} redirects are followed",
+                config.max_redirects
+            )));
+        }
+        hops += 1;
+        current = next;
+    }
+}
+
+fn is_redirect(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+/// Network errors with a readable message for the model.
+fn net_error(err: NetError) -> AppError {
+    match err {
+        NetError::Blocked(_) | NetError::InvalidUrl(_) => err.into(),
+        other => AppError::Unavailable(format!("fetch failed: {other}")),
+    }
+}
+
+async fn read_page(
+    response: Response,
+    url: &Url,
+    max_bytes: usize,
+    max_chars: usize,
+) -> Result<FetchedPage, AppError> {
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    if !content_type.is_empty() && !is_text_type(&content_type) {
+        return Err(AppError::Upstream(ProviderError::Unsupported(format!(
+            "content type {content_type} is not text; fetch_url reads web pages, plain text and JSON"
+        ))));
+    }
+    let (body, cut) = read_prefix(response, max_bytes).await?;
+    if content_type.is_empty() && body.contains(&0) {
+        return Err(AppError::Upstream(ProviderError::Unsupported(
+            "the response is binary; fetch_url reads web pages, plain text and JSON".into(),
+        )));
+    }
+    let mut text = String::from_utf8_lossy(&body).into_owned();
+    if cut {
+        text = text.trim_end_matches('\u{FFFD}').to_owned();
+    }
+    let html = content_type == "text/html" || content_type == "application/xhtml+xml";
+    let (title, extracted) = if html {
+        (html_title(&text), html_to_text(&text))
+    } else {
+        (None, text.trim().to_owned())
+    };
+    let (content, clipped) = clip_chars(&extracted, max_chars);
+    Ok(FetchedPage {
+        url: url.to_string(),
+        status,
+        content_type: if content_type.is_empty() {
+            "unknown".to_owned()
+        } else {
+            content_type
+        },
+        title,
+        content,
+        bytes_read: body.len(),
+        truncated: cut || clipped,
+    })
+}
+
+/// Text formats: `text/*`, JSON, XML and JavaScript.
+fn is_text_type(essence: &str) -> bool {
+    let Some((kind, sub)) = essence.split_once('/') else {
+        return false;
+    };
+    kind == "text"
+        || (kind == "application"
+            && (matches!(
+                sub,
+                "json" | "xml" | "javascript" | "ecmascript" | "x-javascript"
+            ) || sub.ends_with("+json")
+                || sub.ends_with("+xml")))
+}
+
+/// Reads at most `limit` bytes; true when the body was longer.
+async fn read_prefix(mut response: Response, limit: usize) -> Result<(Vec<u8>, bool), AppError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| net_error(NetError::Request(e.without_url().to_string())))?
+    {
+        let room = limit - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, false))
+}
+
+/// Cuts `text` at `max` characters, preferring the last whitespace in the
+/// final fifth.
+fn clip_chars(text: &str, max: usize) -> (String, bool) {
+    let Some((end, _)) = text.char_indices().nth(max) else {
+        return (text.to_owned(), false);
+    };
+    let head = &text[..end];
+    let floor = head.char_indices().nth(max - max / 5).map_or(0, |(i, _)| i);
+    let cut = head
+        .rfind(char::is_whitespace)
+        .filter(|&i| i >= floor && i > 0)
+        .unwrap_or(end);
+    (head[..cut].trim_end().to_owned(), true)
+}

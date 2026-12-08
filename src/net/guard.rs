@@ -859,7 +859,14 @@ mod tests {
                 "8.8.4.0/24"
             ]
         );
-        for bad in ["", "nope", "1.2.3.4/33", "10.0.0.0/", "2606:4700::/129", "example.com"] {
+        for bad in [
+            "",
+            "nope",
+            "1.2.3.4/33",
+            "10.0.0.0/",
+            "2606:4700::/129",
+            "example.com",
+        ] {
             assert!(parse_blocked_cidrs(&[bad.to_owned()]).is_err(), "{bad:?}");
         }
         let too_many: Vec<String> = (0..=MAX_BLOCKED_CIDRS)
@@ -903,7 +910,10 @@ mod tests {
         let teredo = "2001:0:4136:e378:8000:63bf:3fff:fdd2".parse().expect("ip");
         assert_eq!(
             embedded_v4(teredo),
-            [Ipv4Addr::new(65, 54, 227, 120), Ipv4Addr::new(192, 0, 2, 45)]
+            [
+                Ipv4Addr::new(65, 54, 227, 120),
+                Ipv4Addr::new(192, 0, 2, 45)
+            ]
         );
     }
 
@@ -927,7 +937,12 @@ mod tests {
         );
         let loopback = NetworkScope::Loopback;
         let local = url("http://localhost:9/");
-        assert!(guard.check_url_with_cidrs(&local, loopback, &[]).await.is_ok());
+        assert!(
+            guard
+                .check_url_with_cidrs(&local, loopback, &[])
+                .await
+                .is_ok()
+        );
         let all_loopback = ranges(&["127.0.0.0/8", "::1"]);
         let err = guard
             .check_url_with_cidrs(&local, loopback, &all_loopback)

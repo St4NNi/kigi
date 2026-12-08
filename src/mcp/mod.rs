@@ -1,7 +1,9 @@
-//! MCP tool hub, upstream connections, gateway and built-in web search.
+//! MCP tool hub, upstream connections, gateway, built-in web search and
+//! web fetch.
 //! Owned by the MCP hub, gateway and web search workstream.
 
 pub mod access;
+pub mod fetch;
 pub mod gateway;
 pub mod hub;
 pub mod names;
