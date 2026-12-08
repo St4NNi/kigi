@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Check, ChevronDown, MemoryStick, Search } from 'lucide-vue-next'
+import { Check, ChevronDown, Cloud, HardDrive, MemoryStick, Search } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 
 import type { CatalogModel } from '../../api/types'
@@ -58,25 +58,39 @@ function choose(item: CatalogModel): void {
   <div ref="root" class="relative min-w-0">
     <button
       type="button"
-      class="btn h-9 max-w-full min-w-0 gap-2 px-2.5"
+      class="chip max-w-full text-fg"
+      :class="open ? 'bg-raised' : ''"
+      :title="selected ? `${selected.display_name || selected.name} (${selected.name})` : 'Choose a model'"
       :aria-expanded="open"
       aria-haspopup="listbox"
       @click="open = !open"
     >
-      <LocalityBadge v-if="selected" :local="selected.is_local" />
-      <span class="truncate font-mono text-xs">{{ selected?.name ?? (model || 'Choose a model') }}</span>
-      <ChevronDown :size="14" class="shrink-0 text-faint" />
+      <component
+        :is="selected?.is_local ? HardDrive : Cloud"
+        v-if="selected"
+        :size="13"
+        class="shrink-0"
+        :class="selected.is_local ? 'text-accent' : 'text-cloud'"
+      />
+      <span class="truncate">{{ selected ? selected.display_name || selected.name : model || 'Choose a model' }}</span>
+      <ChevronDown :size="13" class="shrink-0 text-faint transition-transform" :class="open ? 'rotate-180' : ''" />
     </button>
 
     <div
       v-if="open"
-      class="card absolute top-full left-0 z-30 mt-1.5 w-[min(460px,calc(100vw-2rem))] overflow-hidden shadow-2xl shadow-black/40"
+      class="card absolute bottom-full left-0 z-30 mb-2 w-[min(460px,calc(100vw-2.75rem))] overflow-hidden shadow-(--shadow-lg)"
     >
       <div class="flex items-center gap-2 border-b border-line px-3">
-        <Search :size="14" class="text-faint" />
-        <input ref="search" v-model="query" class="h-10 flex-1 bg-transparent text-[13px] outline-none placeholder:text-faint" placeholder="Search models" />
+        <Search :size="14" class="shrink-0 text-faint" />
+        <input
+          ref="search"
+          v-model="query"
+          class="h-10 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-faint"
+          placeholder="Search models"
+          aria-label="Search models"
+        />
       </div>
-      <div class="max-h-[60vh] overflow-y-auto p-1.5" role="listbox">
+      <div class="max-h-[min(55dvh,26rem)] overflow-y-auto p-1.5" role="listbox">
         <p v-if="!groups.length" class="px-3 py-6 text-center text-xs text-faint">No matching models.</p>
         <div v-for="group in groups" :key="group.title" class="mb-1">
           <p class="section-label px-2 py-1.5">{{ group.title }}</p>
@@ -92,8 +106,9 @@ function choose(item: CatalogModel): void {
           >
             <Check :size="14" class="mt-0.5 shrink-0" :class="item.name === model ? 'text-accent' : 'invisible'" />
             <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-1.5">
-                <span class="truncate text-[13px] font-medium">{{ item.display_name || item.name }}</span>
+              <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+                <span class="max-w-full min-w-0 truncate text-[13px] font-medium">{{ item.display_name || item.name }}</span>
+                <LocalityBadge :local="item.is_local" />
                 <Badge v-if="item.loaded" tone="accent" title="Loaded in VRAM"><MemoryStick :size="11" /> VRAM</Badge>
                 <Badge v-if="!item.available" tone="danger">Unavailable</Badge>
               </div>
