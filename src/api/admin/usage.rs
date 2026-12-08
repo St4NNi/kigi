@@ -1,10 +1,12 @@
 //! `/api/admin/usage/*`.
 //! Owned by the quota, pricing and usage workstream.
 
+use std::sync::Arc;
+
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 
 use crate::api::dto::quota::{
     AdminUsageEventsQuery, AdminUsageSummary, UsageDaysQuery, UsageEventsPage,
@@ -13,6 +15,7 @@ use crate::api::{ApiError, RequireAdmin};
 use crate::db::Db;
 use crate::db::usage::{self, EventQuery};
 use crate::error::AppError;
+use crate::router::catalog::RouterCatalog;
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -33,17 +36,27 @@ pub async fn global_summary(
         daily: usage::daily(&db.read, None, &since).await?,
         by_model: usage::by_model(&db.read, None, &since).await?,
         by_user: usage::by_user(&db.read, &since).await?,
+        by_backend: usage::by_backend(&db.read, query.since(now)).await?,
     })
 }
 
 async fn summary(
     State(state): State<AppState>,
     RequireAdmin(_admin): RequireAdmin,
+    router: Option<Extension<Arc<RouterCatalog>>>,
     query: Result<Query<UsageDaysQuery>, QueryRejection>,
 ) -> Result<Json<AdminUsageSummary>, ApiError> {
     let Query(query) = query.map_err(|e| AppError::bad_request(e.body_text()))?;
     let now = state.clock.now_unix();
-    Ok(Json(global_summary(&state.db, now, query).await?))
+    let mut summary = global_summary(&state.db, now, query).await?;
+    if let Some(Extension(router)) = router {
+        for backend in &mut summary.by_backend {
+            let live = router.throughput(&backend.backend_id);
+            backend.in_flight = live.in_flight;
+            backend.live_tokens_per_sec = live.live_tokens_per_sec;
+        }
+    }
+    Ok(Json(summary))
 }
 
 async fn events(
@@ -143,6 +156,81 @@ mod tests {
         .expect("alice events");
         assert_eq!(alice.items.len(), 1);
         assert_eq!(alice.items[0].status, "completed");
+    }
+
+    #[tokio::test]
+    async fn summary_breaks_usage_down_per_backend() {
+        use axum::http::StatusCode;
+        use serde_json::json;
+
+        use crate::api::admin::backends::send;
+        use crate::auth::principal::UserRole;
+        use crate::net::NetworkScope;
+        use crate::quota::budget::DAY_SECS;
+        use crate::router::catalog::testing::{Harness, principal};
+        use crate::state::ModelCatalog;
+
+        let h = Harness::new().await;
+        add_user(&h.db, "alice").await;
+        let gpu = h.backend("gpu", NetworkScope::Loopback).await;
+        let cloud = h.backend("cloud", NetworkScope::Public).await;
+        h.reload().await;
+        let since = T0 - 6 * DAY_SECS;
+        // (backend, status, output tokens, latency, created at)
+        let rows = [
+            (Some(&gpu.id), "completed", 100, Some(1_000), T0),
+            (Some(&gpu.id), "completed", 300, Some(1_000), T0),
+            (Some(&gpu.id), "failed", 0, Some(50), T0),
+            (Some(&gpu.id), "pending", 0, None, T0),
+            (Some(&gpu.id), "completed", 999, Some(1), since - 1),
+            (Some(&cloud.id), "completed", 10, Some(500), since),
+            (None, "completed", 7, Some(100), T0),
+        ];
+        for (index, (backend, status, output, latency, created)) in rows.into_iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO usage_events (id, request_id, user_id, model_name, endpoint, \
+                 status, input_tokens, output_tokens, cost_nusd, backend_id, latency_ms, \
+                 created_at, settled_at) VALUES (?, ?, 'alice', 'm', 'chat', ?, 10, ?, 5, ?, ?, ?, ?)",
+            )
+            .bind(format!("event-{index}"))
+            .bind(format!("request-{index}"))
+            .bind(status)
+            .bind(output)
+            .bind(backend)
+            .bind(latency)
+            .bind(created)
+            .bind((status != "pending").then_some(created))
+            .execute(&h.db.write)
+            .await
+            .expect("event");
+        }
+        let _slot = h.router.runtime(&gpu.id).try_acquire().expect("slot");
+        h.router.record_output_tokens(&gpu.id, 50);
+
+        let app = routes()
+            .with_state(h.app_state().await)
+            .layer(axum::Extension(h.router.clone()));
+        let admin = principal(UserRole::Admin, &["*"]);
+        let uri = "/api/admin/usage/summary?days=7";
+        let (status, summary) = send(&app, "GET", uri, None, admin).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(
+            summary["by_backend"],
+            json!([
+                {
+                    "backend_id": gpu.id, "backend_name": "gpu", "is_local": true,
+                    "requests": 3, "failed_requests": 1, "input_tokens": 30,
+                    "output_tokens": 400, "cost_nusd": 15, "avg_tokens_per_sec": 200.0,
+                    "avg_latency_ms": 1000.0, "in_flight": 1, "live_tokens_per_sec": 50.0,
+                },
+                {
+                    "backend_id": cloud.id, "backend_name": "cloud", "is_local": false,
+                    "requests": 1, "failed_requests": 0, "input_tokens": 10,
+                    "output_tokens": 10, "cost_nusd": 5, "avg_tokens_per_sec": 20.0,
+                    "avg_latency_ms": 500.0, "in_flight": 0, "live_tokens_per_sec": 0.0,
+                },
+            ])
+        );
     }
 
     #[test]

@@ -7,11 +7,11 @@ pub use crate::db::budgets::BudgetWindow as BudgetGauge;
 pub use crate::db::policies::Policy as PolicyDto;
 use crate::db::policies::PolicyFields;
 pub use crate::db::usage::{
-    DailyUsage, EventPage as UsageEventsPage, ModelUsage, UsageEventRecord as UsageEventSummary,
-    UsageTotals, UserUsage,
+    BackendUsageBreakdown, DailyUsage, EventPage as UsageEventsPage, ModelUsage,
+    UsageEventRecord as UsageEventSummary, UsageTotals, UserUsage,
 };
 use crate::ids::{UsageEventId, UserId};
-use crate::quota::budget::{DAY_SECS, day_label};
+use crate::quota::budget::{DAY_SECS, day_label, day_start};
 use crate::state::UsageStatus;
 
 /// Default and largest `days` of a usage summary.
@@ -169,8 +169,13 @@ pub struct UsageDaysQuery {
 impl UsageDaysQuery {
     /// First day (inclusive) of a `days`-long period ending today.
     pub fn since_day(&self, now: i64) -> String {
+        day_label(self.since(now))
+    }
+
+    /// Start (Unix seconds) of the first day of the period.
+    pub fn since(&self, now: i64) -> i64 {
         let days = self.days.unwrap_or(DEFAULT_DAYS).clamp(1, MAX_DAYS);
-        day_label(now - (i64::from(days) - 1) * DAY_SECS)
+        day_start(now - (i64::from(days) - 1) * DAY_SECS)
     }
 }
 
@@ -207,12 +212,13 @@ pub struct PortalUsageResponse {
 }
 
 /// `GET /api/admin/usage/summary`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AdminUsageSummary {
     pub totals: UsageTotals,
     pub daily: Vec<DailyUsage>,
     pub by_model: Vec<ModelUsage>,
     pub by_user: Vec<UserUsage>,
+    pub by_backend: Vec<BackendUsageBreakdown>,
 }
 
 #[cfg(test)]

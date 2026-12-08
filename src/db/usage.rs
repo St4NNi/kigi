@@ -429,6 +429,54 @@ pub async fn by_user<'e>(
     .await?)
 }
 
+/// Settled usage of one backend. `in_flight` and `live_tokens_per_sec` come
+/// from the router, not the database.
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct BackendUsageBreakdown {
+    pub backend_id: BackendId,
+    /// Empty when the backend has been deleted.
+    pub backend_name: String,
+    pub is_local: bool,
+    pub requests: i64,
+    pub failed_requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_nusd: i64,
+    /// Mean output speed of completed calls, including time to first token.
+    pub avg_tokens_per_sec: Option<f64>,
+    /// Mean latency of completed calls.
+    pub avg_latency_ms: Option<f64>,
+    #[sqlx(skip)]
+    pub in_flight: u32,
+    #[sqlx(skip)]
+    pub live_tokens_per_sec: f64,
+}
+
+/// Settled usage per backend for events created at or after `since`, most
+/// output first. Events without a backend are left out.
+pub async fn by_backend<'e>(
+    executor: impl SqliteExecutor<'e>,
+    since: i64,
+) -> Result<Vec<BackendUsageBreakdown>, AppError> {
+    Ok(sqlx::query_as(
+        "SELECT e.backend_id AS backend_id, COALESCE(b.name, '') AS backend_name, \
+         COALESCE(b.is_local, 0) AS is_local, COUNT(*) AS requests, \
+         COALESCE(SUM(e.status IN ('failed', 'orphaned')), 0) AS failed_requests, \
+         COALESCE(SUM(e.input_tokens), 0) AS input_tokens, \
+         COALESCE(SUM(e.output_tokens), 0) AS output_tokens, \
+         COALESCE(SUM(e.cost_nusd), 0) AS cost_nusd, \
+         AVG(CASE WHEN e.status = 'completed' AND e.output_tokens > 0 AND e.latency_ms > 0 \
+         THEN e.output_tokens * 1000.0 / e.latency_ms END) AS avg_tokens_per_sec, \
+         AVG(CASE WHEN e.status = 'completed' THEN e.latency_ms END) AS avg_latency_ms \
+         FROM usage_events e LEFT JOIN backends b ON b.id = e.backend_id \
+         WHERE e.backend_id IS NOT NULL AND e.status != 'pending' AND e.created_at >= ? \
+         GROUP BY e.backend_id ORDER BY output_tokens DESC, requests DESC, e.backend_id",
+    )
+    .bind(since)
+    .fetch_all(executor)
+    .await?)
+}
+
 /// One usage event as listed in the portal and admin console.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct UsageEventRecord {
