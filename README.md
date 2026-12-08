@@ -27,12 +27,12 @@ Kigi sits between your users and your models. It serves the OpenAI and Anthropic
 | Client APIs | OpenAI-compatible `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` and `/v1/models`. Anthropic `/v1/messages` and `/v1/messages/count_tokens`. Requests are translated between dialects, so an Anthropic client can use an Ollama model and the other way round. |
 | Local models | Native Ollama support. llama.cpp, vLLM, LM Studio and LocalAI through the OpenAI-compatible provider. Local discovery probes the usual ports during setup. |
 | Cloud providers | Presets for OpenAI, Azure OpenAI, Anthropic, OpenRouter, Groq, Fireworks, Together and Gemini. API keys come from environment variables or are stored encrypted. |
-| Routing | Priority tiers, preference for backends that already have the model loaded, weighted load spreading, health checks and circuit breakers. A model whose routes are all local never falls back to a cloud backend. |
+| Routing | Priority tiers, preference for backends that already have the model loaded, weighted load spreading, health checks and circuit breakers. A model whose routes are all local never falls back to a cloud backend. The console shows live and average tokens per second and active calls per backend. |
 | MCP gateway | A stateless gateway on `/mcp` that exposes the approved tools of every upstream MCP server a user may use. Tool approvals are pinned to the reviewed definition and endpoint. |
-| Web search | A built-in search tool backed by SearXNG, Brave or Tavily. Kigi makes the provider calls itself. |
+| Web search and fetch | A built-in search tool backed by SearXNG, Brave or Tavily, and a built-in `web__fetch_url` tool that reads public HTTPS pages. Kigi makes these calls itself, and administrators can block extra IP and CIDR ranges. |
 | Identity | OpenID Connect with PKCE and group mapping, local accounts with Argon2id, and self-service API keys with scopes, expiry and rotation. |
 | Quotas and cost | Requests and tokens per minute, concurrency limits, and daily and monthly budgets per policy and per key. Budgets are reserved before a request runs and settled when it ends. Per-model prices and usage analytics. |
-| Lite Chat | A chat for every user with streaming Markdown, reasoning blocks, saved conversations and MCP tool calls. Tools that need approval wait for the user. |
+| Lite Chat | A chat for every user with streaming Markdown, reasoning blocks, an inline system prompt, saved conversations and MCP tool calls. Tools that need approval wait for the user. |
 | Operations | One binary, one SQLite file, a distroless container image, a Kubernetes manifest, JSON logs and optional Prometheus metrics. |
 
 ## Architecture
@@ -266,7 +266,7 @@ The `[oidc]` section seeds the settings on the first start. Once an administrato
 
 ### MCP servers and web search
 
-Add HTTP MCP servers in the console under **MCP and web search**. Kigi lists their tools, and an administrator approves each tool and grants access per policy. An approval is pinned to the reviewed tool definition and the server endpoint, so a tool that changes upstream needs a new approval. Users reach the approved tools in Lite Chat and through the `/mcp` gateway:
+Add HTTP MCP servers in the console under **MCP and tools**. Kigi lists their tools, and an administrator approves each tool and grants access per policy. An approval is pinned to the reviewed tool definition and the server endpoint, so a tool that changes upstream needs a new approval. Users reach the approved tools in Lite Chat and through the `/mcp` gateway:
 
 ```json
 {
@@ -295,7 +295,9 @@ env = { PATH = "/usr/local/bin:/usr/bin" }
 
 The distroless image contains no other executables, so use HTTP MCP servers in containers.
 
-Web search is configured under **MCP and web search** as well. Choose SearXNG (no key), Brave or Tavily, set the base URL and its network scope (`private` for a SearXNG instance on your LAN), and grant the built-in search tool to the policies that should use it. Kigi calls the provider itself, so clients never see the provider key.
+Web search is configured under **MCP and tools** as well. Choose SearXNG (no key), Brave or Tavily, set the base URL and its network scope (`private` for a SearXNG instance on your LAN), and grant the built-in search tool to the policies that should use it. Kigi calls the provider itself, so clients never see the provider key.
+
+The built-in web fetch tool (`web__fetch_url`) is configured on the same page. It fetches public HTTPS pages and returns readable text. Loopback, private, link-local and cloud metadata addresses are always blocked, and administrators can add further IP addresses or CIDR ranges, an optional domain allowlist and a domain blocklist. Every redirect hop is checked again.
 
 ### TLS and reverse proxies
 
