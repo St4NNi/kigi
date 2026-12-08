@@ -238,6 +238,7 @@
 .md th,
 .md td {
   @apply border border-line px-2.5 py-1.5 text-left;
+  overflow-wrap: normal;
 }
 .md th {
   @apply bg-raised font-semibold;

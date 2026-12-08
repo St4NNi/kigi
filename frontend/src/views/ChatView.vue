@@ -441,7 +441,7 @@ onBeforeUnmount(stop)
                 :aria-expanded="panel === 'system'"
                 @click="panel = panel === 'system' ? null : 'system'"
               >
-                <ScrollText :size="13" class="shrink-0" /><span class="hidden @xs:inline">System prompt</span>
+                <ScrollText :size="13" class="shrink-0" /><span class="hidden @sm:inline">System prompt</span>
               </button>
               <button
                 v-if="mcpAllowed"
