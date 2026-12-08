@@ -42,7 +42,7 @@ const admin = [
   { to: { name: 'admin-backends' }, label: 'Backends and local AI', icon: Server },
   { to: { name: 'admin-models' }, label: 'Models and pricing', icon: Boxes },
   { to: { name: 'admin-users' }, label: 'Users and quotas', icon: Users },
-  { to: { name: 'admin-mcp' }, label: 'MCP and web search', icon: Plug },
+  { to: { name: 'admin-mcp' }, label: 'MCP and tools', icon: Plug },
   { to: { name: 'admin-oidc' }, label: 'OIDC and auth', icon: Fingerprint },
   { to: { name: 'admin-security' }, label: 'Security', icon: ShieldCheck },
   { to: { name: 'admin-audit' }, label: 'Audit log', icon: ScrollText },

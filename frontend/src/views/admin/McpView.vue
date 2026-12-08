@@ -5,6 +5,7 @@ import { onMounted, ref } from 'vue'
 import { api, seg } from '../../api/client'
 import type { McpGrant, McpServer, McpTool, Policy } from '../../api/types'
 import AccessModal from '../../components/admin/AccessModal.vue'
+import FetchPanel from '../../components/admin/FetchPanel.vue'
 import McpServerModal from '../../components/admin/McpServerModal.vue'
 import SearchPanel from '../../components/admin/SearchPanel.vue'
 import ToolTable from '../../components/admin/ToolTable.vue'
@@ -121,7 +122,7 @@ onMounted(load)
 
 <template>
   <div>
-    <PageHeader title="MCP and web search" description="Tool servers for Lite Chat and the /mcp gateway. Every tool definition is pinned by its BLAKE3 hash.">
+    <PageHeader title="MCP and tools" description="Tool servers for Lite Chat and the /mcp gateway. Every tool definition is pinned by its BLAKE3 hash.">
       <button type="button" class="btn btn-primary" @click="modal = { open: true, server: null }"><Plus :size="14" /> Add HTTP server</button>
     </PageHeader>
 
@@ -180,7 +181,10 @@ onMounted(load)
       </article>
     </div>
 
-    <SearchPanel />
+    <div class="min-w-0 space-y-6">
+      <FetchPanel />
+      <SearchPanel />
+    </div>
 
     <McpServerModal :open="modal.open" :server="modal.server" @close="modal.open = false" @saved="(server) => (replace(server), (modal.open = false))" />
     <AccessModal :server="access" :policies="policies" @close="access = null" @saved="onAccessSaved" />

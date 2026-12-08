@@ -88,7 +88,7 @@ export const router = createRouter({
           path: 'admin/mcp',
           name: 'admin-mcp',
           component: () => import('../views/admin/McpView.vue'),
-          meta: { admin: true, title: 'MCP and web search' },
+          meta: { admin: true, title: 'MCP and tools' },
         },
         {
           path: 'admin/oidc',

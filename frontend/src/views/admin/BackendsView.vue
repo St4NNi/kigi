@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { CircleCheck, CircleX, Cloud, HardDrive, LoaderCircle, MemoryStick, Pencil, Plug, Plus, ScanSearch, Server, Trash2 } from 'lucide-vue-next'
-import { onMounted, ref } from 'vue'
+import { Activity, CircleCheck, CircleX, Cloud, Gauge, HardDrive, LoaderCircle, MemoryStick, Pencil, Plug, Plus, RefreshCw, ScanSearch, Server, Trash2 } from 'lucide-vue-next'
+import { onMounted, onUnmounted, ref } from 'vue'
 
 import { api, seg } from '../../api/client'
 import type { Backend, BackendTestResult, DiscoverResult } from '../../api/types'
@@ -25,6 +25,8 @@ const editing = ref<Backend | null>(null)
 const modalOpen = ref(false)
 const busy = ref<Record<string, 'test' | 'discover' | 'toggle'>>({})
 const tests = ref<Record<string, BackendTestResult>>({})
+const live = ref(false)
+let timer: ReturnType<typeof setInterval> | null = null
 
 const health: Record<string, { label: string; tone: Tone }> = {
   healthy: { label: 'Healthy', tone: 'accent' },
@@ -40,6 +42,32 @@ async function load(): Promise<void> {
   } finally {
     loading.value = false
   }
+}
+
+async function poll(): Promise<void> {
+  try {
+    backends.value = (await api.get<{ backends: Backend[] }>('/api/admin/backends')).backends
+  } catch {
+    // The next tick retries; a failed poll must not flood the toasts.
+  }
+}
+
+function stopLive(): void {
+  if (timer !== null) clearInterval(timer)
+  timer = null
+}
+
+function toggleLive(): void {
+  live.value = !live.value
+  stopLive()
+  if (live.value) {
+    void poll()
+    timer = setInterval(poll, 5000)
+  }
+}
+
+function speed(value: number): string {
+  return value.toFixed(1)
 }
 
 function replace(backend: Backend): void {
@@ -123,11 +151,15 @@ async function remove(backend: Backend): Promise<void> {
 }
 
 onMounted(load)
+onUnmounted(stopLive)
 </script>
 
 <template>
   <div>
     <PageHeader title="Backends and local AI" description="Model servers Kigi routes to. Local backends are preferred and free by default.">
+      <button type="button" class="btn" :class="live ? 'border-accent/40 text-accent' : ''" :aria-pressed="live" title="Reload backends every 5 seconds" @click="toggleLive">
+        <RefreshCw :size="14" :class="live ? 'animate-spin [animation-duration:3s]' : ''" /> Live refresh
+      </button>
       <button type="button" class="btn btn-primary" @click="openModal(null)"><Plus :size="14" /> Add backend</button>
     </PageHeader>
 
@@ -160,6 +192,17 @@ onMounted(load)
               </Badge>
               <Badge mono>{{ backend.source }}</Badge>
               <Badge v-if="backend.has_api_key" tone="pq">key sealed</Badge>
+            </div>
+            <div class="mt-1.5 flex min-w-0 flex-wrap gap-1.5">
+              <Badge :tone="backend.in_flight > 0 ? 'info' : 'neutral'" title="Calls running on this backend right now">
+                <Activity :size="11" /> <span class="num">{{ backend.in_flight }}</span> active
+              </Badge>
+              <Badge :tone="backend.live_tokens_per_sec > 0 ? 'accent' : 'neutral'" title="Output tokens per second across running calls">
+                <Gauge :size="11" /> <span class="num">{{ speed(backend.live_tokens_per_sec) }}</span> tok/s live
+              </Badge>
+              <Badge title="Mean output speed of completed calls">
+                Avg <span class="num">{{ backend.avg_tokens_per_sec === null ? 'n/a' : `${speed(backend.avg_tokens_per_sec)} tok/s` }}</span>
+              </Badge>
             </div>
           </div>
           <Toggle

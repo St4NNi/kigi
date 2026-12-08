@@ -164,6 +164,22 @@ export interface AdminUsageSummary {
   daily: DailyUsage[]
   by_model: ModelUsage[]
   by_user: UserUsage[]
+  by_backend: BackendUsageBreakdown[]
+}
+
+export interface BackendUsageBreakdown {
+  backend_id: string
+  backend_name: string
+  is_local: boolean
+  requests: number
+  failed_requests: number
+  input_tokens: number
+  output_tokens: number
+  cost_nusd: number
+  avg_tokens_per_sec: number | null
+  avg_latency_ms: number | null
+  in_flight: number
+  live_tokens_per_sec: number
 }
 
 export type UsageEventStatus = 'pending' | 'completed' | 'failed' | 'cancelled' | 'orphaned'
@@ -393,6 +409,9 @@ export interface Backend {
   health_checked_at: number | null
   last_error: string | null
   loaded_models: LoadedModelInfo[]
+  in_flight: number
+  live_tokens_per_sec: number
+  avg_tokens_per_sec: number | null
   created_at: number
   updated_at: number
 }
@@ -448,7 +467,7 @@ export interface AdminModel {
   updated_at: number
 }
 
-// Admin: MCP and web search
+// Admin: MCP and tools
 
 export interface McpTool {
   server_id: string
@@ -515,6 +534,28 @@ export interface SearchTestResult {
   ok: boolean
   results_count: number
   sample_titles: string[]
+  error: string | null
+}
+
+export interface FetchConfig {
+  enabled: boolean
+  auto_run: boolean
+  allow_http: boolean
+  blocked_cidrs: string[]
+  allowed_domains: string[]
+  blocked_domains: string[]
+  max_response_bytes: number
+  max_output_chars: number
+  timeout_ms: number
+  max_redirects: number
+}
+
+export interface FetchTestResult {
+  ok: boolean
+  status: number | null
+  title: string | null
+  bytes_read: number
+  excerpt: string | null
   error: string | null
 }
 

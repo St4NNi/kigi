@@ -7,6 +7,7 @@ import type { AdminUsageSummary, DailyUsage, ModelUsage, Page, PortalUsage, Usag
 import BarChart, { type BarPoint } from '../components/ui/BarChart.vue'
 import Badge, { type Tone } from '../components/ui/Badge.vue'
 import BudgetGauge from '../components/ui/BudgetGauge.vue'
+import LocalityBadge from '../components/ui/LocalityBadge.vue'
 import PageHeader from '../components/ui/PageHeader.vue'
 import Segmented from '../components/ui/Segmented.vue'
 import StatTile from '../components/ui/StatTile.vue'
@@ -32,6 +33,7 @@ const loadingEvents = ref(false)
 const base = computed(() => (scope.value === 'all' ? '/api/admin/usage' : '/api/portal/usage'))
 const budgets = computed(() => (summary.value && 'budgets' in summary.value ? summary.value.budgets : null))
 const byUser = computed(() => (summary.value && 'by_user' in summary.value ? summary.value.by_user : []))
+const byBackend = computed(() => (summary.value && 'by_backend' in summary.value ? (summary.value.by_backend ?? []) : []))
 const totals = computed(() => summary.value?.totals)
 
 /** One entry per UTC day, oldest first, with zero rows for quiet days. */
@@ -257,6 +259,40 @@ watch(
         </div>
       </section>
     </div>
+
+    <section v-if="byBackend.length" class="card mt-6 overflow-hidden">
+      <div class="card-head"><p class="card-title">By provider</p></div>
+      <div class="overflow-x-auto">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Provider</th><th class="text-right">Active</th><th class="text-right">Live tok/s</th><th class="text-right">Avg tok/s</th>
+              <th class="text-right">Avg latency</th><th class="text-right">Requests</th><th class="text-right">Output tokens</th><th class="text-right">Cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in byBackend" :key="row.backend_id">
+              <td>
+                <div class="flex items-center gap-2">
+                  <span class="truncate">{{ row.backend_name }}</span>
+                  <LocalityBadge :local="row.is_local" />
+                </div>
+              </td>
+              <td class="num text-right" :class="row.in_flight > 0 ? 'text-info' : 'text-muted'">{{ formatNumber(row.in_flight) }}</td>
+              <td class="num text-right">{{ row.live_tokens_per_sec.toFixed(1) }}</td>
+              <td class="num text-right text-muted">{{ row.avg_tokens_per_sec === null ? 'n/a' : row.avg_tokens_per_sec.toFixed(1) }}</td>
+              <td class="num text-right text-muted">{{ row.avg_latency_ms === null ? 'n/a' : `${Math.round(row.avg_latency_ms)} ms` }}</td>
+              <td class="num text-right">
+                {{ formatNumber(row.requests) }}
+                <span v-if="row.failed_requests > 0" class="text-danger"> ({{ formatNumber(row.failed_requests) }} failed)</span>
+              </td>
+              <td class="num text-right text-muted">{{ formatCompact(row.output_tokens) }}</td>
+              <td class="num text-right">{{ formatUsd(row.cost_nusd) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
 
     <section class="card mt-6 overflow-hidden">
       <div class="card-head"><p class="card-title">Recent requests</p></div>
