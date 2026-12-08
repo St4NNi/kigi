@@ -20,7 +20,7 @@ const loaded = ref(false)
 const hasKey = ref(false)
 const busy = ref(false)
 const testing = ref(false)
-const query = ref('post-quantum TLS')
+const query = ref('local LLM inference')
 const result = ref<SearchTestResult | null>(null)
 const form = reactive({
   enabled: false,

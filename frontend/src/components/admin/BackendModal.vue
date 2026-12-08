@@ -171,7 +171,7 @@ async function submit(): Promise<void> {
             <option v-for="scope in SCOPES" :key="scope.value" :value="scope.value">{{ scope.label }}</option>
           </select>
         </Field>
-        <Field label="API key" for="backend-key" :hint="backend?.has_api_key ? 'A key is stored. Leave empty to keep it.' : 'Stored encrypted under the PQ envelope.'">
+        <Field label="API key" for="backend-key" :hint="backend?.has_api_key ? 'A key is stored. Leave empty to keep it.' : 'Stored encrypted.'">
           <input
             id="backend-key"
             v-model="form.apiKey"

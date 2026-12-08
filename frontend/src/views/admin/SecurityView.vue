@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowRight, CircleAlert, CircleCheck, CircleX, KeyRound, LoaderCircle, Lock, RotateCw, ScrollText, ShieldCheck } from 'lucide-vue-next'
+import { ArrowRight, CircleAlert, CircleCheck, CircleX, Info, KeyRound, LoaderCircle, Network, RotateCw, ScrollText, ShieldCheck } from 'lucide-vue-next'
 import { computed, onMounted, ref } from 'vue'
 
 import { api } from '../../api/client'
@@ -18,7 +18,6 @@ const verification = ref<AuditVerificationReport | null>(null)
 const rotating = ref(false)
 const verifying = ref(false)
 
-const isPqGroup = (group: string) => /MLKEM|KYBER/i.test(group)
 const signedRatio = computed(() => {
   const audit = status.value?.audit
   return audit && audit.entries_total ? (audit.entries_signed / audit.entries_total) * 100 : 0
@@ -32,7 +31,6 @@ const verdict = computed(() => {
   }
   return { icon: CircleCheck, label: 'Chain and signatures valid', box: 'border-accent/30 bg-accent/5', text: 'text-accent' }
 })
-const modes = { prefer: 'Prefer hybrid PQ', strict_tls13: 'Strict TLS 1.3 + PQ only', classical: 'Classical only' }
 
 async function load(): Promise<void> {
   try {
@@ -44,9 +42,8 @@ async function load(): Promise<void> {
 
 async function rotate(): Promise<void> {
   const ok = await confirm.ask({
-    title: 'Rotate KEK and DEK',
-    message:
-      'Kigi creates a new hybrid ML-KEM + X25519 key encryption key and data key, then re-encrypts every stored secret in one transaction.',
+    title: 'Rotate encryption keys',
+    message: 'Kigi creates a new key encryption key and data key, then re-encrypts every stored secret in one transaction.',
     confirmLabel: 'Rotate keys',
     danger: true,
   })
@@ -54,7 +51,7 @@ async function rotate(): Promise<void> {
   rotating.value = true
   try {
     rotation.value = await api.post<DekRotationReport>('/api/admin/security/pq/rotate-dek')
-    toast.success(`Rotated to DEK version ${rotation.value.new_version}`)
+    toast.success(`Rotated to key version ${rotation.value.new_version}`)
     await load()
   } catch (err) {
     toast.error(err, 'Key rotation failed')
@@ -79,60 +76,55 @@ onMounted(load)
 
 <template>
   <div>
-    <PageHeader title="Security and post-quantum" description="Hybrid post-quantum key exchange in transit, a hybrid KEM envelope at rest and ML-DSA signatures on the audit chain." />
+    <PageHeader title="Security" description="How Kigi accepts connections, encrypts stored secrets and protects the audit log." />
 
     <div v-if="!status" class="flex justify-center py-12 text-faint"><LoaderCircle :size="18" class="animate-spin" /></div>
-    <div v-else class="grid gap-6 xl:grid-cols-3">
-      <section class="card flex flex-col">
+    <div v-else class="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
+      <section class="card flex min-w-0 flex-col">
         <div class="card-head">
-          <div class="flex items-center gap-2"><Lock :size="15" class="text-pq" /><p class="card-title">In transit</p></div>
-          <Badge :tone="status.tls.hybrid_pq_preferred ? 'pq' : 'warn'" mono>{{ status.tls.preferred_group ?? 'none' }}</Badge>
+          <div class="flex min-w-0 items-center gap-2"><Network :size="15" class="shrink-0 text-muted" /><p class="card-title">Listener and TLS</p></div>
+          <Badge :tone="status.tls.inbound_tls ? 'accent' : 'neutral'">{{ status.tls.inbound_tls ? 'HTTPS' : 'HTTP' }}</Badge>
         </div>
         <dl class="divide-y divide-line text-[13px]">
-          <div class="flex justify-between gap-3 px-4 py-2"><dt class="text-muted">Policy</dt><dd>{{ modes[status.tls.mode] }}</dd></div>
-          <div class="flex justify-between gap-3 px-4 py-2"><dt class="text-muted">Minimum TLS</dt><dd class="num">{{ status.tls.min_version }}</dd></div>
-          <div class="flex justify-between gap-3 px-4 py-2"><dt class="text-muted">Provider</dt><dd class="font-mono text-xs">{{ status.tls.provider }}</dd></div>
-          <div class="flex justify-between gap-3 px-4 py-2">
+          <div class="flex flex-wrap justify-between gap-x-3 gap-y-1 px-4 py-2.5">
             <dt class="text-muted">Inbound HTTPS</dt>
-            <dd><Badge :tone="status.tls.inbound_tls ? 'accent' : 'neutral'">{{ status.tls.inbound_tls ? 'Built-in TLS' : 'Off (proxy or HTTP)' }}</Badge></dd>
+            <dd>{{ status.tls.inbound_tls ? 'Enabled' : 'Off, behind a reverse proxy or plain HTTP' }}</dd>
           </div>
-          <div class="flex justify-between gap-3 px-4 py-2">
-            <dt class="text-muted">Classical fallback</dt>
-            <dd>{{ status.tls.classical_fallback ? 'Allowed' : 'Refused' }}</dd>
+          <div v-if="status.tls.inbound_tls" class="flex flex-wrap justify-between gap-x-3 gap-y-1 px-4 py-2.5">
+            <dt class="text-muted">Minimum TLS version</dt>
+            <dd class="num">{{ status.tls.min_version }}</dd>
           </div>
         </dl>
-        <div class="border-t border-line p-4">
-          <p class="mb-2 text-xs text-muted">Key exchange groups in preference order</p>
-          <ol class="flex flex-wrap gap-1.5">
-            <li v-for="(group, index) in status.tls.key_exchange_groups" :key="group">
-              <Badge :tone="isPqGroup(group) ? 'pq' : 'neutral'" mono>{{ index + 1 }}. {{ group }}</Badge>
-            </li>
-          </ol>
-        </div>
+        <p class="mt-auto flex gap-2 border-t border-line px-4 py-3 text-xs leading-relaxed text-muted">
+          <Info :size="14" class="mt-0.5 shrink-0 text-faint" />
+          <span>
+            In Kubernetes behind an Ingress or another reverse proxy, the proxy handles client TLS and Kigi listens on plain
+            HTTP inside the cluster.
+          </span>
+        </p>
       </section>
 
-      <section class="card flex flex-col">
+      <section class="card flex min-w-0 flex-col">
         <div class="card-head">
-          <div class="flex items-center gap-2"><KeyRound :size="15" class="text-pq" /><p class="card-title">At rest</p></div>
-          <Badge :tone="status.envelope.enabled ? 'pq' : 'warn'">{{ status.envelope.enabled ? 'Hybrid envelope' : 'Classical key' }}</Badge>
+          <div class="flex min-w-0 items-center gap-2"><KeyRound :size="15" class="shrink-0 text-muted" /><p class="card-title">Secret encryption</p></div>
+          <Badge :tone="status.envelope.enabled ? 'accent' : 'neutral'">{{ status.envelope.enabled ? 'Envelope' : 'Direct key' }}</Badge>
         </div>
         <dl class="flex-1 divide-y divide-line text-[13px]">
-          <div class="flex justify-between gap-3 px-4 py-2">
-            <dt class="text-muted">KEM</dt>
-            <dd class="font-mono text-xs">{{ status.envelope.algorithm ?? 'none' }} <span class="text-faint">(FIPS 203)</span></dd>
-          </div>
-          <div class="flex justify-between gap-3 px-4 py-2"><dt class="text-muted">Level</dt><dd class="font-mono text-xs">{{ status.envelope.kem_level ?? '-' }}</dd></div>
-          <div class="flex justify-between gap-3 px-4 py-2"><dt class="text-muted">Secret cipher</dt><dd class="font-mono text-xs">AES-256-GCM</dd></div>
-          <div class="px-4 py-2">
-            <dt class="text-muted">KEK fingerprint</dt>
-            <dd class="mt-0.5 font-mono text-[11px] break-all">{{ status.envelope.kek_fingerprint ?? '-' }}</dd>
-          </div>
-          <div class="flex justify-between gap-3 px-4 py-2">
-            <dt class="text-muted">DEK version</dt>
+          <div class="flex flex-wrap justify-between gap-x-3 gap-y-1 px-4 py-2.5">
+            <dt class="text-muted">Active key version</dt>
             <dd class="num">v{{ status.envelope.dek_version }} <span class="text-xs text-faint">{{ formatDateTime(status.envelope.dek_created_at) }}</span></dd>
           </div>
-          <div class="flex justify-between gap-3 px-4 py-2">
-            <dt class="text-muted">Secrets</dt>
+          <div class="flex flex-wrap justify-between gap-x-3 gap-y-1 px-4 py-2.5">
+            <dt class="text-muted">Envelope algorithm</dt>
+            <dd class="min-w-0 font-mono text-xs break-all">{{ status.envelope.algorithm ?? '-' }}</dd>
+          </div>
+          <div class="flex flex-wrap justify-between gap-x-3 gap-y-1 px-4 py-2.5"><dt class="text-muted">Secret cipher</dt><dd class="font-mono text-xs">AES-256-GCM</dd></div>
+          <div class="px-4 py-2.5">
+            <dt class="text-muted">Key fingerprint</dt>
+            <dd class="mt-0.5 font-mono text-[11px] break-all text-fg/90">{{ status.envelope.kek_fingerprint ?? '-' }}</dd>
+          </div>
+          <div class="flex flex-wrap justify-between gap-x-3 gap-y-1 px-4 py-2.5">
+            <dt class="text-muted">Stored secrets</dt>
             <dd class="num">
               {{ formatNumber(status.envelope.secrets_total) }}
               <span v-if="status.envelope.secrets_on_old_keys" class="text-warn">({{ status.envelope.secrets_on_old_keys }} on old keys)</span>
@@ -141,50 +133,54 @@ onMounted(load)
         </dl>
         <div class="space-y-3 border-t border-line p-4">
           <button type="button" class="btn w-full" :disabled="rotating" @click="rotate">
-            <component :is="rotating ? LoaderCircle : RotateCw" :size="14" :class="rotating ? 'animate-spin' : ''" /> Rotate PQ KEK and DEK
+            <component :is="rotating ? LoaderCircle : RotateCw" :size="14" :class="rotating ? 'animate-spin' : ''" /> Rotate encryption keys
           </button>
           <p v-if="rotation" class="rounded-lg border border-accent/30 bg-accent/5 px-3 py-2 text-xs">
-            v{{ rotation.previous_version }} to v{{ rotation.new_version }} ({{ rotation.kem_level }}),
+            v{{ rotation.previous_version }} to v{{ rotation.new_version }},
             {{ formatNumber(rotation.secrets_rewrapped) }} secrets re-encrypted.
             <span class="mt-1 block font-mono text-[11px] break-all text-muted">{{ rotation.kek_fingerprint }}</span>
           </p>
         </div>
       </section>
 
-      <section class="card flex flex-col">
+      <section class="card flex min-w-0 flex-col lg:col-span-2 xl:col-span-1">
         <div class="card-head">
-          <div class="flex items-center gap-2"><ShieldCheck :size="15" class="text-pq" /><p class="card-title">Audit chain</p></div>
-          <Badge :tone="status.audit.enabled ? 'pq' : 'warn'" mono>{{ status.audit.algorithm }}</Badge>
+          <div class="flex min-w-0 items-center gap-2"><ShieldCheck :size="15" class="shrink-0 text-muted" /><p class="card-title">Audit integrity</p></div>
+          <Badge :tone="status.audit.enabled ? 'accent' : 'neutral'">{{ status.audit.enabled ? 'Signed' : 'Hash chain only' }}</Badge>
         </div>
         <dl class="divide-y divide-line text-[13px]">
-          <div class="flex justify-between gap-3 px-4 py-2"><dt class="text-muted">Signatures</dt><dd>{{ status.audit.enabled ? 'On (FIPS 204)' : 'Off' }}</dd></div>
-          <div class="px-4 py-2">
-            <dt class="text-muted">Signing key</dt>
-            <dd class="mt-0.5 font-mono text-[11px] break-all">{{ status.audit.key_id ?? '-' }}</dd>
+          <div class="flex flex-wrap justify-between gap-x-3 gap-y-1 px-4 py-2.5"><dt class="text-muted">Hash chain</dt><dd>On</dd></div>
+          <div class="flex flex-wrap justify-between gap-x-3 gap-y-1 px-4 py-2.5">
+            <dt class="text-muted">Signatures</dt>
+            <dd class="min-w-0 font-mono text-xs break-all">{{ status.audit.enabled ? status.audit.algorithm : 'Off' }}</dd>
           </div>
           <div class="px-4 py-2.5">
-            <div class="flex justify-between text-[13px]">
+            <dt class="text-muted">Signing key</dt>
+            <dd class="mt-0.5 font-mono text-[11px] break-all text-fg/90">{{ status.audit.key_id ?? '-' }}</dd>
+          </div>
+          <div class="px-4 py-2.5">
+            <div class="flex justify-between gap-3 text-[13px]">
               <dt class="text-muted">Signed entries</dt>
               <dd class="num">{{ formatNumber(status.audit.entries_signed) }} / {{ formatNumber(status.audit.entries_total) }}</dd>
             </div>
             <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-raised" role="meter" aria-label="Signed entries" :aria-valuenow="Math.round(signedRatio)" aria-valuemin="0" aria-valuemax="100">
-              <div class="h-full rounded-full bg-pq" :style="{ width: `${signedRatio}%` }" />
+              <div class="h-full rounded-full bg-accent" :style="{ width: `${signedRatio}%` }" />
             </div>
           </div>
         </dl>
         <div class="mt-auto space-y-3 border-t border-line p-4">
           <button type="button" class="btn w-full" :disabled="verifying" @click="verify">
-            <component :is="verifying ? LoaderCircle : ShieldCheck" :size="14" :class="verifying ? 'animate-spin' : ''" /> Verify audit chain
+            <component :is="verifying ? LoaderCircle : ShieldCheck" :size="14" :class="verifying ? 'animate-spin' : ''" /> Verify audit log
           </button>
           <div v-if="verification" class="rounded-lg border px-3 py-2.5 text-xs" :class="verdict.box">
             <p class="flex items-center gap-1.5 font-medium" :class="verdict.text">
-              <component :is="verdict.icon" :size="14" />
+              <component :is="verdict.icon" :size="14" class="shrink-0" />
               {{ verdict.label }}
             </p>
             <p v-if="verification.valid && verification.unsigned_entries > 0" class="mt-1 text-warn">
               Some entries were written while signing was off. The hash chain covers them, but no signature does.
             </p>
-            <dl class="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5">
+            <dl class="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5">
               <dt class="text-faint">Entries</dt><dd class="num">{{ formatNumber(verification.entries_checked) }}</dd>
               <dt class="text-faint">Signatures</dt><dd class="num">{{ formatNumber(verification.signatures_verified) }}</dd>
               <dt class="text-faint">Unsigned</dt><dd class="num">{{ formatNumber(verification.unsigned_entries) }}</dd>
@@ -194,7 +190,7 @@ onMounted(load)
               <template v-if="verification.failure">
                 <dt class="text-faint">Reason</dt><dd class="break-words text-danger">{{ verification.failure }}</dd>
               </template>
-              <dt class="text-faint">Head</dt><dd class="font-mono text-[11px] break-all">{{ verification.head_hash ?? '-' }}</dd>
+              <dt class="text-faint">Head hash</dt><dd class="font-mono text-[11px] break-all">{{ verification.head_hash ?? '-' }}</dd>
               <dt class="text-faint">Checked</dt><dd>{{ formatDateTime(verification.verified_at) }}</dd>
             </dl>
           </div>
