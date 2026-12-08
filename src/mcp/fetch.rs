@@ -742,3 +742,348 @@ pub fn tool_schema() -> Value {
         "additionalProperties": false
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::mcp::search::tests::http_factory;
+
+    fn open_config() -> FetchConfig {
+        FetchConfig {
+            enabled: true,
+            allow_http: true,
+            max_redirects: 2,
+            ..FetchConfig::default()
+        }
+    }
+
+    /// A loopback-scope client, so pages can come from a local mock server.
+    fn loopback(config: &FetchConfig) -> GuardedHttpClient {
+        let mut options = HttpClientOptions::new(NetworkScope::Loopback);
+        options.request_timeout = Some(Duration::from_secs(10));
+        options.blocked_cidrs = parse_blocked_cidrs(&config.blocked_cidrs).expect("ranges");
+        http_factory().build(&options).expect("client")
+    }
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).expect("url")
+    }
+
+    async fn serve(server: &MockServer, route: &str, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    #[test]
+    fn targets_are_checked_before_connecting() {
+        let strict = FetchConfig::default();
+        assert!(strict.check_target(&url("https://example.org/")).is_ok());
+        for bad in [
+            "http://example.org/",
+            "ftp://example.org/",
+            "https://user:pw@example.org/",
+        ] {
+            assert!(strict.check_target(&url(bad)).is_err(), "{bad}");
+        }
+        let lists = FetchConfig {
+            blocked_domains: vec![".Example.com.".into(), "bad.org".into()],
+            ..FetchConfig::default()
+        }
+        .validated()
+        .expect("valid");
+        assert_eq!(lists.blocked_domains, [".example.com", "bad.org"]);
+        for blocked in [
+            "https://www.EXAMPLE.com./",
+            "https://example.com/",
+            "https://bad.org/",
+        ] {
+            let err = lists.check_target(&url(blocked)).expect_err(blocked);
+            assert!(matches!(err, AppError::NetworkBlocked(_)), "{blocked}");
+        }
+        for fine in ["https://sub.bad.org/", "https://notexample.com/"] {
+            assert!(lists.check_target(&url(fine)).is_ok(), "{fine}");
+        }
+        let only = FetchConfig {
+            allowed_domains: vec!["docs.rs".into()],
+            ..FetchConfig::default()
+        };
+        assert!(only.check_target(&url("https://docs.rs/x")).is_ok());
+        assert!(only.check_target(&url("https://crates.io/")).is_err());
+        assert!(only.check_target(&url("https://1.1.1.1/")).is_err());
+    }
+
+    #[test]
+    fn invalid_settings_are_refused() {
+        let base = FetchConfig::default;
+        let cases = [
+            FetchConfig {
+                blocked_cidrs: vec!["300.1.1.1".into()],
+                ..base()
+            },
+            FetchConfig {
+                allowed_domains: vec!["bad domain".into()],
+                ..base()
+            },
+            FetchConfig {
+                blocked_domains: vec!["10.0.0.1".into()],
+                ..base()
+            },
+            FetchConfig {
+                max_response_bytes: 10,
+                ..base()
+            },
+            FetchConfig {
+                max_output_chars: MAX_OUTPUT_CHARS + 1,
+                ..base()
+            },
+            FetchConfig {
+                timeout_ms: 61_000,
+                ..base()
+            },
+            FetchConfig {
+                max_redirects: 6,
+                ..base()
+            },
+        ];
+        for config in cases {
+            assert!(config.clone().validated().is_err(), "{config:?}");
+        }
+        let clamped = FetchConfig {
+            max_response_bytes: 1,
+            timeout_ms: u64::MAX,
+            ..base()
+        }
+        .clamped();
+        assert_eq!(clamped.max_response_bytes, 4096);
+        assert_eq!(clamped.timeout_ms, 60_000);
+    }
+
+    #[tokio::test]
+    async fn blocked_ranges_and_scope_apply_in_public_scope() {
+        let config = FetchConfig {
+            blocked_cidrs: vec!["8.8.8.0/24".into()],
+            ..open_config()
+        };
+        let client = config.client(&http_factory()).expect("client");
+        assert_eq!(client.scope(), NetworkScope::Public);
+        for target in [
+            "https://8.8.8.8/",
+            "https://[::ffff:8.8.8.8]/",
+            "https://[64:ff9b::808:808]/",
+            "https://10.0.0.1/",
+            "https://127.0.0.1/",
+            "http://169.254.169.254/latest",
+            "https://localhost/",
+        ] {
+            let err = fetch_with(&client, &config, target, None)
+                .await
+                .expect_err(target);
+            assert!(
+                matches!(err, AppError::NetworkBlocked(_)),
+                "{target}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn html_pages_become_readable_text() {
+        let server = MockServer::start().await;
+        let html = "<!doctype html><html><head><title>Kigi &amp; Docs</title>\
+            <style>body { color: red }</style><script>alert('x')</script></head>\
+            <body><!-- hidden --><h1>Main&nbsp;title</h1><p>First   para &lt;b&gt; \
+            &quot;quoted&quot; &#39;single&#39; &#x41;</p><ul><li>one</li><li>two</li></ul>\
+            <noscript>enable js</noscript><svg><text>logo</text></svg></body></html>";
+        serve(
+            &server,
+            "/page",
+            ResponseTemplate::new(200).set_body_raw(html, "text/html; charset=utf-8"),
+        )
+        .await;
+        let config = open_config();
+        let page = fetch_with(
+            &loopback(&config),
+            &config,
+            &format!("{}/page", server.uri()),
+            None,
+        )
+        .await
+        .expect("page");
+        assert_eq!(page.status, 200);
+        assert_eq!(page.content_type, "text/html");
+        assert_eq!(page.title.as_deref(), Some("Kigi & Docs"));
+        assert_eq!(
+            page.content,
+            "# Main title\n\nFirst para <b> \"quoted\" 'single' A\n\n- one\n- two"
+        );
+        assert!(!page.truncated);
+        let text = page.to_text();
+        assert!(
+            text.starts_with("Title: Kigi & Docs\nURL: http://127.0.0.1:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Status: 200\nContent-Type: text/html\n"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn binary_content_is_refused() {
+        let server = MockServer::start().await;
+        for (route, kind) in [
+            ("/img", "image/png"),
+            ("/bin", "application/octet-stream"),
+            ("/doc", "application/pdf"),
+            ("/movie", "video/mp4"),
+        ] {
+            serve(
+                &server,
+                route,
+                ResponseTemplate::new(200).set_body_raw(vec![0u8, 1, 2], kind),
+            )
+            .await;
+        }
+        serve(
+            &server,
+            "/json",
+            ResponseTemplate::new(200).set_body_raw("{\"a\":1}", "application/json"),
+        )
+        .await;
+        let config = open_config();
+        let client = loopback(&config);
+        for route in ["/img", "/bin", "/doc", "/movie"] {
+            let target = format!("{}{route}", server.uri());
+            let err = fetch_with(&client, &config, &target, None)
+                .await
+                .expect_err(route);
+            assert!(err.public_message().contains("not text"), "{route}: {err}");
+        }
+        let target = format!("{}/json", server.uri());
+        let page = fetch_with(&client, &config, &target, None)
+            .await
+            .expect("json");
+        assert_eq!(page.content, "{\"a\":1}");
+    }
+
+    #[tokio::test]
+    async fn bodies_and_text_are_capped() {
+        let server = MockServer::start().await;
+        let body = "word ".repeat(4_000);
+        serve(
+            &server,
+            "/long",
+            ResponseTemplate::new(200).set_body_raw(body, "text/plain"),
+        )
+        .await;
+        let config = FetchConfig {
+            max_response_bytes: 4096,
+            max_output_chars: 1000,
+            ..open_config()
+        };
+        let client = loopback(&config);
+        let target = format!("{}/long", server.uri());
+        let page = fetch_with(&client, &config, &target, None)
+            .await
+            .expect("page");
+        assert_eq!(page.bytes_read, 4096);
+        assert!(page.truncated);
+        assert!(page.content.chars().count() <= 1000);
+        assert!(page.content.ends_with("word"), "cut at a word boundary");
+        let short = fetch_with(&client, &config, &target, Some(600))
+            .await
+            .expect("page");
+        assert!(short.content.chars().count() <= 600);
+        let capped = fetch_with(&client, &config, &target, Some(50_000))
+            .await
+            .expect("page");
+        assert!(
+            capped.content.chars().count() <= 1000,
+            "the admin limit wins"
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_hops_are_checked_again() {
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        let redirect = |to: String| ResponseTemplate::new(302).insert_header("Location", to);
+        serve(&server, "/ok", redirect("/final".into())).await;
+        serve(
+            &server,
+            "/final",
+            ResponseTemplate::new(200).set_body_raw("done", "text/plain"),
+        )
+        .await;
+        serve(
+            &server,
+            "/to-blocked-range",
+            redirect(format!("http://127.0.0.2:{port}/final")),
+        )
+        .await;
+        serve(&server, "/to-private", redirect("http://10.0.0.1/".into())).await;
+        serve(
+            &server,
+            "/to-blocked-domain",
+            redirect("http://evil.example.com/".into()),
+        )
+        .await;
+        serve(&server, "/loop", redirect("/loop".into())).await;
+        let config = FetchConfig {
+            blocked_cidrs: vec!["127.0.0.2".into()],
+            blocked_domains: vec![".example.com".into()],
+            ..open_config()
+        };
+        let client = loopback(&config);
+        let at = |route: &str| format!("{}{route}", server.uri());
+
+        let page = fetch_with(&client, &config, &at("/ok"), None)
+            .await
+            .expect("followed");
+        assert_eq!(page.content, "done");
+        assert!(page.url.ends_with("/final"), "{}", page.url);
+        for route in ["/to-blocked-range", "/to-private", "/to-blocked-domain"] {
+            let err = fetch_with(&client, &config, &at(route), None)
+                .await
+                .expect_err(route);
+            assert!(matches!(err, AppError::NetworkBlocked(_)), "{route}: {err}");
+        }
+        let err = fetch_with(&client, &config, &at("/loop"), None)
+            .await
+            .expect_err("too many hops");
+        assert!(
+            err.public_message().contains("at most 2 redirects"),
+            "{err}"
+        );
+        let none = FetchConfig {
+            max_redirects: 0,
+            ..config.clone()
+        };
+        let err = fetch_with(&client, &none, &at("/ok"), None)
+            .await
+            .expect_err("redirects disabled");
+        assert!(err.public_message().contains("redirects to"), "{err}");
+    }
+
+    #[test]
+    fn html_extraction_handles_markup_edge_cases() {
+        assert_eq!(
+            decode_entities("a &amp;&lt;&gt; &#8364; &unknown; &"),
+            "a &<> € &unknown; &"
+        );
+        assert_eq!(decode_entities("&#0; &#xZZ;"), "&#0; &#xZZ;");
+        let html = "<head><title>T</title><body><p>a<br>b</p><pre>x\n  y</pre>\
+                    <script type=\"a>b\">no</script><svg/><p>after</p>";
+        assert_eq!(html_to_text(html), "a\nb\n\nx\n  y\n\nafter");
+        assert_eq!(html_title(html).as_deref(), Some("T"));
+        assert_eq!(html_title("<p>none</p>"), None);
+        assert_eq!(html_to_text("1 < 2 and <3"), "1 < 2 and <3");
+        assert_eq!(clip_chars("abc", 5), ("abc".to_owned(), false));
+        assert_eq!(clip_chars("abcdef", 3), ("abc".to_owned(), true));
+    }
+}
