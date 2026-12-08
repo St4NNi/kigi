@@ -7,12 +7,12 @@ use axum::{Json, Router};
 use serde_json::json;
 
 use crate::api::authn::{ApiJson, audit_event, record_audit};
-use crate::api::dto::identity::{ChangePasswordRequest, MeResponse, UserSummary};
+use crate::api::dto::identity::{ChangePasswordRequest, MeResponse, PolicySummary, UserSummary};
 use crate::api::errors::ApiError;
 use crate::api::extract::{RequestContext, RequireSession};
-use crate::auth::local;
 use crate::auth::principal::AuthVia;
 use crate::auth::session::AuthMethod;
+use crate::auth::{apikey, local};
 use crate::db::{sessions, users};
 use crate::error::AppError;
 use crate::state::{AppState, AuditOutcome};
@@ -41,9 +41,12 @@ async fn me(
     let method = sessions::find_active(&state.db, session_hash(&principal.via)?, now)
         .await?
         .map_or(AuthMethod::Local, |session| session.auth_method());
+    // The console shows the key lifetime limit that applies, global or policy.
+    let mut policy = PolicySummary::from(principal.policy.as_ref());
+    policy.api_key_max_ttl_secs = apikey::max_ttl_for(&state, &principal.policy).await?;
     Ok(Json(MeResponse {
         user: UserSummary::new(&user, &principal.policy.id, method),
-        policy: principal.policy.as_ref().into(),
+        policy,
         csrf_token: principal.csrf_token().unwrap_or_default().to_owned(),
     }))
 }
@@ -93,11 +96,14 @@ async fn change_password(
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use crate::api::authn::http_testing::{call, sign_in};
+    use crate::auth::apikey::AuthSettings;
     use crate::auth::principal::UserRole;
-    use crate::auth::session::testing::{self, PASSWORD};
+    use crate::auth::session::testing::{self, PASSWORD, T0};
+    use crate::db::policies;
+    use crate::ids::{DEFAULT_POLICY_ID, PolicyId};
 
     #[tokio::test]
     async fn me_returns_profile_policy_and_csrf() {
@@ -118,6 +124,34 @@ mod tests {
         let anonymous = call(state, Method::GET, "/api/portal/me", None, None).await;
         assert_eq!(anonymous.status, 401);
         assert_eq!(anonymous.json["error"]["code"], "unauthorized");
+    }
+
+    #[tokio::test]
+    async fn me_returns_the_tighter_key_lifetime_limit() {
+        const DAY: i64 = 86_400;
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let user = testing::user(state, "xena", UserRole::User).await;
+        let browser = sign_in(state, &user).await;
+        let limit = || async {
+            let me = call(state, Method::GET, "/api/portal/me", Some(&browser), None).await;
+            me.json["policy"]["api_key_max_ttl_secs"].clone()
+        };
+        assert_eq!(limit().await, Value::Null);
+        let global = |max: i64| AuthSettings {
+            api_key_max_ttl_secs: Some(max),
+        };
+        global(180 * DAY).save(state).await.expect("save");
+        assert_eq!(limit().await, 180 * DAY, "global limit only");
+        let id = PolicyId::from(DEFAULT_POLICY_ID);
+        policies::update(&state.db, T0, &id, |fields| {
+            fields.api_key_max_ttl_secs = Some(30 * DAY);
+        })
+        .await
+        .expect("policy");
+        assert_eq!(limit().await, 30 * DAY, "the policy limit is tighter");
+        global(DAY).save(state).await.expect("save");
+        assert_eq!(limit().await, DAY, "the global limit is tighter");
     }
 
     #[tokio::test]

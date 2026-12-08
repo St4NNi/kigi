@@ -1,5 +1,6 @@
 //! Admin console API (`/api/admin/*`).
 
+pub mod auth;
 pub mod backends;
 pub mod fetch;
 pub mod mcp;
@@ -19,6 +20,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(users::routes())
         .merge(oidc::routes())
+        .merge(auth::routes())
         .merge(policies::routes())
         .merge(usage::routes())
         .merge(backends::routes())

@@ -19,6 +19,8 @@ const ADMIN_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/admin/oidc"),
     ("PUT", "/api/admin/oidc"),
     ("POST", "/api/admin/oidc/test"),
+    ("GET", "/api/admin/auth/settings"),
+    ("PUT", "/api/admin/auth/settings"),
     ("GET", "/api/admin/policies"),
     ("POST", "/api/admin/policies"),
     ("PATCH", "/api/admin/policies/x"),

@@ -125,12 +125,13 @@ fn narrow(value: Option<i64>, policy: Option<i64>, what: &str) -> Result<Option<
     }
 }
 
-/// Requested TTL capped by the policy; the policy maximum is the default.
-fn key_ttl(policy: &PolicySnapshot, ttl: Option<i64>) -> Result<Option<i64>, AppError> {
-    match (ttl, policy.api_key_max_ttl_secs) {
+/// Requested TTL capped by the global and policy limit, which is also the
+/// default.
+fn key_ttl(max_ttl: Option<i64>, ttl: Option<i64>) -> Result<Option<i64>, AppError> {
+    match (ttl, max_ttl) {
         (Some(ttl), _) if ttl <= 0 => Err(AppError::bad_request("ttl_secs must be positive")),
         (Some(ttl), Some(max)) if ttl > max => Err(AppError::bad_request(format!(
-            "ttl_secs exceeds your policy maximum of {max} seconds"
+            "ttl_secs exceeds the maximum key lifetime of {max} seconds"
         ))),
         (None, max) => Ok(max),
         (ttl, _) => Ok(ttl),
@@ -150,6 +151,7 @@ struct KeyFields {
 
 fn validated_fields(
     policy: &PolicySnapshot,
+    max_ttl: Option<i64>,
     request: CreateKeyRequest,
     now: i64,
 ) -> Result<KeyFields, AppError> {
@@ -181,7 +183,7 @@ fn validated_fields(
         model_patterns: validate_patterns(policy, request.model_patterns)?,
         mcp_servers: validate_servers(request.mcp_servers)?,
         limits,
-        expires_at: key_ttl(policy, request.ttl_secs)?.map(|ttl| now.saturating_add(ttl)),
+        expires_at: key_ttl(max_ttl, request.ttl_secs)?.map(|ttl| now.saturating_add(ttl)),
     })
 }
 
@@ -223,7 +225,8 @@ async fn create(
     ApiJson(request): ApiJson<CreateKeyRequest>,
 ) -> Result<Response, ApiError> {
     let now = state.clock.now_unix();
-    let fields = validated_fields(&principal.policy, request, now)?;
+    let max_ttl = apikey::max_ttl_for(&state, &principal.policy).await?;
+    let fields = validated_fields(&principal.policy, max_ttl, request, now)?;
     let (spec, secret) = mint(&state, &principal.user_id, fields);
     let row = keys::create(&state.db, &spec, principal.policy.max_api_keys, now).await?;
     let event = audit_event(&principal, &ctx, "api_key.create", AuditOutcome::Success)
@@ -303,7 +306,7 @@ async fn rotate(
         (v, _) => v,
     };
     let original_ttl = old.expires_at.map(|at| at - old.created_at);
-    let ttl = match (original_ttl, policy.api_key_max_ttl_secs) {
+    let ttl = match (original_ttl, apikey::max_ttl_for(&state, policy).await?) {
         (Some(ttl), Some(max)) => Some(ttl.min(max)),
         (None, max) => max,
         (ttl, None) => ttl,
@@ -350,6 +353,7 @@ mod tests {
 
     use super::*;
     use crate::api::authn::http_testing::{Browser, call, sign_in};
+    use crate::auth::apikey::AuthSettings;
     use crate::auth::principal::UserRole;
     use crate::auth::session::testing::{self, T0, TestState};
     use crate::db::users::{self, UserPatch, UserRow};
@@ -495,6 +499,109 @@ mod tests {
         assert_eq!(status, 201);
         let (status, limit) = create_key(state, &browser, json!({ "name": "three" })).await;
         assert_eq!(status, 403, "{limit}");
+    }
+
+    const DAY: i64 = 86_400;
+
+    async fn global_max(state: &AppState, max: Option<i64>) {
+        let settings = AuthSettings {
+            api_key_max_ttl_secs: max,
+        };
+        settings.save(state).await.expect("save");
+    }
+
+    async fn rotate_key(state: &AppState, browser: &Browser, id: &Value) -> Value {
+        let id = id.as_str().expect("id");
+        let path = format!("/api/portal/keys/{id}/rotate");
+        let reply = call(state, Method::POST, &path, Some(browser), None).await;
+        assert_eq!(reply.status, 201, "{:?}", reply.json);
+        reply.json
+    }
+
+    #[tokio::test]
+    async fn the_global_lifetime_limit_caps_new_keys() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let user = testing::user(state, "gina", UserRole::User).await;
+        let browser = sign_in(state, &user).await;
+        global_max(state, Some(180 * DAY)).await;
+        let (status, reply) = create_key(
+            state,
+            &browser,
+            json!({ "name": "k", "ttl_secs": 181 * DAY }),
+        )
+        .await;
+        assert_eq!(status, 400, "{reply}");
+        let (status, exact) = create_key(
+            state,
+            &browser,
+            json!({ "name": "k", "ttl_secs": 180 * DAY }),
+        )
+        .await;
+        assert_eq!(status, 201);
+        assert_eq!(exact["key"]["expires_at"], T0 + 180 * DAY);
+        let (status, default) = create_key(state, &browser, json!({ "name": "k" })).await;
+        assert_eq!(status, 201);
+        assert_eq!(
+            default["key"]["expires_at"],
+            T0 + 180 * DAY,
+            "the limit is the default"
+        );
+
+        let tight = limited_user(&ctx).await;
+        let browser = sign_in(state, &tight).await;
+        let (status, _) =
+            create_key(state, &browser, json!({ "name": "k", "ttl_secs": 3601 })).await;
+        assert_eq!(status, 400, "the policy limit is tighter");
+        let (_, created) = create_key(state, &browser, json!({ "name": "k" })).await;
+        assert_eq!(created["key"]["expires_at"], T0 + 3600);
+        global_max(state, Some(1800)).await;
+        let (status, _) =
+            create_key(state, &browser, json!({ "name": "k", "ttl_secs": 3600 })).await;
+        assert_eq!(status, 400, "the global limit is tighter");
+        let (_, created) = create_key(state, &browser, json!({ "name": "k" })).await;
+        assert_eq!(created["key"]["expires_at"], T0 + 1800);
+    }
+
+    #[tokio::test]
+    async fn rotation_applies_the_tighter_lifetime_limit() {
+        let ctx = testing::state().await;
+        let state = &ctx.state;
+        let user = testing::user(state, "hugo", UserRole::User).await;
+        let browser = sign_in(state, &user).await;
+        let (_, forever) = create_key(state, &browser, json!({ "name": "forever" })).await;
+        assert_eq!(forever["key"]["expires_at"], Value::Null);
+        let (_, year) = create_key(
+            state,
+            &browser,
+            json!({ "name": "y", "ttl_secs": 365 * DAY }),
+        )
+        .await;
+        global_max(state, Some(180 * DAY)).await;
+        let rotated = rotate_key(state, &browser, &forever["key"]["id"]).await;
+        assert_eq!(rotated["key"]["expires_at"], T0 + 180 * DAY);
+        let rotated = rotate_key(state, &browser, &year["key"]["id"]).await;
+        assert_eq!(rotated["key"]["expires_at"], T0 + 180 * DAY);
+
+        let default_policy = PolicyId::from(crate::ids::DEFAULT_POLICY_ID);
+        crate::db::policies::update(&state.db, T0, &default_policy, |fields| {
+            fields.api_key_max_ttl_secs = Some(30 * DAY);
+        })
+        .await
+        .expect("policy");
+        let rotated = rotate_key(state, &browser, &rotated["key"]["id"]).await;
+        assert_eq!(
+            rotated["key"]["expires_at"],
+            T0 + 30 * DAY,
+            "the policy limit is tighter"
+        );
+        global_max(state, Some(7 * DAY)).await;
+        let rotated = rotate_key(state, &browser, &rotated["key"]["id"]).await;
+        assert_eq!(
+            rotated["key"]["expires_at"],
+            T0 + 7 * DAY,
+            "the global limit is tighter"
+        );
     }
 
     #[tokio::test]

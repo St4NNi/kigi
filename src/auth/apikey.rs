@@ -11,12 +11,13 @@ use std::time::Duration;
 
 use http::{HeaderMap, header};
 use moka::future::Cache;
+use serde::{Deserialize, Serialize};
 
 use super::principal::{AuthVia, KeyScope, PolicySnapshot, Principal, UserRole, UserStatus};
 use crate::crypto::token::{api_key_digest, looks_like_api_key};
-use crate::db::Db;
 use crate::db::keys::{self, ApiKeyRow};
 use crate::db::users;
+use crate::db::{Db, SettingsRepo};
 use crate::error::AppError;
 use crate::ids::{ApiKeyId, McpServerId, UserId};
 use crate::state::AppState;
@@ -217,6 +218,65 @@ pub async fn invalidate_row(key: &ApiKeyRow) {
     }
 }
 
+/// `settings` key of the admin-set [`AuthSettings`].
+pub const SETTINGS_KEY: &str = "auth.api_key_max_ttl_secs";
+
+/// Global API key settings (`GET/PUT /api/admin/auth/settings`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthSettings {
+    /// Longest lifetime of a new or rotated key under every policy.
+    pub api_key_max_ttl_secs: Option<i64>,
+}
+
+impl AuthSettings {
+    /// The stored settings, or `[auth]` from the configuration while none are
+    /// stored. A stored `null` clears a configured limit.
+    pub async fn load(state: &AppState) -> Result<Self, AppError> {
+        let stored = SettingsRepo::new(state.db.clone(), state.clock.clone())
+            .get_json::<Self>(SETTINGS_KEY)
+            .await?;
+        Ok(stored.unwrap_or(Self {
+            api_key_max_ttl_secs: state.config.auth.api_key_max_ttl_secs,
+        }))
+    }
+
+    pub async fn save(&self, state: &AppState) -> Result<(), AppError> {
+        SettingsRepo::new(state.db.clone(), state.clock.clone())
+            .set_json(SETTINGS_KEY, self)
+            .await
+    }
+
+    pub fn validated(self) -> Result<Self, AppError> {
+        if self.api_key_max_ttl_secs.is_some_and(|ttl| ttl <= 0) {
+            return Err(AppError::bad_request(
+                "api_key_max_ttl_secs must be positive",
+            ));
+        }
+        Ok(self)
+    }
+}
+
+/// The tighter of the global and the policy key lifetime limit.
+pub fn effective_api_key_max_ttl(global: Option<i64>, policy: Option<i64>) -> Option<i64> {
+    match (global, policy) {
+        (Some(global), Some(policy)) => Some(global.min(policy)),
+        (global, policy) => global.or(policy),
+    }
+}
+
+/// The key lifetime limit that applies to a user of `policy`.
+pub async fn max_ttl_for(
+    state: &AppState,
+    policy: &PolicySnapshot,
+) -> Result<Option<i64>, AppError> {
+    let global = AuthSettings::load(state).await?.api_key_max_ttl_secs;
+    Ok(effective_api_key_max_ttl(
+        global,
+        policy.api_key_max_ttl_secs,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use http::HeaderValue;
@@ -281,6 +341,23 @@ mod tests {
         );
         assert_eq!(presented_key(&headers), Some("kigi_z"));
         assert_eq!(presented_key(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn the_tighter_lifetime_limit_wins() {
+        let six_months = Some(180 * 86_400);
+        let thirty_days = Some(30 * 86_400);
+        assert_eq!(effective_api_key_max_ttl(None, None), None);
+        assert_eq!(effective_api_key_max_ttl(six_months, None), six_months);
+        assert_eq!(effective_api_key_max_ttl(None, thirty_days), thirty_days);
+        assert_eq!(
+            effective_api_key_max_ttl(six_months, thirty_days),
+            thirty_days
+        );
+        assert_eq!(
+            effective_api_key_max_ttl(thirty_days, six_months),
+            thirty_days
+        );
     }
 
     #[tokio::test]

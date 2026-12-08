@@ -132,6 +132,9 @@ impl Config {
         {
             return invalid("auth.session_absolute_secs must be >= auth.session_idle_secs > 0");
         }
+        if self.auth.api_key_max_ttl_secs.is_some_and(|ttl| ttl <= 0) {
+            return invalid("auth.api_key_max_ttl_secs must be positive");
+        }
         if self.inference.max_frame_bytes == 0
             || self.inference.max_response_bytes < self.inference.max_frame_bytes
         {
@@ -213,6 +216,18 @@ mod tests {
         let private_http =
             format!("{oidc}issuer_url = \"http://idp.internal\"\nnetwork_scope = \"private\"\n");
         Config::from_toml_str(&private_http).expect("private http issuer");
+    }
+
+    #[test]
+    fn rejects_a_non_positive_key_lifetime() {
+        for value in ["0", "-1"] {
+            let text = format!("[auth]\napi_key_max_ttl_secs = {value}\n");
+            let err = Config::from_toml_str(&text).expect_err("non-positive lifetime");
+            assert!(err.to_string().contains("api_key_max_ttl_secs"), "{err}");
+        }
+        let config =
+            Config::from_toml_str("[auth]\napi_key_max_ttl_secs = 15552000\n").expect("six months");
+        assert_eq!(config.auth.api_key_max_ttl_secs, Some(15_552_000));
     }
 
     #[test]

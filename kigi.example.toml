@@ -69,6 +69,10 @@ local_login = "enabled"
 session_idle_secs = 28800
 session_absolute_secs = 604800
 password_min_length = 12
+# Longest lifetime of a new or rotated API key under every policy, in seconds.
+# Unset means no global limit. A policy can set a shorter limit, and a value
+# saved in the console replaces this one. Six months:
+# api_key_max_ttl_secs = 15552000
 
 [oidc]
 # Single sign-on. These values seed the OIDC settings; the Admin UI can

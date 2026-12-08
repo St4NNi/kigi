@@ -244,6 +244,9 @@ pub struct AuthConfig {
     pub session_idle_secs: u64,
     pub session_absolute_secs: u64,
     pub password_min_length: usize,
+    /// Longest lifetime of a new or rotated API key under every policy. An
+    /// admin setting saved in the console replaces it.
+    pub api_key_max_ttl_secs: Option<i64>,
 }
 
 impl Default for AuthConfig {
@@ -253,6 +256,7 @@ impl Default for AuthConfig {
             session_idle_secs: 8 * 3600,
             session_absolute_secs: 7 * 24 * 3600,
             password_min_length: 12,
+            api_key_max_ttl_secs: None,
         }
     }
 }

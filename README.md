@@ -263,6 +263,8 @@ Register `https://kigi.example.com/auth/oidc/callback` as the redirect URI at yo
 
 Quotas are attached to policies. Create policies under **Users and quotas** with model patterns, requests and tokens per minute, concurrency, maximum output tokens, daily and monthly budgets and MCP access. Then map identity provider groups to policies under **OIDC and authentication**. When a user is in several mapped groups, the first group in name order wins.
 
+API keys can have a maximum lifetime. Set a global limit for every policy under **Users and quotas**, on the **Policies** tab, or seed it with `api_key_max_ttl_secs` in `[auth]` (in seconds, for example `15552000` for six months). A policy can set a shorter limit. The tighter limit applies to new and rotated keys, and keys created without an expiry get the limit as their lifetime. Existing keys keep their expiry until they are rotated.
+
 The `[oidc]` section seeds the settings on the first start. Once an administrator saves single sign-on settings in the console, the stored settings take precedence.
 
 `local_login` accepts `enabled`, `admin_only` and `disabled`. Before you disable local login, sign in once through single sign-on with an account in `admin_groups`. `admin_only` keeps a local administrator account for emergencies.
