@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 128" width="320" height="128" role="img" aria-labelledby="kigi-logo-title">
+  <title id="kigi-logo-title">Kigi</title>
+  <style>
+    .kigi-word { stroke: #111620; }
+    .kigi-dot { fill: #059669; }
+    @media (prefers-color-scheme: dark) {
+      .kigi-word { stroke: #e3e7ef; }
+      .kigi-dot { fill: #10b981; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="kigi-logo-tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#10b981"/>
+      <stop offset="1" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#kigi-logo-tile)"/>
+  <g fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M64 91V28M64 84C64 64 34 70 34 50M64 70C64 56 94 58 94 40"/>
+    <circle cx="64" cy="100" r="9"/>
+  </g>
+  <g fill="#ffffff">
+    <circle cx="34" cy="50" r="10"/>
+    <circle cx="64" cy="28" r="10"/>
+    <circle cx="94" cy="40" r="10"/>
+  </g>
+  <g class="kigi-word" fill="none" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M168 27V87M196 53 168 77M180 67 198 87"/>
+    <path d="M222 58V87"/>
+    <circle cx="258" cy="70" r="17"/>
+    <path d="M275 53V95A17 17 0 0 1 243.3 103.5"/>
+    <path d="M299 58V87"/>
+  </g>
+  <g class="kigi-dot">
+    <circle cx="222" cy="34" r="7"/>
+    <circle cx="299" cy="34" r="7"/>
+  </g>
+</svg>
