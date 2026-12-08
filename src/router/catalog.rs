@@ -1,8 +1,8 @@
 //! `ArcSwap` snapshot of backends, models, routes and prices, plus the live
-//! state of each backend (breaker, in-flight calls, loaded models, health),
-//! which survives reloads.
+//! state of each backend (breaker, in-flight calls, loaded models, health,
+//! output throughput), which survives reloads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -56,6 +56,7 @@ pub struct BackendRuntime {
     max_concurrency: AtomicU32,
     loaded: Mutex<Vec<LoadedModelInfo>>,
     health: Mutex<Option<HealthStatus>>,
+    pub throughput: ThroughputMeter,
 }
 
 impl BackendRuntime {
@@ -66,6 +67,7 @@ impl BackendRuntime {
             max_concurrency: AtomicU32::new(0),
             loaded: Mutex::new(Vec::new()),
             health: Mutex::new(None),
+            throughput: ThroughputMeter::new(),
         }
     }
 
@@ -124,6 +126,105 @@ pub struct InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.runtime.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Seconds of per-second output totals a backend keeps.
+const WINDOW_SECS: i64 = 60;
+/// Recent seconds that count for the live throughput.
+const LIVE_SECS: i64 = 10;
+/// Completed calls the per-request average covers.
+const SPEED_SAMPLES: usize = 64;
+
+/// Output speed of one backend, summed over all calls of all users.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BackendThroughput {
+    /// Calls running on the backend now.
+    pub in_flight: u32,
+    /// Output tokens per second from the first busy second of the last 10
+    /// seconds until now; 0 after 10 idle seconds.
+    pub live_tokens_per_sec: f64,
+    /// Output tokens of the last 60 seconds, divided by 60.
+    pub window_tokens_per_sec_60s: f64,
+    /// Mean generation speed of the last 64 completed calls.
+    pub avg_request_tokens_per_sec: Option<f64>,
+}
+
+/// Output tokens per Unix second over the last minute, plus the generation
+/// speeds of recent completed calls. Its memory is fixed.
+pub struct ThroughputMeter {
+    state: Mutex<MeterState>,
+}
+
+struct MeterState {
+    /// `(second, tokens)`, indexed by the second modulo [`WINDOW_SECS`].
+    seconds: [(i64, u64); WINDOW_SECS as usize],
+    /// Tokens per second of recent completed calls, oldest first.
+    speeds: VecDeque<f64>,
+}
+
+impl ThroughputMeter {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(MeterState {
+                seconds: [(i64::MIN, 0); WINDOW_SECS as usize],
+                speeds: VecDeque::with_capacity(SPEED_SAMPLES),
+            }),
+        }
+    }
+
+    /// Adds output tokens emitted during the Unix second `now`.
+    pub fn record_tokens(&self, now: i64, tokens: u64) {
+        let index = usize::try_from(now.rem_euclid(WINDOW_SECS)).unwrap_or(0);
+        let mut state = lock(&self.state);
+        let slot = &mut state.seconds[index];
+        if slot.0 != now {
+            *slot = (now, 0);
+        }
+        slot.1 = slot.1.saturating_add(tokens);
+    }
+
+    /// Adds the speed of one completed call. A call without output tokens
+    /// or duration has no speed and is skipped.
+    pub fn record_sample(&self, output_tokens: u64, duration_ms: u64) {
+        if output_tokens == 0 || duration_ms == 0 {
+            return;
+        }
+        let speed = output_tokens as f64 * 1000.0 / duration_ms as f64;
+        let mut state = lock(&self.state);
+        if state.speeds.len() == SPEED_SAMPLES {
+            state.speeds.pop_front();
+        }
+        state.speeds.push_back(speed);
+    }
+
+    /// The speeds as seen at the Unix second `now`.
+    pub fn read(&self, now: i64, in_flight: u32) -> BackendThroughput {
+        let state = lock(&self.state);
+        let (mut live, mut live_span, mut minute) = (0u64, 0i64, 0u64);
+        for &(second, tokens) in &state.seconds {
+            let age = now.saturating_sub(second);
+            if !(0..WINDOW_SECS).contains(&age) {
+                continue;
+            }
+            minute = minute.saturating_add(tokens);
+            if age < LIVE_SECS && tokens > 0 {
+                live = live.saturating_add(tokens);
+                live_span = live_span.max(age + 1);
+            }
+        }
+        let speeds = &state.speeds;
+        BackendThroughput {
+            in_flight,
+            live_tokens_per_sec: if live_span > 0 {
+                live as f64 / live_span as f64
+            } else {
+                0.0
+            },
+            window_tokens_per_sec_60s: minute as f64 / WINDOW_SECS as f64,
+            avg_request_tokens_per_sec: (!speeds.is_empty())
+                .then(|| speeds.iter().sum::<f64>() / speeds.len() as f64),
+        }
     }
 }
 
@@ -276,6 +377,19 @@ impl RouterCatalog {
         lock(&self.runtimes)
             .get(id)
             .map(|runtime| runtime.loaded_models())
+            .unwrap_or_default()
+    }
+
+    /// The live state of a backend in the catalog, without creating one.
+    pub(crate) fn known_runtime(&self, id: &BackendId) -> Option<Arc<BackendRuntime>> {
+        lock(&self.runtimes).get(id).cloned()
+    }
+
+    /// Calls in flight and output speed of a backend; zero when unknown.
+    pub fn throughput(&self, id: &BackendId) -> BackendThroughput {
+        let now = self.clock.now_unix();
+        self.known_runtime(id)
+            .map(|runtime| runtime.throughput.read(now, runtime.in_flight()))
             .unwrap_or_default()
     }
 
@@ -446,6 +560,8 @@ pub(crate) mod testing {
         pub models: Mutex<Vec<DiscoveredModel>>,
         pub loaded: Mutex<Vec<LoadedModelInfo>>,
         pub down: AtomicBool,
+        /// Frames every chat call streams; one text delta when empty.
+        pub reply: Mutex<Vec<StreamFrame>>,
     }
 
     impl Default for Behavior {
@@ -458,6 +574,7 @@ pub(crate) mod testing {
                 models: Mutex::new(Vec::new()),
                 loaded: Mutex::new(Vec::new()),
                 down: AtomicBool::new(false),
+                reply: Mutex::new(Vec::new()),
             }
         }
     }
@@ -538,7 +655,11 @@ pub(crate) mod testing {
         async fn chat(&self, call: ChatCall) -> Result<ChatStream, ProviderError> {
             lock(&self.behavior.passthrough).push(call.passthrough);
             self.behavior.next()?;
-            Ok(text_stream())
+            let reply = lock(&self.behavior.reply).clone();
+            if reply.is_empty() {
+                return Ok(text_stream());
+            }
+            Ok(Box::pin(stream::iter(reply.into_iter().map(Ok))))
         }
 
         async fn complete(&self, call: CompleteCall) -> Result<ChatStream, ProviderError> {

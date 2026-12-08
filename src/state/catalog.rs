@@ -186,6 +186,18 @@ pub trait ModelCatalog: Send + Sync {
 
     /// Reloads backends, models, routes and prices from the database.
     async fn reload(&self) -> Result<(), AppError>;
+
+    /// Output tokens a backend just streamed, recorded live by every call.
+    fn record_output_tokens(&self, _backend_id: &BackendId, _tokens: u64) {}
+
+    /// Final output tokens and generation time of one completed call.
+    fn record_generation_sample(
+        &self,
+        _backend_id: &BackendId,
+        _output_tokens: u64,
+        _duration_ms: u64,
+    ) {
+    }
 }
 
 #[cfg(test)]

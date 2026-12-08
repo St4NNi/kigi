@@ -13,7 +13,7 @@ use super::select::Candidate;
 use crate::auth::principal::Principal;
 use crate::db::models::RouteRecord;
 use crate::error::AppError;
-use crate::ids::RouteId;
+use crate::ids::{BackendId, RouteId};
 use crate::llm::{
     ChatRequest, ChatStream, CompleteRequest, EmbedRequest, ModelKind, OriginBody, ProviderError,
 };
@@ -331,6 +331,25 @@ impl ModelCatalog for RouterCatalog {
     async fn reload(&self) -> Result<(), AppError> {
         self.reload_snapshot().await
     }
+
+    fn record_output_tokens(&self, backend_id: &BackendId, tokens: u64) {
+        if let Some(runtime) = self.known_runtime(backend_id) {
+            runtime
+                .throughput
+                .record_tokens(self.clock().now_unix(), tokens);
+        }
+    }
+
+    fn record_generation_sample(
+        &self,
+        backend_id: &BackendId,
+        output_tokens: u64,
+        duration_ms: u64,
+    ) {
+        if let Some(runtime) = self.known_runtime(backend_id) {
+            runtime.throughput.record_sample(output_tokens, duration_ms);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -344,6 +363,7 @@ mod tests {
     use crate::ids::RequestId;
     use crate::llm::{Dialect, LoadedModelInfo};
     use crate::net::NetworkScope;
+    use crate::router::catalog::BackendThroughput;
     use crate::router::catalog::testing::{Harness, T0, principal};
     use crate::state::PriceTier;
 
@@ -741,5 +761,108 @@ mod tests {
         let listed = h.router.list_models(&user).await.expect("list");
         assert!(!listed[0].loaded, "unload time passed");
         assert_eq!(h.router.runtime(&local.id).in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn throughput_adds_up_concurrent_calls_on_one_backend() {
+        let h = Harness::new().await;
+        let gpu = h.backend("gpu", NetworkScope::Loopback).await;
+        let record = h.model("shared", ModelKind::Chat).await;
+        h.route(&record, &gpu).await;
+        h.reload().await;
+        let user = principal(UserRole::User, &["*"]);
+        let model = h
+            .router
+            .resolve(&user, "shared", ModelKind::Chat)
+            .await
+            .expect("model");
+
+        h.router.record_output_tokens(&gpu.id, 16);
+        assert_eq!(h.router.throughput(&gpu.id).live_tokens_per_sec, 16.0);
+        h.clock.advance(10);
+        assert_eq!(h.router.throughput(&gpu.id).live_tokens_per_sec, 0.0);
+
+        let mut streams = Vec::new();
+        for _ in 0..3 {
+            let routed = h
+                .router
+                .open_chat(&model, ChatRequest::default(), &ctx(false))
+                .await
+                .expect("open");
+            streams.push(routed);
+        }
+        // Three users get 16 tokens per second each for two seconds.
+        for routed in &streams {
+            h.router.record_output_tokens(&routed.target.backend_id, 16);
+        }
+        h.clock.advance(1);
+        for routed in &streams {
+            h.router.record_output_tokens(&routed.target.backend_id, 16);
+        }
+        for _ in &streams {
+            h.router.record_generation_sample(&gpu.id, 32, 2_000);
+        }
+        assert_eq!(
+            h.router.throughput(&gpu.id),
+            BackendThroughput {
+                in_flight: 3,
+                live_tokens_per_sec: 48.0,
+                window_tokens_per_sec_60s: (16.0 + 96.0) / 60.0,
+                avg_request_tokens_per_sec: Some(16.0),
+            }
+        );
+        drop(streams);
+        assert_eq!(h.router.throughput(&gpu.id).in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn live_throughput_decays_to_zero_when_idle() {
+        let h = Harness::new().await;
+        let gpu = h.backend("gpu", NetworkScope::Loopback).await;
+        h.reload().await;
+        let live = || h.router.throughput(&gpu.id).live_tokens_per_sec;
+        h.router.record_output_tokens(&gpu.id, 100);
+        h.clock.advance(1);
+        h.router.record_output_tokens(&gpu.id, 100);
+        assert_eq!(live(), 100.0, "a two second burst");
+        h.clock.advance(4);
+        assert_eq!(live(), 200.0 / 6.0);
+        h.clock.advance(5);
+        assert_eq!(live(), 10.0, "the first second left the live window");
+        h.clock.advance(1);
+        assert_eq!(live(), 0.0);
+        let minute = h.router.throughput(&gpu.id).window_tokens_per_sec_60s;
+        assert_eq!(minute, 200.0 / 60.0);
+
+        h.clock.advance(50);
+        assert_eq!(h.router.throughput(&gpu.id), BackendThroughput::default());
+        // The slot of the second a minute ago starts again from zero.
+        h.router.record_output_tokens(&gpu.id, 6);
+        assert_eq!(live(), 6.0);
+        let minute = h.router.throughput(&gpu.id).window_tokens_per_sec_60s;
+        assert_eq!(minute, 0.1);
+    }
+
+    #[tokio::test]
+    async fn speed_samples_are_bounded_and_survive_reloads() {
+        let h = Harness::new().await;
+        let gpu = h.backend("gpu", NetworkScope::Loopback).await;
+        h.reload().await;
+        let average = || h.router.throughput(&gpu.id).avg_request_tokens_per_sec;
+        h.router.record_generation_sample(&gpu.id, 0, 1_000);
+        h.router.record_generation_sample(&gpu.id, 10, 0);
+        assert_eq!(average(), None, "calls without output or time");
+        h.router.record_generation_sample(&gpu.id, 1_000, 1_000);
+        for _ in 0..64 {
+            h.router.record_generation_sample(&gpu.id, 20, 1_000);
+        }
+        h.reload().await;
+        assert_eq!(average(), Some(20.0), "the oldest sample dropped out");
+
+        let unknown = crate::ids::BackendId::from("missing");
+        h.router.record_output_tokens(&unknown, 5);
+        h.router.record_generation_sample(&unknown, 5, 1_000);
+        assert_eq!(h.router.throughput(&unknown), BackendThroughput::default());
+        assert!(h.router.known_runtime(&unknown).is_none());
     }
 }
