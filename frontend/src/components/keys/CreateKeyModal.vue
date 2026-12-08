@@ -19,14 +19,19 @@ const lifetimes = [
   { value: 7 * DAY, label: '7 days' },
   { value: 30 * DAY, label: '30 days' },
   { value: 90 * DAY, label: '90 days' },
+  { value: 180 * DAY, label: '6 months' },
   { value: 365 * DAY, label: '1 year' },
   { value: 0, label: 'No expiry' },
 ]
 
 const maxTtl = computed(() => props.policy?.api_key_max_ttl_secs ?? null)
-const options = computed(() =>
-  lifetimes.filter((item) => maxTtl.value === null || (item.value > 0 && item.value <= maxTtl.value)),
-)
+// Presets within the limit, plus the limit itself so it can always be picked.
+const options = computed(() => {
+  const max = maxTtl.value
+  if (max === null) return lifetimes
+  const allowed = lifetimes.filter((item) => item.value > 0 && item.value <= max)
+  return allowed.some((item) => item.value === max) ? allowed : [...allowed, { value: max, label: formatDuration(max) }]
+})
 const busy = ref(false)
 const form = reactive({
   name: '',
@@ -124,11 +129,10 @@ async function submit(): Promise<void> {
       <Field
         label="Expires after"
         for="key-ttl"
-        :hint="maxTtl ? `Your policy allows keys for up to ${formatDuration(maxTtl)}.` : undefined"
+        :hint="maxTtl ? `Keys can last up to ${formatDuration(maxTtl)}.` : undefined"
       >
         <select id="key-ttl" v-model.number="form.ttl" class="input">
           <option v-for="item in options" :key="item.value" :value="item.value">{{ item.label }}</option>
-          <option v-if="!options.length && maxTtl" :value="maxTtl">{{ formatDuration(maxTtl) }}</option>
         </select>
       </Field>
     </form>
