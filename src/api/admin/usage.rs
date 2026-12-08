@@ -9,7 +9,7 @@ use axum::routing::get;
 use axum::{Extension, Json, Router};
 
 use crate::api::dto::quota::{
-    AdminUsageEventsQuery, AdminUsageSummary, UsageDaysQuery, UsageEventsPage,
+    AdminUsageEventsQuery, AdminUsageSummary, UsageDaysQuery, UsageEventsPage, event_range,
 };
 use crate::api::{ApiError, RequireAdmin};
 use crate::db::Db;
@@ -30,13 +30,14 @@ pub async fn global_summary(
     now: i64,
     query: UsageDaysQuery,
 ) -> Result<AdminUsageSummary, AppError> {
-    let since = query.since_day(now);
+    let range = query.resolve(now)?;
+    let (from, to) = (range.from_day.as_str(), range.to_day.as_str());
     Ok(AdminUsageSummary {
-        totals: usage::totals(&db.read, None, &since).await?,
-        daily: usage::daily(&db.read, None, &since).await?,
-        by_model: usage::by_model(&db.read, None, &since).await?,
-        by_user: usage::by_user(&db.read, &since).await?,
-        by_backend: usage::by_backend(&db.read, query.since(now)).await?,
+        totals: usage::totals(&db.read, None, from, to).await?,
+        daily: usage::daily(&db.read, None, from, to).await?,
+        by_model: usage::by_model(&db.read, None, from, to).await?,
+        by_user: usage::by_user(&db.read, from, to).await?,
+        by_backend: usage::by_backend(&db.read, range.since_ts, range.until_ts).await?,
     })
 }
 
@@ -65,11 +66,14 @@ async fn events(
     query: Result<Query<AdminUsageEventsQuery>, QueryRejection>,
 ) -> Result<Json<UsageEventsPage>, ApiError> {
     let Query(query) = query.map_err(|e| AppError::bad_request(e.body_text()))?;
+    let range = event_range(query.from, query.to, state.clock.now_unix())?;
     let query = EventQuery {
         user_id: query.user_id,
         model_name: query.model,
         status: query.status,
         before_id: query.before_id,
+        since: range.as_ref().map(|range| range.since_ts),
+        until: range.map(|range| range.until_ts),
         limit: query.limit.unwrap_or(usage::DEFAULT_PAGE),
     };
     Ok(Json(usage::list_events(&state.db.read, &query).await?))
@@ -121,9 +125,11 @@ mod tests {
             guard.settle(outcome).await.expect("settle");
         }
 
-        let summary = global_summary(&db, T0, UsageDaysQuery { days: Some(7) })
-            .await
-            .expect("summary");
+        let week = UsageDaysQuery {
+            days: Some(7),
+            ..UsageDaysQuery::default()
+        };
+        let summary = global_summary(&db, T0, week).await.expect("summary");
         assert_eq!(
             (summary.totals.requests, summary.totals.failed_requests),
             (3, 1)
@@ -231,6 +237,98 @@ mod tests {
                 },
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn custom_range_bounds_summary_and_events() {
+        use axum::http::StatusCode;
+
+        use crate::api::admin::backends::send;
+        use crate::auth::principal::UserRole;
+        use crate::net::NetworkScope;
+        use crate::quota::budget::DAY_SECS;
+        use crate::router::catalog::testing::{Harness, principal};
+
+        let h = Harness::new().await;
+        add_user(&h.db, "alice").await;
+        let gpu = h.backend("gpu", NetworkScope::Loopback).await;
+        let days = [
+            "2025-12-30",
+            "2025-12-31",
+            "2026-01-01",
+            "2026-01-02",
+            "2026-01-03",
+        ];
+        for (index, day) in days.into_iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO usage_daily (day, user_id, model_name, requests) \
+                 VALUES (?, 'alice', 'm', ?)",
+            )
+            .bind(day)
+            .bind(1_i64 << index)
+            .execute(&h.db.write)
+            .await
+            .expect("daily");
+        }
+        // Before, at the start, at the end and after 2025-12-31 to 2026-01-02.
+        let times = [
+            T0 - DAY_SECS - 1,
+            T0 - DAY_SECS,
+            T0 + 2 * DAY_SECS - 1,
+            T0 + 2 * DAY_SECS,
+        ];
+        for (index, created) in times.into_iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO usage_events (id, request_id, user_id, model_name, endpoint, \
+                 status, backend_id, created_at, settled_at) \
+                 VALUES (?, ?, 'alice', 'm', 'chat', 'completed', ?, ?, ?)",
+            )
+            .bind(format!("event-{index}"))
+            .bind(format!("request-{index}"))
+            .bind(&gpu.id)
+            .bind(created)
+            .bind(created)
+            .execute(&h.db.write)
+            .await
+            .expect("event");
+        }
+        let app = routes().with_state(h.app_state().await);
+        let admin = principal(UserRole::Admin, &["*"]);
+        let get = async |uri: String| send(&app, "GET", &uri, None, admin.clone()).await;
+
+        let range = "from=2025-12-31&to=2026-01-02";
+        let (status, summary) = get(format!("/api/admin/usage/summary?{range}")).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["totals"]["requests"], 2 + 4 + 8);
+        assert_eq!(summary["daily"].as_array().map(Vec::len), Some(3));
+        assert_eq!(summary["by_backend"][0]["requests"], 2);
+        let (status, events) = get(format!("/api/admin/usage/events?{range}")).await;
+        assert_eq!(status, StatusCode::OK, "{events}");
+        let ids: Vec<_> = events["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|event| event["id"].as_str())
+            .collect();
+        assert_eq!(ids, ["event-2", "event-1"]);
+
+        // Only `from` ends today (2026-01-01); only `to` starts `days` days earlier.
+        let (_, open_end) = get("/api/admin/usage/summary?from=2025-12-31".into()).await;
+        assert_eq!(open_end["totals"]["requests"], 2 + 4);
+        assert_eq!(open_end["by_backend"][0]["requests"], 1);
+        let (_, open_start) = get("/api/admin/usage/summary?days=2&to=2025-12-31".into()).await;
+        assert_eq!(open_start["totals"]["requests"], 1 + 2);
+
+        for query in [
+            "from=2026-01-03&to=2026-01-02",
+            "from=2026-13-01",
+            "from=2024-12-31&to=2026-01-01",
+        ] {
+            for path in ["summary", "events"] {
+                let (status, body) = get(format!("/api/admin/usage/{path}?{query}")).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path}?{query}: {body}");
+            }
+        }
     }
 
     #[test]

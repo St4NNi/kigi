@@ -10,7 +10,7 @@ use axum::{Json, Router};
 
 use crate::api::dto::quota::{
     BudgetGauge, BudgetGauges, PortalUsageResponse, UsageDaysQuery, UsageEventsPage,
-    UsageEventsQuery,
+    UsageEventsQuery, event_range,
 };
 use crate::api::{ApiError, RequireSession};
 use crate::auth::principal::Principal;
@@ -62,15 +62,16 @@ pub async fn personal_summary(
     query: UsageDaysQuery,
 ) -> Result<PortalUsageResponse, AppError> {
     let user = Some(&principal.user_id);
-    let since = query.since_day(now);
+    let range = query.resolve(now)?;
+    let (from, to) = (range.from_day.as_str(), range.to_day.as_str());
     Ok(PortalUsageResponse {
         budgets: BudgetGauges {
             daily: gauge(db, principal, QuotaPeriod::Day, day_start(now)).await?,
             monthly: gauge(db, principal, QuotaPeriod::Month, month_start(now)).await?,
         },
-        totals: usage::totals(&db.read, user, &since).await?,
-        daily: usage::daily(&db.read, user, &since).await?,
-        by_model: usage::by_model(&db.read, user, &since).await?,
+        totals: usage::totals(&db.read, user, from, to).await?,
+        daily: usage::daily(&db.read, user, from, to).await?,
+        by_model: usage::by_model(&db.read, user, from, to).await?,
     })
 }
 
@@ -78,12 +79,16 @@ pub async fn personal_summary(
 pub async fn personal_events(
     db: &Db,
     principal: &Principal,
+    now: i64,
     query: UsageEventsQuery,
 ) -> Result<UsageEventsPage, AppError> {
+    let range = event_range(query.from, query.to, now)?;
     let query = EventQuery {
         user_id: Some(principal.user_id.clone()),
         before_id: query.before_id,
         limit: query.limit.unwrap_or(usage::DEFAULT_PAGE),
+        since: range.as_ref().map(|range| range.since_ts),
+        until: range.map(|range| range.until_ts),
         ..EventQuery::default()
     };
     usage::list_events(&db.read, &query).await
@@ -107,7 +112,10 @@ async fn events(
     query: Result<Query<UsageEventsQuery>, QueryRejection>,
 ) -> Result<Json<UsageEventsPage>, ApiError> {
     let Query(query) = query.map_err(|e| AppError::bad_request(e.body_text()))?;
-    Ok(Json(personal_events(&state.db, &principal, query).await?))
+    let now = state.clock.now_unix();
+    Ok(Json(
+        personal_events(&state.db, &principal, now, query).await?,
+    ))
 }
 
 #[cfg(test)]
@@ -187,9 +195,10 @@ mod tests {
         let page = personal_events(
             &db,
             &alice,
+            T0 + 60,
             UsageEventsQuery {
                 limit: Some(2),
-                before_id: None,
+                ..UsageEventsQuery::default()
             },
         )
         .await
@@ -199,9 +208,11 @@ mod tests {
         let rest = personal_events(
             &db,
             &alice,
+            T0 + 60,
             UsageEventsQuery {
                 limit: Some(2),
                 before_id: page.next_before_id.clone(),
+                ..UsageEventsQuery::default()
             },
         )
         .await
@@ -214,9 +225,11 @@ mod tests {
         let foreign = personal_events(
             &db,
             &alice,
+            T0 + 60,
             UsageEventsQuery {
                 limit: Some(50),
                 before_id: Some(crate::ids::UsageEventId::from("ffffffff")),
+                ..UsageEventsQuery::default()
             },
         )
         .await
@@ -233,6 +246,31 @@ mod tests {
             bob_view.budgets.daily.reserved_nusd,
             pending.reserved_nusd()
         );
+        // Alice's usage lies on 2026-01-01 and only counts in ranges that cover it.
+        for (from, to, requests) in [
+            ("2026-01-01", "2026-01-01", 3_usize),
+            ("2026-01-02", "2026-01-05", 0),
+            ("2025-12-01", "2025-12-31", 0),
+        ] {
+            let days = UsageDaysQuery {
+                from: Some(from.into()),
+                to: Some(to.into()),
+                ..UsageDaysQuery::default()
+            };
+            let summary = personal_summary(&db, &alice, T0 + 60, days)
+                .await
+                .expect("range");
+            assert_eq!(summary.totals.requests, requests as i64, "{from}..{to}");
+            let events = UsageEventsQuery {
+                from: Some(from.into()),
+                to: Some(to.into()),
+                ..UsageEventsQuery::default()
+            };
+            let page = personal_events(&db, &alice, T0 + 60, events)
+                .await
+                .expect("events");
+            assert_eq!(page.items.len(), requests, "{from}..{to}");
+        }
         drop(pending);
         service.wait_settlements().await;
     }

@@ -355,19 +355,21 @@ pub struct UserUsage {
     pub cost_nusd: i64,
 }
 
-/// Totals since `since_day` (inclusive), for one user or everyone.
+/// Totals from `from_day` to `to_day` (both inclusive), for one user or everyone.
 pub async fn totals<'e>(
     executor: impl SqliteExecutor<'e>,
     user_id: Option<&UserId>,
-    since_day: &str,
+    from_day: &str,
+    to_day: &str,
 ) -> Result<UsageTotals, AppError> {
     Ok(sqlx::query_as(concat!(
         "SELECT ",
         sums!(),
-        " FROM usage_daily WHERE day >= ?1 AND (?2 IS NULL OR user_id = ?2)"
+        " FROM usage_daily WHERE day >= ?1 AND day <= ?3 AND (?2 IS NULL OR user_id = ?2)"
     ))
-    .bind(since_day)
+    .bind(from_day)
     .bind(user_id)
+    .bind(to_day)
     .fetch_one(executor)
     .await?)
 }
@@ -376,16 +378,18 @@ pub async fn totals<'e>(
 pub async fn daily<'e>(
     executor: impl SqliteExecutor<'e>,
     user_id: Option<&UserId>,
-    since_day: &str,
+    from_day: &str,
+    to_day: &str,
 ) -> Result<Vec<DailyUsage>, AppError> {
     Ok(sqlx::query_as(concat!(
         "SELECT day, ",
         sums!(),
-        " FROM usage_daily WHERE day >= ?1 AND (?2 IS NULL OR user_id = ?2) \
+        " FROM usage_daily WHERE day >= ?1 AND day <= ?3 AND (?2 IS NULL OR user_id = ?2) \
          GROUP BY day ORDER BY day"
     ))
-    .bind(since_day)
+    .bind(from_day)
     .bind(user_id)
+    .bind(to_day)
     .fetch_all(executor)
     .await?)
 }
@@ -394,16 +398,18 @@ pub async fn daily<'e>(
 pub async fn by_model<'e>(
     executor: impl SqliteExecutor<'e>,
     user_id: Option<&UserId>,
-    since_day: &str,
+    from_day: &str,
+    to_day: &str,
 ) -> Result<Vec<ModelUsage>, AppError> {
     Ok(sqlx::query_as(concat!(
         "SELECT model_name, ",
         sums!(),
-        " FROM usage_daily WHERE day >= ?1 AND (?2 IS NULL OR user_id = ?2) \
+        " FROM usage_daily WHERE day >= ?1 AND day <= ?3 AND (?2 IS NULL OR user_id = ?2) \
          GROUP BY model_name ORDER BY cost_nusd DESC, requests DESC, model_name"
     ))
-    .bind(since_day)
+    .bind(from_day)
     .bind(user_id)
+    .bind(to_day)
     .fetch_all(executor)
     .await?)
 }
@@ -411,7 +417,8 @@ pub async fn by_model<'e>(
 /// Usage per user, most expensive first.
 pub async fn by_user<'e>(
     executor: impl SqliteExecutor<'e>,
-    since_day: &str,
+    from_day: &str,
+    to_day: &str,
 ) -> Result<Vec<UserUsage>, AppError> {
     Ok(sqlx::query_as(
         "SELECT d.user_id AS user_id, COALESCE(u.login, '') AS login, \
@@ -421,10 +428,11 @@ pub async fn by_user<'e>(
          COALESCE(SUM(d.output_tokens), 0) AS output_tokens, \
          COALESCE(SUM(d.cost_nusd), 0) AS cost_nusd \
          FROM usage_daily d LEFT JOIN users u ON u.id = d.user_id \
-         WHERE d.day >= ? GROUP BY d.user_id \
+         WHERE d.day >= ? AND d.day <= ? GROUP BY d.user_id \
          ORDER BY cost_nusd DESC, requests DESC, d.user_id",
     )
-    .bind(since_day)
+    .bind(from_day)
+    .bind(to_day)
     .fetch_all(executor)
     .await?)
 }
@@ -452,11 +460,12 @@ pub struct BackendUsageBreakdown {
     pub live_tokens_per_sec: f64,
 }
 
-/// Settled usage per backend for events created at or after `since`, most
-/// output first. Events without a backend are left out.
+/// Settled usage per backend for events created at or after `since_ts` and
+/// before `until_ts`, most output first. Events without a backend are left out.
 pub async fn by_backend<'e>(
     executor: impl SqliteExecutor<'e>,
-    since: i64,
+    since_ts: i64,
+    until_ts: i64,
 ) -> Result<Vec<BackendUsageBreakdown>, AppError> {
     Ok(sqlx::query_as(
         "SELECT e.backend_id AS backend_id, COALESCE(b.name, '') AS backend_name, \
@@ -470,9 +479,11 @@ pub async fn by_backend<'e>(
          AVG(CASE WHEN e.status = 'completed' THEN e.latency_ms END) AS avg_latency_ms \
          FROM usage_events e LEFT JOIN backends b ON b.id = e.backend_id \
          WHERE e.backend_id IS NOT NULL AND e.status != 'pending' AND e.created_at >= ? \
+         AND e.created_at < ? \
          GROUP BY e.backend_id ORDER BY output_tokens DESC, requests DESC, e.backend_id",
     )
-    .bind(since)
+    .bind(since_ts)
+    .bind(until_ts)
     .fetch_all(executor)
     .await?)
 }
@@ -510,6 +521,10 @@ pub struct EventQuery {
     pub status: Option<UsageStatus>,
     /// Return events with `id < before_id` (IDs are time-ordered UUIDv7).
     pub before_id: Option<UsageEventId>,
+    /// Return events created at or after `since`.
+    pub since: Option<i64>,
+    /// Return events created before `until`.
+    pub until: Option<i64>,
     /// 0 means [`DEFAULT_PAGE`]; larger values are capped at [`MAX_PAGE`].
     pub limit: u32,
 }
@@ -536,12 +551,15 @@ pub async fn list_events<'e>(
          settled_at FROM usage_events \
          WHERE (?1 IS NULL OR id < ?1) AND (?2 IS NULL OR user_id = ?2) \
          AND (?3 IS NULL OR model_name = ?3) AND (?4 IS NULL OR status = ?4) \
-         ORDER BY id DESC LIMIT ?5",
+         AND (?5 IS NULL OR created_at >= ?5) AND (?6 IS NULL OR created_at < ?6) \
+         ORDER BY id DESC LIMIT ?7",
     )
     .bind(query.before_id.as_ref())
     .bind(query.user_id.as_ref())
     .bind(query.model_name.as_deref())
     .bind(query.status.map(UsageStatus::as_str))
+    .bind(query.since)
+    .bind(query.until)
     .bind(i64::from(limit) + 1)
     .fetch_all(executor)
     .await?;
