@@ -452,3 +452,293 @@ fn clip_chars(text: &str, max: usize) -> (String, bool) {
         .unwrap_or(end);
     (head[..cut].trim_end().to_owned(), true)
 }
+
+/// Elements whose content is never text.
+const SKIPPED: [&str; 9] = [
+    "script", "style", "noscript", "svg", "template", "head", "iframe", "object", "canvas",
+];
+const BLOCKS: [&str; 30] = [
+    "p",
+    "div",
+    "section",
+    "article",
+    "header",
+    "footer",
+    "nav",
+    "aside",
+    "main",
+    "blockquote",
+    "ul",
+    "ol",
+    "dl",
+    "dt",
+    "dd",
+    "table",
+    "tr",
+    "form",
+    "figure",
+    "figcaption",
+    "address",
+    "details",
+    "summary",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+];
+
+/// The text of the first `<title>`.
+fn html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let open = lower.find("<title")?;
+    let start = open + lower[open..].find('>')? + 1;
+    let end = start + lower[start..].find("</title")?;
+    let title = collapse(&decode_entities(&html[start..end]));
+    (!title.is_empty()).then(|| clip_chars(&title, 300).0)
+}
+
+/// Readable text with Markdown headings and list items. Scripts, styles,
+/// the head, comments and other non-text elements are dropped.
+fn html_to_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = Writer::default();
+    let mut pos = 0;
+    while pos < html.len() {
+        let Some(offset) = lower[pos..].find('<') else {
+            out.text(&html[pos..]);
+            break;
+        };
+        out.text(&html[pos..pos + offset]);
+        pos += offset;
+        let rest = &lower[pos..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            pos = comment
+                .find("-->")
+                .map_or(html.len(), |end| pos + 4 + end + 3);
+            continue;
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            pos = rest.find('>').map_or(html.len(), |end| pos + end + 1);
+            continue;
+        }
+        let closing = rest.starts_with("</");
+        let name_start = if closing { 2 } else { 1 };
+        let name: String = rest[name_start..]
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect();
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            out.text("<");
+            pos += 1;
+            continue;
+        }
+        let end = tag_end(rest).map_or(html.len(), |end| pos + end + 1);
+        let self_closing = lower[pos..end].ends_with("/>");
+        pos = end;
+        if !closing && !self_closing && SKIPPED.contains(&name.as_str()) {
+            pos = skip_element(&lower, pos, &name);
+            continue;
+        }
+        out.tag(&name, closing);
+    }
+    out.finish()
+}
+
+/// Index of the `>` that ends the tag at the start of `rest`, outside quotes.
+fn tag_end(rest: &str) -> Option<usize> {
+    let mut quote = None;
+    for (i, b) in rest.bytes().enumerate() {
+        match (quote, b) {
+            (None, b'"' | b'\'') => quote = Some(b),
+            (Some(q), _) if q == b => quote = None,
+            (None, b'>') => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Position after the closing tag of `name`. An unclosed `<head>` ends at
+/// `<body`.
+fn skip_element(lower: &str, pos: usize, name: &str) -> usize {
+    let close = format!("</{name}");
+    let mut end = lower[pos..].find(&close).map(|i| pos + i);
+    if name == "head"
+        && let Some(body) = lower[pos..].find("<body").map(|i| pos + i)
+    {
+        end = Some(end.map_or(body, |e| e.min(body)));
+    }
+    match end {
+        Some(at) if lower[at..].starts_with("<body") => at,
+        Some(at) => lower[at..].find('>').map_or(lower.len(), |i| at + i + 1),
+        None => lower.len(),
+    }
+}
+
+/// Builds the extracted text with collapsed whitespace.
+#[derive(Default)]
+struct Writer {
+    out: String,
+    newlines: usize,
+    space: bool,
+    prefix: Option<String>,
+    pre: usize,
+}
+
+impl Writer {
+    fn tag(&mut self, name: &str, closing: bool) {
+        match name {
+            "br" => self.newlines = self.newlines.max(1),
+            "li" if !closing => {
+                self.newlines = self.newlines.max(1);
+                self.prefix = Some("- ".into());
+            }
+            "pre" => {
+                self.newlines = self.newlines.max(2);
+                if closing {
+                    self.pre = self.pre.saturating_sub(1);
+                } else {
+                    self.pre += 1;
+                }
+            }
+            "td" | "th" => self.space = true,
+            _ if BLOCKS.contains(&name) => {
+                self.newlines = self.newlines.max(2);
+                let level = name
+                    .strip_prefix('h')
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|n| (1..=6).contains(n));
+                if let (Some(level), false) = (level, closing) {
+                    self.prefix = Some(format!("{} ", "#".repeat(level)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn text(&mut self, raw: &str) {
+        if raw.is_empty() {
+            return;
+        }
+        let decoded = decode_entities(raw);
+        if self.pre > 0 {
+            self.push(decoded.trim_matches('\n'));
+            return;
+        }
+        if decoded.starts_with(char::is_whitespace) {
+            self.space = true;
+        }
+        let words = collapse(&decoded);
+        if !words.is_empty() {
+            self.push(&words);
+            self.space = decoded.ends_with(char::is_whitespace);
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.out.is_empty() {
+            if self.newlines > 0 {
+                let trimmed = self.out.trim_end_matches(' ').len();
+                self.out.truncate(trimmed);
+                self.out.push_str(&"\n".repeat(self.newlines.min(2)));
+            } else if self.space && !self.out.ends_with(char::is_whitespace) {
+                self.out.push(' ');
+            }
+        }
+        if let Some(prefix) = self.prefix.take() {
+            self.out.push_str(&prefix);
+        }
+        self.out.push_str(text);
+        self.newlines = 0;
+        self.space = false;
+    }
+
+    fn finish(self) -> String {
+        self.out.trim().to_owned()
+    }
+}
+
+/// Runs of whitespace become one space; the ends are trimmed.
+fn collapse(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Decodes `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&apos;`, `&nbsp;` and
+/// numeric references. Unknown entities stay as they are.
+fn decode_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let decoded = entity_at(rest);
+        match decoded {
+            Some((ch, len)) => {
+                out.push(ch);
+                rest = &rest[len..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The character an entity at the start of `rest` stands for, and its length.
+fn entity_at(rest: &str) -> Option<(char, usize)> {
+    let tail = &rest[1..];
+    let end = tail.find(';').filter(|&end| end <= 10)?;
+    let name = &tail[..end];
+    let ch = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        _ => {
+            let number = name.strip_prefix('#')?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => number.parse().ok()?,
+            };
+            char::from_u32(code).filter(|c| *c != '\0')?
+        }
+    };
+    Some((ch, end + 2))
+}
+
+/// Description of the `fetch_url` tool.
+pub const TOOL_DESCRIPTION: &str = "Fetch a public web page and return its readable text \
+     (title, final URL, status and content). Only public internet addresses are reachable; \
+     binary files are refused and long pages are truncated.";
+
+/// JSON Schema of the `fetch_url` arguments.
+pub fn tool_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "url": { "type": "string", "description": "Absolute https URL of the page" },
+            "max_chars": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_OUTPUT_CHARS,
+                "description": "Most characters of page text to return (capped by the admin limit)"
+            }
+        },
+        "required": ["url"],
+        "additionalProperties": false
+    })
+}
