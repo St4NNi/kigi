@@ -24,8 +24,8 @@ use crate::error::AppError;
 use crate::ids::{McpServerId, SecretId};
 use crate::mcp::hub::{self, HubDeps};
 use crate::mcp::names::validate_slug;
-use crate::mcp::{fetch, search};
 use crate::mcp::upstream::header_map;
+use crate::mcp::{fetch, search};
 use crate::net::{HttpClientOptions, NetworkScope};
 use crate::state::{AppState, AuditActor, AuditEvent, AuditOutcome, SecretPurpose};
 
