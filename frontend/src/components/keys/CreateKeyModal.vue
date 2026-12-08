@@ -15,6 +15,7 @@ const emit = defineEmits<{ close: []; created: [created: CreatedKey] }>()
 const toast = useToastStore()
 
 const DAY = 86400
+const CUSTOM = -1
 const lifetimes = [
   { value: 7 * DAY, label: '7 days' },
   { value: 30 * DAY, label: '30 days' },
@@ -32,6 +33,12 @@ const options = computed(() => {
   const allowed = lifetimes.filter((item) => item.value > 0 && item.value <= max)
   return allowed.some((item) => item.value === max) ? allowed : [...allowed, { value: max, label: formatDuration(max) }]
 })
+// The earliest custom date is tomorrow, so it needs a limit of at least a day.
+const choices = computed(() =>
+  maxTtl.value === null || maxTtl.value >= DAY ? [...options.value, { value: CUSTOM, label: 'Custom date' }] : options.value,
+)
+/** Earliest and latest custom expiry dates (local), set when the dialog opens. */
+const bounds = ref<{ min: string; max: string | null }>({ min: '', max: null })
 const busy = ref(false)
 const form = reactive({
   name: '',
@@ -42,7 +49,37 @@ const form = reactive({
   daily: '',
   monthly: '',
   ttl: 90 * DAY,
+  expiry: '',
 })
+
+/** `YYYY-MM-DD` of the local day `offset` days after `from`. */
+function localDay(offset = 0, from = new Date()): string {
+  const date = new Date(from.getFullYear(), from.getMonth(), from.getDate() + offset)
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+function longDay(day: string): string {
+  return new Date(`${day}T00:00:00`).toLocaleDateString(undefined, { dateStyle: 'medium' })
+}
+
+const expiryError = computed(() => {
+  if (form.ttl !== CUSTOM) return null
+  if (!form.expiry) return 'Pick an expiry date.'
+  if (form.expiry < bounds.value.min) return 'Pick a date after today.'
+  const max = bounds.value.max
+  if (max !== null && form.expiry > max) return `Keys can last until ${longDay(max)} at most.`
+  return null
+})
+const expiryPreview = computed(() => {
+  const days = (Date.parse(form.expiry) - Date.parse(bounds.value.min)) / (DAY * 1000) + 1
+  return `Expires in ${days} day${days === 1 ? '' : 's'}, on ${longDay(form.expiry)}.`
+})
+
+/** Seconds until the end of the picked local day, at most the limit. */
+function customTtl(): number {
+  const secs = Math.floor((new Date(`${form.expiry}T23:59:59`).getTime() - Date.now()) / 1000)
+  return maxTtl.value === null ? secs : Math.min(secs, maxTtl.value)
+}
 
 watch(
   () => props.open,
@@ -51,6 +88,9 @@ watch(
     Object.assign(form, { name: '', scopes: ['inference'], patterns: [], rpm: '', tpm: '', daily: '', monthly: '' })
     const fallback = options.value.find((item) => item.value === 90 * DAY) ?? options.value[options.value.length - 1]
     form.ttl = fallback?.value ?? maxTtl.value ?? 0
+    const max = maxTtl.value === null ? null : localDay(0, new Date(Date.now() + maxTtl.value * 1000))
+    bounds.value = { min: localDay(1), max }
+    form.expiry = max !== null && localDay(30) > max ? max : localDay(30)
   },
 )
 
@@ -59,6 +99,7 @@ function toggleScope(scope: KeyScope): void {
 }
 
 async function submit(): Promise<void> {
+  if (expiryError.value) return
   busy.value = true
   const body: CreateKeyRequest = {
     name: form.name.trim(),
@@ -67,7 +108,7 @@ async function submit(): Promise<void> {
     tpm_limit: optionalNumber(form.tpm),
     daily_budget_nusd: optionalUsd(form.daily),
     monthly_budget_nusd: optionalUsd(form.monthly),
-    ttl_secs: form.ttl || null,
+    ttl_secs: form.ttl === CUSTOM ? customTtl() : form.ttl || null,
   }
   if (form.patterns.length) body.model_patterns = form.patterns
   try {
@@ -132,13 +173,23 @@ async function submit(): Promise<void> {
         :hint="maxTtl ? `Keys can last up to ${formatDuration(maxTtl)}.` : undefined"
       >
         <select id="key-ttl" v-model.number="form.ttl" class="input">
-          <option v-for="item in options" :key="item.value" :value="item.value">{{ item.label }}</option>
+          <option v-for="item in choices" :key="item.value" :value="item.value">{{ item.label }}</option>
         </select>
+      </Field>
+      <Field v-if="form.ttl === CUSTOM" label="Expiry date" for="key-expiry">
+        <input id="key-expiry" v-model="form.expiry" type="date" class="input" :min="bounds.min" :max="bounds.max ?? undefined" />
+        <p v-if="expiryError" role="alert" class="hint text-danger">{{ expiryError }}</p>
+        <p v-else class="hint">{{ expiryPreview }}</p>
       </Field>
     </form>
     <template #footer>
       <button type="button" class="btn btn-ghost" @click="emit('close')">Cancel</button>
-      <button type="submit" form="create-key" class="btn btn-primary" :disabled="busy || !form.name.trim() || !form.scopes.length">
+      <button
+        type="submit"
+        form="create-key"
+        class="btn btn-primary"
+        :disabled="busy || !form.name.trim() || !form.scopes.length || !!expiryError"
+      >
         <LoaderCircle v-if="busy" :size="14" class="animate-spin" /> Create key
       </button>
     </template>
