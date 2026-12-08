@@ -31,7 +31,7 @@ pub enum Command {
     /// Manage users from the command line.
     #[command(subcommand)]
     Admin(AdminCommand),
-    /// Inspect and verify post-quantum crypto state.
+    /// Inspect and verify crypto state.
     #[command(subcommand)]
     Crypto(CryptoCommand),
 }

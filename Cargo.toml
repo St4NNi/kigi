@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
-description = "Local-AI-first, post-quantum-hardened LLM proxy and MCP tool gateway"
+description = "Local-AI-first enterprise LLM proxy and MCP tool gateway"
 publish = false
 build = "build.rs"
 
@@ -44,7 +44,7 @@ hyper-util = { version = "0.1.21", features = ["client-legacy", "tokio"] }
 libc = "0.2.191"
 ipnet = { version = "2.12.3", features = ["serde"] }
 
-# TLS and post-quantum crypto
+# TLS
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 rustls-pki-types = "1.16.0"

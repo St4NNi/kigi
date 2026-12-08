@@ -409,6 +409,7 @@ impl LlmProvider for AnthropicProvider {
         let request = self
             .request(Method::POST, self.endpoint("messages"), &betas)?
             .header(ACCEPT, "text/event-stream")
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .json(&body);
         let wait = call
             .limits

@@ -491,7 +491,9 @@ impl OllamaProvider {
         decoder: LineDecoder,
     ) -> Result<ChatStream, ProviderError> {
         let deadline = Instant::now() + limits.total_timeout;
-        let request = self.post(name, body, "application/x-ndjson")?;
+        let request = self
+            .post(name, body, "application/x-ndjson")?
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
         let response = send(request, limits.first_byte_timeout.min(limits.total_timeout)).await?;
         if !response.status().is_success() {
             return Err(error_from(response, &self.backend, limits.idle_timeout).await);

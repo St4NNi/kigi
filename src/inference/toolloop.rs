@@ -325,7 +325,8 @@ pub async fn run_auto_tool_loop(
     let stream = async_stream::stream! {
         let _permit = permit;
         let mut upstream = routed.stream;
-        let mut meter = Meter::new(first_guard, Some(routed.target), first_estimate, started);
+        let mut meter = Meter::new(first_guard, Some(routed.target), first_estimate, started)
+            .with_throughput(services.catalog.clone());
         let mut total = Usage::default();
         let mut guard = LoopGuard::default();
         let mut sent_start = false;
@@ -428,7 +429,8 @@ pub async fn run_auto_tool_loop(
             let started = Instant::now();
             match services.catalog.open_chat(&model, request.clone(), &call).await {
                 Ok(routed) => {
-                    meter = Meter::new(next_guard, Some(routed.target), estimate, started);
+                    meter = Meter::new(next_guard, Some(routed.target), estimate, started)
+                        .with_throughput(services.catalog.clone());
                     upstream = routed.stream;
                 }
                 Err(err) => {

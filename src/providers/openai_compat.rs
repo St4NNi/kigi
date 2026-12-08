@@ -489,7 +489,9 @@ impl OpenAiCompat {
         completion: bool,
     ) -> Result<ChatStream, ProviderError> {
         let deadline = Instant::now() + limits.total_timeout;
-        let request = self.post(url, body, "text/event-stream")?;
+        let request = self
+            .post(url, body, "text/event-stream")?
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
         let wait = limits.first_byte_timeout.min(limits.total_timeout);
         let response = send(request, wait).await?;
         if !response.status().is_success() {

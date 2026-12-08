@@ -24,7 +24,7 @@ use crate::error::AppError;
 use crate::ids::{McpServerId, SecretId};
 use crate::mcp::hub::{self, HubDeps};
 use crate::mcp::names::validate_slug;
-use crate::mcp::search;
+use crate::mcp::{fetch, search};
 use crate::mcp::upstream::header_map;
 use crate::net::{HttpClientOptions, NetworkScope};
 use crate::state::{AppState, AuditActor, AuditEvent, AuditOutcome, SecretPurpose};
@@ -181,8 +181,9 @@ async fn create_server(
         .into());
     }
     validate_slug(&body.slug)?;
-    if body.slug == search::SERVER_SLUG {
-        return Err(AppError::conflict("the slug \"search\" is reserved").into());
+    if body.slug == search::SERVER_SLUG || body.slug == fetch::SERVER_SLUG {
+        let message = format!("the slug \"{}\" is reserved", body.slug);
+        return Err(AppError::conflict(message).into());
     }
     let deps = HubDeps::from_state(&state);
     let name = display_name(body.name, &body.slug)?;
@@ -264,10 +265,12 @@ async fn update_server(
         || body.headers.is_some();
     match server.source {
         McpSource::Builtin if connection_fields || body.enabled.is_some() => {
-            return Err(AppError::bad_request(
-                "the built-in search server is configured under /api/admin/search",
-            )
-            .into());
+            let message = if server.slug == fetch::SERVER_SLUG {
+                "the built-in web fetch server is configured under /api/admin/fetch"
+            } else {
+                "the built-in search server is configured under /api/admin/search"
+            };
+            return Err(AppError::bad_request(message).into());
         }
         McpSource::Config if connection_fields => {
             return Err(AppError::bad_request(
