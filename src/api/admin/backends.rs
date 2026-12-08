@@ -27,7 +27,7 @@ use crate::ids::BackendId;
 use crate::llm::{LoadedModelInfo, ProviderError};
 use crate::net::HttpClientOptions;
 use crate::providers::{LlmProvider, presets};
-use crate::router::catalog::{RouterCatalog, reveal_snapshot};
+use crate::router::catalog::{BackendThroughput, RouterCatalog, reveal_snapshot};
 use crate::router::discovery::{discover_backend, probe_local_candidates};
 use crate::state::{AppState, AuditActor, AuditEvent, AuditOutcome};
 
@@ -84,6 +84,13 @@ fn loaded(router: &LiveRouter, id: &BackendId) -> Vec<LoadedModelInfo> {
     router
         .as_ref()
         .map(|Extension(router)| router.loaded_models_for_backend(id))
+        .unwrap_or_default()
+}
+
+fn throughput(router: &LiveRouter, id: &BackendId) -> BackendThroughput {
+    router
+        .as_ref()
+        .map(|Extension(router)| router.throughput(id))
         .unwrap_or_default()
 }
 
@@ -247,7 +254,8 @@ async fn list(
         .into_iter()
         .map(|record| {
             let loaded = loaded(&router, &record.id);
-            BackendDto::new(record, loaded)
+            let throughput = throughput(&router, &record.id);
+            BackendDto::new(record, loaded, throughput)
         })
         .collect();
     Ok(Json(BackendListResponse { backends }))
@@ -301,7 +309,7 @@ async fn create(
     let target = ("backend", record.id.as_str());
     record_audit(&state, &admin, &ctx, "backend.create", target, details).await?;
     state.catalog.reload().await?;
-    let backend = BackendDto::new(record, Vec::new());
+    let backend = BackendDto::new(record, Vec::new(), BackendThroughput::default());
     Ok((StatusCode::CREATED, Json(BackendResponse { backend })))
 }
 
@@ -351,7 +359,7 @@ async fn update(
     )
     .await?;
     state.catalog.reload().await?;
-    let backend = BackendDto::new(record, loaded(&router, &id));
+    let backend = BackendDto::new(record, loaded(&router, &id), throughput(&router, &id));
     Ok(Json(BackendResponse { backend }))
 }
 
@@ -781,6 +789,36 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn list_reports_live_throughput() {
+        use crate::state::ModelCatalog;
+
+        let h = Harness::new().await;
+        let gpu = h.backend("gpu", NetworkScope::Loopback).await;
+        h.backend("idle", NetworkScope::Loopback).await;
+        h.reload().await;
+        let slot = h.router.runtime(&gpu.id).try_acquire().expect("slot");
+        h.router.record_output_tokens(&gpu.id, 30);
+        h.router.record_generation_sample(&gpu.id, 20, 500);
+        let fields = |listed: &Value, name: &str| {
+            let backends = listed["backends"].as_array().expect("backends");
+            let backend = backends.iter().find(|b| b["name"] == name).expect(name);
+            let keys = ["in_flight", "live_tokens_per_sec", "avg_tokens_per_sec"];
+            keys.map(|key| backend[key].clone())
+        };
+
+        let (status, listed) =
+            send(&app(&h).await, "GET", "/api/admin/backends", None, admin()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fields(&listed, "gpu"), [json!(1), json!(30.0), json!(40.0)]);
+        assert_eq!(fields(&listed, "idle"), [json!(0), json!(0.0), Value::Null]);
+        drop(slot);
+
+        let plain = routes().with_state(h.app_state().await);
+        let (_, listed) = send(&plain, "GET", "/api/admin/backends", None, admin()).await;
+        assert_eq!(fields(&listed, "gpu"), [json!(0), json!(0.0), Value::Null]);
     }
 
     #[tokio::test]

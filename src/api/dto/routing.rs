@@ -10,6 +10,7 @@ use crate::db::models::{ModelRecord, ModelSource, RouteRecord};
 use crate::ids::{BackendId, ModelId, RouteId};
 use crate::llm::{LoadedModelInfo, ModelCapability, ModelKind};
 use crate::net::NetworkScope;
+use crate::router::catalog::BackendThroughput;
 use crate::router::discovery::LocalCandidate;
 use crate::state::{CatalogModel, PriceTier};
 
@@ -51,12 +52,22 @@ pub struct BackendDto {
     pub health_checked_at: Option<i64>,
     pub last_error: Option<String>,
     pub loaded_models: Vec<LoadedModelInfo>,
+    /// Calls running on the backend now.
+    pub in_flight: u32,
+    /// Output tokens per second over all current calls.
+    pub live_tokens_per_sec: f64,
+    /// Mean generation speed of recent completed calls.
+    pub avg_tokens_per_sec: Option<f64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 impl BackendDto {
-    pub fn new(record: BackendRecord, loaded_models: Vec<LoadedModelInfo>) -> Self {
+    pub fn new(
+        record: BackendRecord,
+        loaded_models: Vec<LoadedModelInfo>,
+        throughput: BackendThroughput,
+    ) -> Self {
         Self {
             has_api_key: record.api_key_secret_id.is_some(),
             id: record.id,
@@ -83,6 +94,9 @@ impl BackendDto {
             health_checked_at: record.health_checked_at,
             last_error: record.last_error,
             loaded_models,
+            in_flight: throughput.in_flight,
+            live_tokens_per_sec: throughput.live_tokens_per_sec,
+            avg_tokens_per_sec: throughput.avg_request_tokens_per_sec,
             created_at: record.created_at,
             updated_at: record.updated_at,
         }

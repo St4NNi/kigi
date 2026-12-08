@@ -117,6 +117,12 @@ pub(crate) struct Meter {
     /// Output bytes delivered after the last usage report (all of them
     /// before the first report).
     unreported_bytes: usize,
+    /// Receives live output tokens and the generation speed of the call.
+    throughput: Option<Arc<dyn ModelCatalog>>,
+    /// Output tokens already sent to `throughput`.
+    live_tokens: u64,
+    /// When the first output arrived.
+    first_output: Option<Instant>,
 }
 
 impl Meter {
@@ -134,7 +140,17 @@ impl Meter {
             usage: Usage::default(),
             output_bytes: 0,
             unreported_bytes: 0,
+            throughput: None,
+            live_tokens: 0,
+            first_output: None,
         }
+    }
+
+    /// Reports the call's output tokens live and its generation speed on
+    /// completion to the catalog, for the backend in `target`.
+    pub(crate) fn with_throughput(mut self, catalog: Arc<dyn ModelCatalog>) -> Self {
+        self.throughput = Some(catalog);
+        self
     }
 
     pub(crate) fn started(&self) -> Instant {
@@ -161,12 +177,50 @@ impl Meter {
             };
             self.output_bytes += bytes;
             self.unreported_bytes += bytes;
+            if bytes > 0 && self.first_output.is_none() {
+                self.first_output = Some(Instant::now());
+            }
             metered = true;
         }
-        if let (true, Some(guard)) = (metered, &self.guard) {
-            let (usage, estimated) = self.progress_usage();
+        if !metered {
+            return;
+        }
+        let (usage, estimated) = self.progress_usage();
+        self.record_live(usage.output_tokens);
+        if let Some(guard) = &self.guard {
             guard.record_progress(usage, estimated, self.target.clone());
         }
+    }
+
+    /// Sends the output tokens beyond those already sent, so a final usage
+    /// report after estimated deltas never counts tokens twice.
+    fn record_live(&mut self, output_tokens: u64) {
+        let (Some(catalog), Some(target)) = (&self.throughput, &self.target) else {
+            return;
+        };
+        let delta = output_tokens.saturating_sub(self.live_tokens);
+        if delta > 0 {
+            catalog.record_output_tokens(&target.backend_id, delta);
+            self.live_tokens = output_tokens;
+        }
+    }
+
+    /// Reconciles the live count with the final output and reports the
+    /// speed over the time after the first output.
+    fn record_generation(&mut self, output_tokens: u64) {
+        self.record_live(output_tokens);
+        let (Some(catalog), Some(target)) = (&self.throughput, &self.target) else {
+            return;
+        };
+        let duration_ms = elapsed_ms(self.started);
+        let ttft_ms = self.first_output.map_or(0, |at| {
+            u64::try_from(at.duration_since(self.started).as_millis()).unwrap_or(u64::MAX)
+        });
+        let generating_ms = match duration_ms.saturating_sub(ttft_ms) {
+            0 => duration_ms,
+            ms => ms,
+        };
+        catalog.record_generation_sample(&target.backend_id, output_tokens, generating_ms);
     }
 
     /// Usage delivered so far: the last report as is, plus an estimate of
@@ -207,6 +261,9 @@ impl Meter {
     ) -> Usage {
         let (usage, usage_estimated) = self.final_usage();
         if let Some(guard) = self.guard.take() {
+            if status == UsageStatus::Completed {
+                self.record_generation(usage.output_tokens);
+            }
             let outcome = UsageOutcome {
                 status,
                 usage,
@@ -483,7 +540,8 @@ impl InferenceService {
                 return Err(err);
             }
         };
-        let meter = Meter::new(guard, Some(routed.target.clone()), estimated, started);
+        let meter = Meter::new(guard, Some(routed.target.clone()), estimated, started)
+            .with_throughput(self.catalog.clone());
         Ok(InferenceStream {
             stream: metered_stream(routed.stream, meter, permit, self.clock.clone()),
             model: model.name,
@@ -874,6 +932,9 @@ pub(crate) mod testkit {
         pub requests: Mutex<Vec<(ChatRequest, CallContext)>>,
         pub passthrough: bool,
         pub token_count: Option<u64>,
+        /// Live output tokens and completed-call output tokens it was sent.
+        pub live: Mutex<Vec<u64>>,
+        pub samples: Mutex<Vec<u64>>,
     }
 
     impl ScriptedCatalog {
@@ -885,6 +946,8 @@ pub(crate) mod testkit {
                 requests: Mutex::new(Vec::new()),
                 passthrough: false,
                 token_count: None,
+                live: Mutex::new(Vec::new()),
+                samples: Mutex::new(Vec::new()),
             }
         }
 
@@ -998,6 +1061,14 @@ pub(crate) mod testkit {
 
         async fn reload(&self) -> Result<(), AppError> {
             Ok(())
+        }
+
+        fn record_output_tokens(&self, _: &BackendId, tokens: u64) {
+            self.live.lock().expect("lock").push(tokens);
+        }
+
+        fn record_generation_sample(&self, _: &BackendId, output_tokens: u64, _: u64) {
+            self.samples.lock().expect("lock").push(output_tokens);
         }
     }
 
@@ -1896,5 +1967,97 @@ mod tests {
             .await
             .expect_err("chat model is not an embedding model");
         assert_eq!(missing.status_code(), 404);
+    }
+
+    #[tokio::test]
+    async fn live_output_is_never_counted_twice() {
+        let text = |bytes: usize| {
+            StreamFrame::event(ChatEvent::TextDelta {
+                text: "x".repeat(bytes),
+            })
+        };
+        let usage = |output_tokens| {
+            StreamFrame::event(ChatEvent::Usage(Usage {
+                input_tokens: 10,
+                output_tokens,
+                ..Usage::default()
+            }))
+        };
+        // Usage only at the end (Ollama, OpenAI) above and below the estimate,
+        // and cumulative usage along the way (Anthropic).
+        let cases = [
+            (vec![text(40), text(40), usage(25)], vec![10, 10, 5], 25),
+            (vec![text(40), text(40), usage(12)], vec![10, 10], 12),
+            (vec![usage(1), text(8), usage(30)], vec![1, 2, 27], 30),
+        ];
+        for (reply, live, output) in cases {
+            let harness = Harness::chat(vec![reply], Vec::new());
+            let response = harness
+                .service()
+                .chat(
+                    inference_ctx(session_principal("u"), McpMode::Off),
+                    user_request("hi"),
+                )
+                .await
+                .expect("chat");
+            events(response.stream).await;
+            assert_eq!(*harness.catalog.live.lock().expect("lock"), live);
+            assert_eq!(*harness.catalog.samples.lock().expect("lock"), [output]);
+            assert_eq!(harness.quota.settled()[0].usage.output_tokens, output);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_streams_add_up_on_one_backend() {
+        use crate::net::NetworkScope;
+        use crate::router::catalog::testing::Harness as RouterHarness;
+
+        let h = RouterHarness::new().await;
+        let gpu = h.backend("gpu", NetworkScope::Loopback).await;
+        let record = h.model("test-model", ModelKind::Chat).await;
+        h.route(&record, &gpu).await;
+        h.reload().await;
+        // 64 bytes of text (16 estimated tokens), then the reported usage.
+        *h.builder.behavior("gpu").reply.lock().expect("lock") = vec![
+            StreamFrame::event(ChatEvent::TextDelta {
+                text: "x".repeat(64),
+            }),
+            StreamFrame::event(ChatEvent::Usage(Usage {
+                input_tokens: 5,
+                output_tokens: 16,
+                ..Usage::default()
+            })),
+        ];
+        let clock: Arc<dyn Clock> = h.clock.clone();
+        let service = InferenceService::new(
+            Arc::new(Config::default()),
+            clock,
+            h.router.clone(),
+            Arc::new(CountingQuota::default()),
+            Arc::new(RecordingTools::default()),
+        );
+        let chat = || {
+            service.chat(
+                inference_ctx(session_principal("u"), McpMode::Off),
+                user_request("hi"),
+            )
+        };
+
+        let single = chat().await.expect("chat");
+        assert_eq!(h.router.throughput(&gpu.id).in_flight, 1);
+        events(single.stream).await;
+        let alone = h.router.throughput(&gpu.id);
+        assert_eq!((alone.in_flight, alone.live_tokens_per_sec), (0, 16.0));
+
+        h.clock.advance(10);
+        let mut streams = Vec::new();
+        for _ in 0..3 {
+            streams.push(chat().await.expect("chat").stream);
+        }
+        assert_eq!(h.router.throughput(&gpu.id).in_flight, 3);
+        futures::future::join_all(streams.into_iter().map(events)).await;
+        let busy = h.router.throughput(&gpu.id);
+        assert_eq!(busy.in_flight, 0);
+        assert_eq!(busy.live_tokens_per_sec, 3.0 * alone.live_tokens_per_sec);
     }
 }
