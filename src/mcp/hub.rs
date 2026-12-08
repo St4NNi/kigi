@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use super::access::{self, Denial};
+use super::fetch::{self, FetchConfig};
 use super::names::{NameTable, definition_hash, endpoint_bound_hash, qualified_name};
 use super::search::{self, SearchConfig};
 use super::stdio::{self, WorkDir};
@@ -207,6 +208,78 @@ pub async fn ensure_search_server(deps: &HubDeps) -> Result<McpServer, AppError>
     repo.server(&server.id).await
 }
 
+/// The built-in `fetch_url` tool definition.
+pub fn fetch_definition() -> ToolDefinition {
+    let title = "Web fetch";
+    let input_schema = fetch::tool_schema();
+    let annotations = json!({ "readOnlyHint": true, "openWorldHint": true });
+    ToolDefinition {
+        definition_hash: definition_hash(
+            fetch::TOOL_NAME,
+            Some(title),
+            fetch::TOOL_DESCRIPTION,
+            &input_schema,
+            &annotations,
+        ),
+        name: fetch::TOOL_NAME.to_owned(),
+        title: Some(title.to_owned()),
+        description: fetch::TOOL_DESCRIPTION.to_owned(),
+        input_schema,
+        annotations,
+    }
+}
+
+/// Creates or updates the built-in fetch server from `config`. Like search,
+/// its tool is always approved; policies still need an access grant. A
+/// non-built-in server holding the config key or slug is a conflict.
+pub async fn ensure_fetch_server(
+    deps: &HubDeps,
+    config: &FetchConfig,
+) -> Result<McpServer, AppError> {
+    let repo = deps.repo();
+    let server = match repo.find_by_config_key(fetch::CONFIG_KEY).await? {
+        Some(server) if server.source == McpSource::Builtin => server,
+        Some(_) => {
+            return Err(AppError::conflict(format!(
+                "the config key {:?} is used by another MCP server",
+                fetch::CONFIG_KEY
+            )));
+        }
+        None => {
+            repo.insert_server(NewServer {
+                slug: fetch::SERVER_SLUG.to_owned(),
+                name: "Web fetch".to_owned(),
+                transport: McpTransport::Builtin,
+                url: None,
+                network_scope: NetworkScope::Public,
+                auth_secret_id: None,
+                headers: Default::default(),
+                config_key: Some(fetch::CONFIG_KEY.to_owned()),
+                enabled: config.enabled,
+                source: McpSource::Builtin,
+                tool_timeout_ms: deps.default_timeout_ms(),
+            })
+            .await?
+        }
+    };
+    if server.enabled != config.enabled {
+        repo.set_enabled(&server.id, config.enabled).await?;
+    }
+    let definition = fetch_definition();
+    repo.sync_tools(&server.id, std::slice::from_ref(&definition), true, None)
+        .await?;
+    repo.approve_tool(
+        &server.id,
+        fetch::TOOL_NAME,
+        &definition.definition_hash,
+        None,
+        None,
+        Some(config.auto_run),
+    )
+    .await?;
+    repo.server(&server.id).await
+}
+
 /// Lists a server's tools over a fresh session and stores them. With
 /// `auto_approve`, tools seen for the first time are approved as listed.
 pub async fn sync_server(
@@ -218,7 +291,11 @@ pub async fn sync_server(
     let repo = deps.repo();
     if server.transport == McpTransport::Builtin {
         let before = repo.list_tools(&server.id).await?.len();
-        ensure_search_server(deps).await?;
+        if server.config_key.as_deref() == Some(fetch::CONFIG_KEY) {
+            ensure_fetch_server(deps, &FetchConfig::load(&deps.settings()).await?).await?;
+        } else {
+            ensure_search_server(deps).await?;
+        }
         return Ok(SyncReport {
             discovered: 1,
             changed: 0,
@@ -446,6 +523,37 @@ async fn builtin_search(deps: &HubDeps, args: &Map<String, Value>) -> Result<Too
     })
 }
 
+/// Runs the built-in `fetch_url` tool.
+async fn builtin_fetch(deps: &HubDeps, args: &Map<String, Value>) -> Result<ToolOutput, AppError> {
+    let url = args
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::bad_request("url is required"))?;
+    let config = FetchConfig::load(&deps.settings()).await?;
+    if !config.enabled {
+        return Err(AppError::Unavailable("web fetch is disabled".into()));
+    }
+    let max_chars = args
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+    let page = fetch::fetch(&deps.http, &config, url, max_chars).await?;
+    Ok(ToolOutput {
+        content: vec![ToolContent::Text {
+            text: page.to_text(),
+        }],
+        is_error: !(200..300).contains(&page.status),
+        structured: Some(json!({
+            "url": page.url,
+            "status": page.status,
+            "content_type": page.content_type,
+            "title": page.title,
+            "bytes_read": page.bytes_read,
+            "truncated": page.truncated,
+        })),
+    })
+}
+
 /// Per-server session state.
 #[derive(Default)]
 struct Slot {
@@ -496,10 +604,16 @@ impl McpHub {
         &self.deps
     }
 
-    /// Registers the built-in search server and the `[mcp.stdio.*]` entries.
-    /// Run once at startup.
+    /// Registers the built-in search server, the built-in fetch server once
+    /// an admin saved its settings, and the `[mcp.stdio.*]` entries. Run once
+    /// at startup.
     pub async fn sync_static_servers(&self) -> Result<(), AppError> {
         ensure_search_server(&self.deps).await?;
+        if let Some(config) = FetchConfig::stored(&self.deps.settings()).await?
+            && let Err(err) = ensure_fetch_server(&self.deps, &config).await
+        {
+            tracing::warn!(error = %err, "could not register the built-in fetch server");
+        }
         stdio::sync_config_servers(
             &self.deps.repo(),
             &self.deps.config.mcp,
@@ -616,14 +730,19 @@ impl McpHub {
         let timeout = tool_timeout(server);
         let timed_out = || AppError::Upstream(ProviderError::Timeout("MCP tool call".into()));
         match server.transport {
-            McpTransport::Builtin => {
-                if tool.name != search::TOOL_NAME {
-                    return Err(AppError::not_found("MCP tool"));
+            McpTransport::Builtin => match (server.config_key.as_deref(), tool.name.as_str()) {
+                (Some(fetch::CONFIG_KEY), fetch::TOOL_NAME) => {
+                    tokio::time::timeout(timeout, builtin_fetch(&self.deps, &args))
+                        .await
+                        .map_err(|_| timed_out())?
                 }
-                tokio::time::timeout(timeout, builtin_search(&self.deps, &args))
-                    .await
-                    .map_err(|_| timed_out())?
-            }
+                (Some(search::SERVER_SLUG), search::TOOL_NAME) => {
+                    tokio::time::timeout(timeout, builtin_search(&self.deps, &args))
+                        .await
+                        .map_err(|_| timed_out())?
+                }
+                _ => Err(AppError::not_found("MCP tool")),
+            },
             McpTransport::Http | McpTransport::Stdio => {
                 let peer = self.peer(server).await?;
                 match tokio::time::timeout(timeout, upstream::call(&peer, &tool.name, args)).await {
@@ -2054,6 +2173,68 @@ mod tests {
             .await
             .expect("tool error");
         assert!(missing.is_error);
+    }
+
+    #[tokio::test]
+    async fn builtin_fetch_registers_and_refuses_blocked_targets() {
+        let h = ready().await;
+        let config = FetchConfig {
+            enabled: true,
+            blocked_cidrs: vec!["8.8.8.0/24".into()],
+            ..FetchConfig::default()
+        };
+        config.save(&h.deps().settings()).await.expect("save");
+        h.hub.sync_static_servers().await.expect("sync");
+        let server = h
+            .repo()
+            .find_by_config_key(fetch::CONFIG_KEY)
+            .await
+            .expect("query")
+            .expect("registered at startup");
+        assert_eq!(server.network_scope, NetworkScope::Public);
+        let policy = PolicyId::from(crate::ids::DEFAULT_POLICY_ID);
+        h.repo()
+            .replace_grants(&server.id, &[(policy, vec!["*".into()])])
+            .await
+            .expect("grant");
+        let user = session(UserRole::User);
+        let tools = h.hub.list_tools(&user).await.expect("list");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].qualified_name, "web__fetch_url");
+        assert!(!tools[0].auto_run);
+        for url in [
+            "https://8.8.8.8/",
+            "https://10.0.0.1/",
+            "http://example.org/",
+        ] {
+            let output = h
+                .hub
+                .call_tool(&user, invocation("web__fetch_url", json!({ "url": url })))
+                .await
+                .expect("tool error");
+            assert!(output.is_error, "{url}");
+        }
+        let blocked = h
+            .hub
+            .call_tool(
+                &user,
+                invocation("web__fetch_url", json!({ "url": "https://8.8.8.8/" })),
+            )
+            .await
+            .expect("tool error");
+        assert!(
+            blocked.to_text().contains("blocked range"),
+            "{}",
+            blocked.to_text()
+        );
+
+        let off = FetchConfig {
+            enabled: false,
+            ..config
+        };
+        off.save(&h.deps().settings()).await.expect("save");
+        ensure_fetch_server(h.deps(), &off).await.expect("ensure");
+        assert!(h.hub.list_tools(&user).await.expect("list").is_empty());
     }
 
     #[test]

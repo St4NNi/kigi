@@ -4,14 +4,21 @@
 //! (`2002::/16`) addresses are unwrapped and judged by their IPv4 address.
 //! Link-local, cloud metadata, multicast, unspecified, broadcast,
 //! documentation, benchmarking and reserved ranges are blocked in every scope.
+//! Admin-blocked ranges apply on top of the scope, to the address itself and
+//! to every IPv4 address it embeds.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
+use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 use super::NetError;
+use crate::error::AppError;
+
+/// Most entries an admin-blocked range list may hold.
+pub const MAX_BLOCKED_CIDRS: usize = 256;
 
 /// Where an outbound target may live.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -235,6 +242,82 @@ pub fn validate_ip(ip: IpAddr, scope: NetworkScope) -> Result<(), NetError> {
     }
 }
 
+/// [`validate_ip`], then refuses addresses in `blocked_cidrs`. IPv4 addresses
+/// carried in IPv4-mapped, NAT64, 6to4 and Teredo addresses are checked too.
+pub fn validate_ip_with_cidrs(
+    ip: IpAddr,
+    scope: NetworkScope,
+    blocked_cidrs: &[IpNet],
+) -> Result<(), NetError> {
+    validate_ip(ip, scope)?;
+    let mut candidates = vec![ip];
+    if let IpAddr::V6(v6) = ip {
+        candidates.extend(embedded_v4(v6).into_iter().map(IpAddr::V4));
+    }
+    match blocked_cidrs
+        .iter()
+        .find(|net| candidates.iter().any(|candidate| net.contains(candidate)))
+    {
+        Some(net) => Err(NetError::Blocked(format!(
+            "address {} is in the blocked range {net}",
+            canonical_ip(ip)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// IPv4 addresses inside an IPv6 address: IPv4-mapped, NAT64
+/// (`64:ff9b::/96`), 6to4 (`2002::/16`) and both Teredo (`2001::/32`) ends.
+fn embedded_v4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
+    let bits = u128::from(ip);
+    let at = |shift: u32| Ipv4Addr::from(((bits >> shift) & 0xffff_ffff) as u32);
+    let v6 = |a, b| Ipv6Addr::new(a, b, 0, 0, 0, 0, 0, 0);
+    let mut found: Vec<Ipv4Addr> = ip.to_ipv4_mapped().into_iter().collect();
+    if in_v6(ip, v6(0x64, 0xff9b), 96) {
+        found.push(at(0));
+    }
+    if in_v6(ip, v6(0x2002, 0), 16) {
+        found.push(at(80));
+    }
+    if in_v6(ip, v6(0x2001, 0), 32) {
+        found.push(at(64));
+        found.push(Ipv4Addr::from(!(bits as u32)));
+    }
+    found
+}
+
+/// Parses admin-blocked ranges: CIDR notation (`203.0.113.0/24`,
+/// `2001:db8::/32`) or single addresses (as `/32` or `/128`). Host bits are
+/// cleared and IPv4-mapped IPv6 ranges become IPv4 ranges.
+pub fn parse_blocked_cidrs(entries: &[String]) -> Result<Vec<IpNet>, AppError> {
+    if entries.len() > MAX_BLOCKED_CIDRS {
+        return Err(AppError::bad_request(format!(
+            "at most {MAX_BLOCKED_CIDRS} blocked ranges are allowed"
+        )));
+    }
+    let mut nets: Vec<IpNet> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let text = entry.trim();
+        let net = IpNet::from_str(text)
+            .map(|net| net.trunc())
+            .or_else(|_| IpAddr::from_str(text).map(IpNet::from))
+            .map_err(|_| AppError::bad_request(format!("invalid IP address or CIDR: {text:?}")))?;
+        let net = match net {
+            IpNet::V6(v6) if v6.prefix_len() >= 96 => match v6.network().to_ipv4_mapped() {
+                Some(v4) => Ipv4Net::new(v4, v6.prefix_len() - 96)
+                    .map(IpNet::V4)
+                    .unwrap_or(net),
+                None => net,
+            },
+            other => other,
+        };
+        if !nets.contains(&net) {
+            nets.push(net);
+        }
+    }
+    Ok(nets)
+}
+
 fn is_self(addr: SocketAddr, self_addrs: &[SocketAddr]) -> bool {
     is_self_with(addr, self_addrs, local_interface_ips)
 }
@@ -418,10 +501,37 @@ impl NetGuard {
         validate_url(url, scope, &self.self_addrs)
     }
 
+    /// [`NetGuard::validate_url`], and an IP-literal host must lie outside
+    /// `blocked_cidrs`.
+    pub fn validate_url_with_cidrs(
+        &self,
+        url: &Url,
+        scope: NetworkScope,
+        blocked_cidrs: &[IpNet],
+    ) -> Result<(), NetError> {
+        self.validate_url(url, scope)?;
+        match url.host() {
+            Some(Host::Ipv4(ip)) => validate_ip_with_cidrs(IpAddr::V4(ip), scope, blocked_cidrs),
+            Some(Host::Ipv6(ip)) => validate_ip_with_cidrs(IpAddr::V6(ip), scope, blocked_cidrs),
+            _ => Ok(()),
+        }
+    }
+
     /// Full pre-flight check: static URL checks, then resolves host names and
     /// requires every resolved address to pass (including the port check).
     pub async fn check_url(&self, url: &Url, scope: NetworkScope) -> Result<(), NetError> {
-        self.validate_url(url, scope)?;
+        self.check_url_with_cidrs(url, scope, &[]).await
+    }
+
+    /// [`NetGuard::check_url`], and every address must lie outside
+    /// `blocked_cidrs`.
+    pub async fn check_url_with_cidrs(
+        &self,
+        url: &Url,
+        scope: NetworkScope,
+        blocked_cidrs: &[IpNet],
+    ) -> Result<(), NetError> {
+        self.validate_url_with_cidrs(url, scope, blocked_cidrs)?;
         let Some(Host::Domain(name)) = url.host() else {
             return Ok(());
         };
@@ -437,6 +547,7 @@ impl NetGuard {
         }
         for addr in addrs {
             self.validate_socket_addr(addr, scope)?;
+            validate_ip_with_cidrs(addr.ip(), scope, blocked_cidrs)?;
         }
         Ok(())
     }
@@ -718,6 +829,126 @@ mod tests {
                 .validate_url(&url("http://0x7f000001/"), NetworkScope::Public)
                 .is_err()
         );
+    }
+
+    fn ranges(entries: &[&str]) -> Vec<IpNet> {
+        let entries: Vec<String> = entries.iter().map(|e| (*e).to_owned()).collect();
+        parse_blocked_cidrs(&entries).expect("ranges")
+    }
+
+    #[test]
+    fn blocked_ranges_are_parsed_and_normalized() {
+        let parsed = ranges(&[
+            " 8.8.8.0/24 ",
+            "2606:4700::/32",
+            "1.2.3.4",
+            "2606:4700::1111",
+            "10.1.2.3/8",
+            "::ffff:8.8.4.0/120",
+            "8.8.8.0/24",
+        ]);
+        let texts: Vec<String> = parsed.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            texts,
+            [
+                "8.8.8.0/24",
+                "2606:4700::/32",
+                "1.2.3.4/32",
+                "2606:4700::1111/128",
+                "10.0.0.0/8",
+                "8.8.4.0/24"
+            ]
+        );
+        for bad in [
+            "",
+            "nope",
+            "1.2.3.4/33",
+            "10.0.0.0/",
+            "2606:4700::/129",
+            "example.com",
+        ] {
+            assert!(parse_blocked_cidrs(&[bad.to_owned()]).is_err(), "{bad:?}");
+        }
+        let too_many: Vec<String> = (0..=MAX_BLOCKED_CIDRS)
+            .map(|n| format!("9.9.{}.{}", n / 256, n % 256))
+            .collect();
+        assert!(parse_blocked_cidrs(&too_many).is_err());
+        assert_eq!(
+            parse_blocked_cidrs(&too_many[..MAX_BLOCKED_CIDRS])
+                .expect("limit")
+                .len(),
+            MAX_BLOCKED_CIDRS
+        );
+    }
+
+    #[test]
+    fn blocked_ranges_cover_embedded_ipv4() {
+        let blocked = ranges(&["8.8.8.0/24", "2606:4700::/32", "1.1.1.1"]);
+        let public = NetworkScope::Public;
+        for text in [
+            "8.8.8.8",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+            "2002:808:808::1",
+            "2606:4700::1111",
+            "1.1.1.1",
+            "::ffff:1.1.1.1",
+        ] {
+            let err = validate_ip_with_cidrs(ip(text), public, &blocked).expect_err(text);
+            assert!(
+                matches!(&err, NetError::Blocked(m) if m.contains("blocked range")),
+                "{text}: {err}"
+            );
+        }
+        for text in ["8.8.4.4", "1.1.1.2", "2606:4701::1", "64:ff9b::808:404"] {
+            assert!(
+                validate_ip_with_cidrs(ip(text), public, &blocked).is_ok(),
+                "{text}"
+            );
+        }
+        assert!(validate_ip_with_cidrs(ip("10.0.0.1"), public, &[]).is_err());
+        let teredo = "2001:0:4136:e378:8000:63bf:3fff:fdd2".parse().expect("ip");
+        assert_eq!(
+            embedded_v4(teredo),
+            [
+                Ipv4Addr::new(65, 54, 227, 120),
+                Ipv4Addr::new(192, 0, 2, 45)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn url_checks_apply_blocked_ranges() {
+        let guard = NetGuard::default();
+        let blocked = ranges(&["8.8.8.0/24"]);
+        let public = NetworkScope::Public;
+        for text in ["https://8.8.8.8/", "https://[::ffff:8.8.8.8]/"] {
+            assert!(
+                guard
+                    .validate_url_with_cidrs(&url(text), public, &blocked)
+                    .is_err(),
+                "{text}"
+            );
+        }
+        assert!(
+            guard
+                .validate_url_with_cidrs(&url("https://8.8.4.4/"), public, &blocked)
+                .is_ok()
+        );
+        let loopback = NetworkScope::Loopback;
+        let local = url("http://localhost:9/");
+        assert!(
+            guard
+                .check_url_with_cidrs(&local, loopback, &[])
+                .await
+                .is_ok()
+        );
+        let all_loopback = ranges(&["127.0.0.0/8", "::1"]);
+        let err = guard
+            .check_url_with_cidrs(&local, loopback, &all_loopback)
+            .await
+            .expect_err("every answer is blocked");
+        assert!(matches!(err, NetError::Blocked(_)), "{err}");
     }
 
     #[tokio::test]

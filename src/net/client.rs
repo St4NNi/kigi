@@ -1,7 +1,7 @@
 //! Guarded outbound HTTP: PQ-TLS rustls config, DNS answers filtered through
 //! [`NetGuard`] at connect time (defeats DNS rebinding), the connected peer
-//! checked against Kigi's own listeners, redirects disabled and environment
-//! proxies ignored.
+//! checked against Kigi's own listeners and the admin-blocked ranges,
+//! redirects disabled and environment proxies ignored.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -11,27 +11,30 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use hyper_util::client::legacy::connect::{Connection, HttpInfo};
+use ipnet::IpNet;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Method, RequestBuilder, Response};
 use url::Url;
 
 use super::NetError;
-use super::guard::{NetGuard, NetworkScope, validate_ip};
+use super::guard::{NetGuard, NetworkScope, validate_ip_with_cidrs};
 
-/// Resolves host names and drops every address outside the scope.
-#[derive(Debug, Clone, Copy)]
+/// Resolves host names and drops every address outside the scope or inside
+/// a blocked range.
+#[derive(Debug, Clone)]
 struct GuardedResolver {
     scope: NetworkScope,
+    blocked: Arc<[IpNet]>,
 }
 
 impl Resolve for GuardedResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let scope = self.scope;
+        let (scope, blocked) = (self.scope, self.blocked.clone());
         let host = name.as_str().to_owned();
         Box::pin(async move {
             let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
             let allowed: Vec<SocketAddr> = resolved
-                .filter(|addr| validate_ip(addr.ip(), scope).is_ok())
+                .filter(|addr| validate_ip_with_cidrs(addr.ip(), scope, &blocked).is_ok())
                 .collect();
             if allowed.is_empty() {
                 let err = NetError::Blocked(format!(
@@ -49,11 +52,12 @@ impl Resolve for GuardedResolver {
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Checks the peer of every new connection, after DNS and port selection, so
-/// a rebound host name cannot reach Kigi's own listeners.
+/// a rebound host name cannot reach Kigi's own listeners or a blocked range.
 #[derive(Debug, Clone)]
 struct PeerCheckLayer {
     scope: NetworkScope,
     guard: Arc<NetGuard>,
+    blocked: Arc<[IpNet]>,
 }
 
 impl<S> tower::Layer<S> for PeerCheckLayer {
@@ -64,6 +68,7 @@ impl<S> tower::Layer<S> for PeerCheckLayer {
             inner,
             scope: self.scope,
             guard: self.guard.clone(),
+            blocked: self.blocked.clone(),
         }
     }
 }
@@ -73,6 +78,7 @@ struct PeerCheck<S> {
     inner: S,
     scope: NetworkScope,
     guard: Arc<NetGuard>,
+    blocked: Arc<[IpNet]>,
 }
 
 impl<S, R> tower::Service<R> for PeerCheck<S>
@@ -92,7 +98,7 @@ where
 
     fn call(&mut self, request: R) -> Self::Future {
         let connecting = self.inner.call(request);
-        let (scope, guard) = (self.scope, self.guard.clone());
+        let (scope, guard, blocked) = (self.scope, self.guard.clone(), self.blocked.clone());
         Box::pin(async move {
             let conn = connecting.await.map_err(Into::into)?;
             let mut extensions = http::Extensions::new();
@@ -102,6 +108,7 @@ where
                 .map(HttpInfo::remote_addr)
                 .ok_or_else(|| NetError::Blocked("connection has no peer address".into()))?;
             guard.validate_socket_addr(peer, scope)?;
+            validate_ip_with_cidrs(peer.ip(), scope, &blocked)?;
             Ok(conn)
         })
     }
@@ -117,6 +124,8 @@ pub struct HttpClientOptions {
     /// Maximum gap between body chunks.
     pub read_timeout: Option<Duration>,
     pub user_agent: String,
+    /// Admin-blocked ranges, refused on top of the scope (empty by default).
+    pub blocked_cidrs: Vec<IpNet>,
 }
 
 impl HttpClientOptions {
@@ -128,6 +137,7 @@ impl HttpClientOptions {
             request_timeout: None,
             read_timeout: None,
             user_agent: concat!("kigi/", env!("CARGO_PKG_VERSION")).to_owned(),
+            blocked_cidrs: Vec::new(),
         }
     }
 }
@@ -138,6 +148,7 @@ pub struct GuardedHttpClient {
     client: reqwest::Client,
     scope: NetworkScope,
     guard: Arc<NetGuard>,
+    blocked: Arc<[IpNet]>,
 }
 
 impl GuardedHttpClient {
@@ -146,14 +157,17 @@ impl GuardedHttpClient {
         tls: Arc<rustls::ClientConfig>,
         options: &HttpClientOptions,
     ) -> Result<Self, NetError> {
+        let blocked: Arc<[IpNet]> = options.blocked_cidrs.clone().into();
         let mut builder = reqwest::Client::builder()
             .tls_backend_preconfigured((*tls).clone())
             .dns_resolver(Arc::new(GuardedResolver {
                 scope: options.scope,
+                blocked: blocked.clone(),
             }))
             .connector_layer(PeerCheckLayer {
                 scope: options.scope,
                 guard: guard.clone(),
+                blocked: blocked.clone(),
             })
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -174,6 +188,7 @@ impl GuardedHttpClient {
             client,
             scope: options.scope,
             guard,
+            blocked,
         })
     }
 
@@ -191,14 +206,18 @@ impl GuardedHttpClient {
         &self.client
     }
 
-    /// Static checks for `url` (scheme, credentials, IP literals, own listener).
+    /// Static checks for `url` (scheme, credentials, IP literals, blocked
+    /// ranges, own listener).
     pub fn validate(&self, url: &Url) -> Result<(), NetError> {
-        self.guard.validate_url(url, self.scope)
+        self.guard
+            .validate_url_with_cidrs(url, self.scope, &self.blocked)
     }
 
     /// Pre-flight check that also resolves the host (use when saving config).
     pub async fn check(&self, url: &Url) -> Result<(), NetError> {
-        self.guard.check_url(url, self.scope).await
+        self.guard
+            .check_url_with_cidrs(url, self.scope, &self.blocked)
+            .await
     }
 
     pub fn request(&self, method: Method, url: Url) -> Result<RequestBuilder, NetError> {
@@ -392,6 +411,7 @@ mod tests {
         use std::str::FromStr;
         let public = GuardedResolver {
             scope: NetworkScope::Public,
+            blocked: Arc::from([]),
         };
         let name = Name::from_str("localhost").expect("name");
         let err = public
@@ -403,6 +423,7 @@ mod tests {
 
         let loopback = GuardedResolver {
             scope: NetworkScope::Loopback,
+            blocked: Arc::from([]),
         };
         let name = Name::from_str("localhost").expect("name");
         let addrs: Vec<SocketAddr> = loopback.resolve(name).await.expect("resolves").collect();
@@ -447,6 +468,41 @@ mod tests {
         let server = tokio::spawn(async move { other.accept().await.map(|_| ()) });
         let reached = client.inner().get(url).send().await;
         assert!(server.await.expect("join").is_ok(), "{reached:?}");
+    }
+
+    #[tokio::test]
+    async fn blocked_ranges_apply_at_connect_time() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let mut options = HttpClientOptions::new(NetworkScope::Loopback);
+        options.request_timeout = Some(Duration::from_secs(30));
+        options.blocked_cidrs = vec!["127.0.0.0/8".parse().expect("net")];
+        let client = factory(Vec::new()).build(&options).expect("client");
+        let literal = Url::parse(&format!("http://127.0.0.1:{port}/")).expect("url");
+        let err = client.validate(&literal).expect_err("literal blocked");
+        assert!(matches!(err, NetError::Blocked(_)), "{err}");
+        // The raw client skips the static checks; the peer check still refuses.
+        let err = client
+            .inner()
+            .get(literal)
+            .send()
+            .await
+            .expect_err("blocked");
+        assert!(error_chain(&err).contains("blocked range"), "{err:?}");
+
+        let resolver = GuardedResolver {
+            scope: NetworkScope::Loopback,
+            blocked: vec![
+                "127.0.0.0/8".parse().expect("net"),
+                "::1/128".parse().expect("net"),
+            ]
+            .into(),
+        };
+        let name = <Name as std::str::FromStr>::from_str("localhost").expect("name");
+        let err = resolver.resolve(name).await.err().expect("all dropped");
+        assert!(err.to_string().contains("no address allowed"), "{err}");
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 //! Admin console API (`/api/admin/*`).
 
 pub mod backends;
+pub mod fetch;
 pub mod mcp;
 pub mod models;
 pub mod oidc;
@@ -24,5 +25,6 @@ pub fn routes() -> Router<AppState> {
         .merge(models::routes())
         .merge(mcp::routes())
         .merge(search::routes())
+        .merge(fetch::routes())
         .merge(security::routes())
 }

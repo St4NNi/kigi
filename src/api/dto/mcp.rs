@@ -1,4 +1,4 @@
-//! MCP DTOs (servers, tools, access, search settings).
+//! MCP DTOs (servers, tools, access, search and fetch settings).
 //! Owned by the MCP hub, gateway and web search workstream.
 
 use std::collections::BTreeMap;
@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::db::mcp::{McpGrant, McpServer, McpTool};
 use crate::ids::{McpServerId, PolicyId};
+use crate::mcp::fetch::FetchConfig;
 use crate::mcp::names::qualified_name;
 use crate::mcp::search::{SearchConfig, SearchProviderKind};
 use crate::net::NetworkScope;
@@ -271,6 +272,80 @@ pub struct SearchTestResponse {
     pub ok: bool,
     pub results_count: usize,
     pub sample_titles: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// `GET` and `PUT /api/admin/fetch`. In a `PUT`, omitted fields take their
+/// defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FetchConfigDto {
+    pub enabled: bool,
+    pub auto_run: bool,
+    pub allow_http: bool,
+    pub blocked_cidrs: Vec<String>,
+    pub allowed_domains: Vec<String>,
+    pub blocked_domains: Vec<String>,
+    pub max_response_bytes: usize,
+    pub max_output_chars: usize,
+    pub timeout_ms: u64,
+    pub max_redirects: u8,
+}
+
+impl Default for FetchConfigDto {
+    fn default() -> Self {
+        Self::from(&FetchConfig::default())
+    }
+}
+
+impl From<&FetchConfig> for FetchConfigDto {
+    fn from(config: &FetchConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            auto_run: config.auto_run,
+            allow_http: config.allow_http,
+            blocked_cidrs: config.blocked_cidrs.clone(),
+            allowed_domains: config.allowed_domains.clone(),
+            blocked_domains: config.blocked_domains.clone(),
+            max_response_bytes: config.max_response_bytes,
+            max_output_chars: config.max_output_chars,
+            timeout_ms: config.timeout_ms,
+            max_redirects: config.max_redirects,
+        }
+    }
+}
+
+impl From<FetchConfigDto> for FetchConfig {
+    fn from(dto: FetchConfigDto) -> Self {
+        Self {
+            enabled: dto.enabled,
+            auto_run: dto.auto_run,
+            allow_http: dto.allow_http,
+            blocked_cidrs: dto.blocked_cidrs,
+            allowed_domains: dto.allowed_domains,
+            blocked_domains: dto.blocked_domains,
+            max_response_bytes: dto.max_response_bytes,
+            max_output_chars: dto.max_output_chars,
+            timeout_ms: dto.timeout_ms,
+            max_redirects: dto.max_redirects,
+        }
+    }
+}
+
+/// `POST /api/admin/fetch/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FetchTestRequest {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchTestResponse {
+    pub ok: bool,
+    pub status: Option<u16>,
+    pub title: Option<String>,
+    pub bytes_read: usize,
+    pub excerpt: Option<String>,
     pub error: Option<String>,
 }
 
