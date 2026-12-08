@@ -11,3 +11,4 @@
 kigi.toml
 kigi.master.key
 .env
+/lcov.info

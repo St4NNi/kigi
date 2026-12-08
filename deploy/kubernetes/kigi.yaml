@@ -112,8 +112,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: kigi
-          # Replace with the image you built and pushed.
-          image: registry.example.com/kigi:0.1.0
+          # Published distroless image. Pin to a release tag or digest.
+          image: ghcr.io/st4nni/kigi:0.1.0
           imagePullPolicy: IfNotPresent
           args: ["serve", "--config", "/etc/kigi/kigi.toml"]
           ports:

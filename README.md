@@ -12,6 +12,9 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/St4NNi/kigi/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/St4NNi/kigi/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://codecov.io/gh/St4NNi/kigi"><img alt="Codecov" src="https://codecov.io/gh/St4NNi/kigi/graph/badge.svg"></a>
+  <a href="https://github.com/St4NNi/kigi/releases"><img alt="Release" src="https://img.shields.io/github/v/release/St4NNi/kigi?color=059669"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-059669"></a>
   <img alt="Rust 1.99 or newer" src="https://img.shields.io/badge/rust-1.99%2B-059669">
   <img alt="Distroless container image" src="https://img.shields.io/badge/container-distroless-059669">
@@ -93,7 +96,7 @@ Back up the master key. Without it, stored secrets cannot be decrypted. You can 
 
 ### Container image
 
-The `Dockerfile` builds the web console and the release binary, and copies the binary into `gcr.io/distroless/cc-debian12:nonroot`. The runtime image has no shell and no package manager, and runs as uid and gid 65532. Data lives in the `/data` volume.
+Prebuilt images are published to `ghcr.io/st4nni/kigi` on each release, or you can build locally from the `Dockerfile`. The `Dockerfile` builds the web console and the release binary, and copies the binary into `gcr.io/distroless/cc-debian12:nonroot`. The runtime image has no shell and no package manager, and runs as uid and gid 65532. Data lives in the `/data` volume.
 
 ```bash
 docker build -t kigi:latest .
@@ -397,3 +400,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup, checks and com
 ## License
 
 Kigi is licensed under the [Apache License 2.0](LICENSE).
+
+## LLM Notice
+
+This tool has been built using a mixture of LLMs, mostly Gemini 4 Neon, Fable 5.2, Opus 5.5 and Astra 6.2 as reviewer.
