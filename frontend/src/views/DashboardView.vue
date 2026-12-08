@@ -128,7 +128,9 @@ onMounted(async () => {
         <section class="card">
           <div class="card-head">
             <p class="card-title shrink-0">Your policy</p>
-            <Badge mono class="max-w-full min-w-0 shrink" :title="auth.policy?.name"><span class="min-w-0 truncate">{{ auth.policy?.name }}</span></Badge>
+            <div class="flex min-w-0 justify-end">
+              <Badge mono class="max-w-full" :title="auth.policy?.name"><span class="min-w-0 truncate">{{ auth.policy?.name }}</span></Badge>
+            </div>
           </div>
           <dl class="divide-y divide-line text-[13px]">
             <div v-for="[label, value] in limits" :key="label" class="flex justify-between gap-3 px-4 py-2">
