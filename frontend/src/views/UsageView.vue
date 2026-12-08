@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Activity, ArrowDownToLine, ArrowUpFromLine, ChartColumn, Coins, LoaderCircle, Table2 } from 'lucide-vue-next'
-import { computed, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 
 import { api } from '../api/client'
 import type { AdminUsageSummary, DailyUsage, ModelUsage, Page, PortalUsage, UsageEvent, UsageEventStatus } from '../api/types'
@@ -17,11 +17,26 @@ import { useToastStore } from '../stores/toast'
 
 type Scope = 'mine' | 'all'
 type Metric = 'cost' | 'tokens' | 'requests'
+/** Days ending today, or a custom range. */
+type Period = number | 'custom'
+
+const DAY_MS = 86_400_000
+const MAX_RANGE_DAYS = 366
+
+/** `YYYY-MM-DD` of the UTC day `offset` days from today. */
+function utcDay(offset = 0): string {
+  const now = new Date()
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + offset)).toISOString().slice(0, 10)
+}
 
 const auth = useAuthStore()
 const toast = useToastStore()
 const scope = ref<Scope>('mine')
-const days = ref(30)
+const period = ref<Period>(30)
+const today = utcDay()
+const range = reactive({ from: utcDay(-29), to: today })
+/** The days of the loaded summary; `days` is `null` for a custom range. */
+const loaded = ref<{ from: string; to: string; days: number | null }>({ from: utcDay(-29), to: today, days: 30 })
 const metric = ref<Metric>('cost')
 const showTable = ref(false)
 const summary = ref<PortalUsage | AdminUsageSummary | null>(null)
@@ -36,14 +51,36 @@ const byUser = computed(() => (summary.value && 'by_user' in summary.value ? sum
 const byBackend = computed(() => (summary.value && 'by_backend' in summary.value ? (summary.value.by_backend ?? []) : []))
 const totals = computed(() => summary.value?.totals)
 
-/** One entry per UTC day, oldest first, with zero rows for quiet days. */
+const rangeError = computed(() => {
+  if (period.value !== 'custom') return null
+  if (!range.from || !range.to) return 'Pick a start and an end date.'
+  if (range.from > range.to) return 'The start date must not be after the end date.'
+  if ((Date.parse(range.to) - Date.parse(range.from)) / DAY_MS + 1 > MAX_RANGE_DAYS) return `A range spans at most ${MAX_RANGE_DAYS} days.`
+  return null
+})
+/** `from` and `to` of a valid custom range, empty for a preset, `null` while invalid. */
+const rangeQuery = computed(() => {
+  if (period.value !== 'custom') return {}
+  return rangeError.value ? null : { from: range.from, to: range.to }
+})
+
+function shortDay(day: string, year: boolean): string {
+  const options: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric', timeZone: 'UTC' }
+  return new Date(`${day}T00:00:00Z`).toLocaleDateString(undefined, year ? { ...options, year: 'numeric' } : options)
+}
+const periodLabel = computed(() => {
+  const { from, to, days } = loaded.value
+  if (days !== null) return `last ${days} days`
+  const year = from.slice(0, 4) !== to.slice(0, 4) || to.slice(0, 4) !== today.slice(0, 4)
+  return `${shortDay(from, year)} to ${shortDay(to, year)}`
+})
+
+/** One entry per UTC day of the loaded summary, oldest first, with zero rows for quiet days. */
 const series = computed<DailyUsage[]>(() => {
   const rows = new Map((summary.value?.daily ?? []).map((row) => [row.day, row]))
-  const today = new Date()
   const list: DailyUsage[] = []
-  for (let offset = days.value - 1; offset >= 0; offset -= 1) {
-    const date = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - offset))
-    const day = date.toISOString().slice(0, 10)
+  for (let time = Date.parse(loaded.value.from); time <= Date.parse(loaded.value.to); time += DAY_MS) {
+    const day = new Date(time).toISOString().slice(0, 10)
     list.push(rows.get(day) ?? { day, requests: 0, failed_requests: 0, input_tokens: 0, output_tokens: 0, cost_nusd: 0 })
   }
   return list
@@ -79,10 +116,15 @@ const statusTones: Record<UsageEventStatus, Tone> = {
 }
 
 async function loadSummary(): Promise<void> {
+  const filter = rangeQuery.value
+  if (!filter) return
+  const days = period.value === 'custom' ? null : period.value
+  const shown = days === null ? { from: range.from, to: range.to, days } : { from: utcDay(1 - days), to: utcDay(), days }
   loading.value = true
   try {
     const path = scope.value === 'all' ? '/api/admin/usage/summary' : '/api/portal/usage'
-    summary.value = await api.get<PortalUsage | AdminUsageSummary>(path, { days: days.value })
+    summary.value = await api.get<PortalUsage | AdminUsageSummary>(path, days === null ? filter : { days })
+    loaded.value = shown
   } catch (err) {
     toast.error(err, 'Could not load usage')
   } finally {
@@ -91,11 +133,14 @@ async function loadSummary(): Promise<void> {
 }
 
 async function loadEvents(more = false): Promise<void> {
+  const filter = rangeQuery.value
+  if (!filter) return
   loadingEvents.value = true
   try {
     const page = await api.get<Page<UsageEvent>>(`${base.value}/events`, {
       limit: 50,
       before_id: more ? cursor.value : undefined,
+      ...filter,
     })
     events.value = more ? [...events.value, ...page.items] : page.items
     cursor.value = page.next_before_id
@@ -106,7 +151,15 @@ async function loadEvents(more = false): Promise<void> {
   }
 }
 
-watch(days, loadSummary)
+// A custom range starts as the window of the preset it replaces.
+watch(period, (next, prev) => {
+  if (next === 'custom' && prev !== 'custom') Object.assign(range, { from: utcDay(1 - prev), to: utcDay() })
+})
+// Events are only filtered by a custom range.
+watch([period, () => range.from, () => range.to], ([next], [prev]) => {
+  void loadSummary()
+  if (next === 'custom' || prev === 'custom') void loadEvents()
+})
 watch(
   scope,
   () => {
@@ -130,14 +183,24 @@ watch(
         ]"
       />
       <Segmented
-        v-model="days"
+        v-model="period"
         label="Period"
         :options="[
           { value: 7, label: '7 days' },
           { value: 30, label: '30 days' },
           { value: 90, label: '90 days' },
+          { value: 'custom', label: 'Custom' },
         ]"
       />
+      <div v-if="period === 'custom'" class="flex w-full flex-col gap-1 sm:w-auto">
+        <div class="flex items-center gap-1.5 text-xs text-muted">
+          <label for="usage-from">From</label>
+          <input id="usage-from" v-model="range.from" type="date" class="input h-8 flex-1 sm:w-36 sm:flex-none" :max="today" />
+          <label for="usage-to">to</label>
+          <input id="usage-to" v-model="range.to" type="date" class="input h-8 flex-1 sm:w-36 sm:flex-none" :max="today" />
+        </div>
+        <p v-if="rangeError" role="alert" class="text-xs text-danger">{{ rangeError }}</p>
+      </div>
     </PageHeader>
 
     <div v-if="budgets" class="mb-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -145,7 +208,7 @@ watch(
       <BudgetGauge label="Monthly budget" :window="budgets.monthly" />
     </div>
     <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-      <StatTile label="Cost" :icon="Coins" :value="formatUsd(totals?.cost_nusd ?? 0)" :sub="`last ${days} days`" />
+      <StatTile label="Cost" :icon="Coins" :value="formatUsd(totals?.cost_nusd ?? 0)" :sub="periodLabel" />
       <StatTile
         label="Requests"
         :icon="Activity"
@@ -187,7 +250,7 @@ watch(
       </div>
       <div v-if="loading" class="flex justify-center py-16 text-faint"><LoaderCircle :size="18" class="animate-spin" /></div>
       <div v-else-if="!showTable" class="px-4 pt-6 pb-3">
-        <BarChart :points="points" :format="formatters[metric]" :title="`Daily ${metric}, last ${days} days`" />
+        <BarChart :points="points" :format="formatters[metric]" :title="`Daily ${metric}, ${periodLabel}`" />
       </div>
       <div v-else class="max-h-80 overflow-auto">
         <table class="table">
@@ -296,7 +359,9 @@ watch(
 
     <section class="card mt-6 overflow-hidden">
       <div class="card-head"><p class="card-title">Recent requests</p></div>
-      <p v-if="!events.length && !loadingEvents" class="px-4 py-8 text-center text-xs text-faint">No requests yet.</p>
+      <p v-if="!events.length && !loadingEvents" class="px-4 py-8 text-center text-xs text-faint">
+        {{ period === 'custom' ? 'No requests in this period.' : 'No requests yet.' }}
+      </p>
       <div v-else class="overflow-x-auto">
         <table class="table">
           <thead>
