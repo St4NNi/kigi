@@ -372,6 +372,12 @@ export interface OidcTestResult {
   error: string | null
 }
 
+// Admin: global API key settings
+
+export interface AuthSettings {
+  api_key_max_ttl_secs: number | null
+}
+
 // Admin: backends, models and routes
 
 export type BackendKind = 'openai_compat' | 'ollama' | 'anthropic'

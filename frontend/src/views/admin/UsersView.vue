@@ -3,14 +3,14 @@ import { KeySquare, LoaderCircle, LogOut, Pencil, Plus, Trash2 } from 'lucide-vu
 import { computed, onMounted, ref } from 'vue'
 
 import { api, seg } from '../../api/client'
-import type { AdminUser, Policy } from '../../api/types'
+import type { AdminUser, AuthSettings, Policy } from '../../api/types'
 import PolicyModal from '../../components/admin/PolicyModal.vue'
 import UserModal from '../../components/admin/UserModal.vue'
 import Badge from '../../components/ui/Badge.vue'
 import Modal from '../../components/ui/Modal.vue'
 import PageHeader from '../../components/ui/PageHeader.vue'
 import Segmented from '../../components/ui/Segmented.vue'
-import { formatCompact, formatDateTime, formatDuration, formatUsd, relativeTime } from '../../lib/format'
+import { LIFETIME_PRESETS, daysToSecs, formatCompact, formatDateTime, formatDuration, formatUsd, relativeTime } from '../../lib/format'
 import { useAuthStore } from '../../stores/auth'
 import { useConfirmStore } from '../../stores/confirm'
 import { useToastStore } from '../../stores/toast'
@@ -29,6 +29,11 @@ const policyModal = ref<{ open: boolean; policy: Policy | null }>({ open: false,
 const resetting = ref<AdminUser | null>(null)
 const newPassword = ref('')
 const resetBusy = ref(false)
+const lifetimeLoaded = ref(false)
+const savedLifetime = ref<number | null>(null)
+const lifetimeDays = ref<number | string>('')
+const lifetimeBusy = ref(false)
+const lifetimeSecs = computed(() => daysToSecs(lifetimeDays.value))
 
 const policyName = computed(() => {
   const names = new Map(policies.value.map((policy) => [policy.id, policy.name]))
@@ -38,16 +43,39 @@ const policyName = computed(() => {
 const limit = (value: number | null) => (value === null ? 'No limit' : formatCompact(value))
 const budget = (value: number | null) => (value === null ? 'No limit' : formatUsd(value))
 
+function applyLifetime(settings: AuthSettings): void {
+  lifetimeLoaded.value = true
+  savedLifetime.value = settings.api_key_max_ttl_secs
+  lifetimeDays.value = settings.api_key_max_ttl_secs ? settings.api_key_max_ttl_secs / 86400 : ''
+}
+
 async function load(): Promise<void> {
-  const [userResult, policyResult] = await Promise.allSettled([
+  const [userResult, policyResult, authResult] = await Promise.allSettled([
     api.get<{ users: AdminUser[] }>('/api/admin/users'),
     api.get<{ policies: Policy[] }>('/api/admin/policies'),
+    api.get<AuthSettings>('/api/admin/auth/settings'),
   ])
   if (userResult.status === 'fulfilled') users.value = userResult.value.users
   else toast.error(userResult.reason, 'Could not load users')
   if (policyResult.status === 'fulfilled') policies.value = policyResult.value.policies
   else toast.error(policyResult.reason, 'Could not load policies')
+  if (authResult.status === 'fulfilled') applyLifetime(authResult.value)
+  else toast.error(authResult.reason, 'Could not load the API key lifetime limit')
   loading.value = false
+}
+
+async function saveLifetime(): Promise<void> {
+  const secs = lifetimeSecs.value
+  if (secs === undefined) return
+  lifetimeBusy.value = true
+  try {
+    applyLifetime(await api.put<AuthSettings>('/api/admin/auth/settings', { api_key_max_ttl_secs: secs }))
+    toast.success('API key lifetime limit saved')
+  } catch (err) {
+    toast.error(err, 'Could not save the API key lifetime limit')
+  } finally {
+    lifetimeBusy.value = false
+  }
 }
 
 function upsert<T extends { id: string }>(list: T[], item: T): T[] {
@@ -139,6 +167,43 @@ onMounted(load)
       </button>
     </PageHeader>
 
+    <section v-if="tab === 'policies' && lifetimeLoaded" class="card mb-4 min-w-0">
+      <div class="card-head flex-wrap">
+        <div class="min-w-0">
+          <p class="card-title">Global maximum API key lifetime</p>
+          <p class="text-xs text-muted">Caps newly created and rotated API keys across every policy. A policy can set a shorter limit.</p>
+        </div>
+        <span class="shrink-0 text-xs whitespace-nowrap text-muted">Current limit: {{ savedLifetime ? formatDuration(savedLifetime) : 'none' }}</span>
+      </div>
+      <form class="flex min-w-0 flex-wrap items-center gap-2 p-4" @submit.prevent="saveLifetime">
+        <button
+          v-for="preset in LIFETIME_PRESETS"
+          :key="preset.label"
+          type="button"
+          class="chip"
+          :class="{ 'chip-on': lifetimeSecs === daysToSecs(preset.days) }"
+          @click="lifetimeDays = preset.days ?? ''"
+        >
+          {{ preset.label }}
+        </button>
+        <div class="flex min-w-0 items-center gap-2">
+          <input
+            v-model="lifetimeDays"
+            class="input num w-28"
+            type="number"
+            min="1"
+            step="1"
+            placeholder="No limit"
+            aria-label="Global maximum API key lifetime in days"
+          />
+          <span class="text-xs text-muted">days</span>
+          <button type="submit" class="btn btn-primary" :disabled="lifetimeBusy || lifetimeSecs === undefined || lifetimeSecs === savedLifetime">
+            <LoaderCircle v-if="lifetimeBusy" :size="14" class="animate-spin" /> Save
+          </button>
+        </div>
+      </form>
+    </section>
+
     <div class="card overflow-hidden">
       <div v-if="loading" class="flex justify-center py-12 text-faint"><LoaderCircle :size="18" class="animate-spin" /></div>
       <div v-else-if="tab === 'users'" class="overflow-x-auto">
@@ -220,7 +285,7 @@ onMounted(load)
               <td class="num text-right">{{ budget(policy.monthly_budget_nusd) }}</td>
               <td class="num text-xs whitespace-nowrap">
                 {{ policy.max_api_keys }}
-                <span class="text-faint">· {{ policy.api_key_max_ttl_secs ? formatDuration(policy.api_key_max_ttl_secs) : 'no expiry limit' }}</span>
+                <span class="text-faint">· {{ policy.api_key_max_ttl_secs ? formatDuration(policy.api_key_max_ttl_secs) : 'no policy limit' }}</span>
               </td>
               <td><Badge :tone="policy.mcp_enabled ? 'accent' : 'neutral'">{{ policy.mcp_enabled ? 'on' : 'off' }}</Badge></td>
               <td>

@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { LoaderCircle } from 'lucide-vue-next'
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 
 import { api, seg } from '../../api/client'
 import type { Policy } from '../../api/types'
-import { optionalNumber, optionalUsd, usdInput } from '../../lib/format'
+import { LIFETIME_PRESETS, daysToSecs, optionalNumber, optionalUsd, usdInput } from '../../lib/format'
 import { useToastStore } from '../../stores/toast'
 import Field from '../ui/Field.vue'
 import ListInput from '../ui/ListInput.vue'
@@ -31,6 +31,7 @@ const form = reactive({
   monthly: '' as Text,
   mcp: true,
 })
+const ttlSecs = computed(() => daysToSecs(form.ttlDays))
 
 watch(
   () => props.open,
@@ -55,14 +56,15 @@ watch(
 )
 
 async function submit(): Promise<void> {
+  const ttl = ttlSecs.value
+  if (ttl === undefined) return
   busy.value = true
-  const days = optionalNumber(form.ttlDays)
   const body = {
     name: form.name.trim(),
     description: form.description.trim(),
     model_patterns: form.patterns,
     max_api_keys: Number(form.maxKeys) || 0,
-    api_key_max_ttl_secs: days ? Math.round(days * 86400) : null,
+    api_key_max_ttl_secs: ttl,
     rpm_limit: optionalNumber(form.rpm),
     tpm_limit: optionalNumber(form.tpm),
     max_concurrency: optionalNumber(form.concurrency),
@@ -106,13 +108,31 @@ async function submit(): Promise<void> {
         <Field label="Daily budget (USD)" for="policy-daily"><input id="policy-daily" v-model="form.daily" class="input num" type="number" min="0" step="0.01" placeholder="No limit" /></Field>
         <Field label="Monthly budget (USD)" for="policy-monthly"><input id="policy-monthly" v-model="form.monthly" class="input num" type="number" min="0" step="0.01" placeholder="No limit" /></Field>
         <Field label="API keys per user" for="policy-keys"><input id="policy-keys" v-model="form.maxKeys" class="input num" type="number" min="0" /></Field>
-        <Field label="Key lifetime (days)" for="policy-ttl"><input id="policy-ttl" v-model="form.ttlDays" class="input num" type="number" min="1" placeholder="No limit" /></Field>
       </div>
+      <Field
+        label="Max API key lifetime (days)"
+        for="policy-ttl"
+        hint="Applies to new and rotated keys of this policy. Empty means no policy limit, and any global limit still applies."
+      >
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
+          <input id="policy-ttl" v-model="form.ttlDays" class="input num w-28" type="number" min="1" step="1" placeholder="No limit" />
+          <button
+            v-for="preset in LIFETIME_PRESETS"
+            :key="preset.label"
+            type="button"
+            class="chip"
+            :class="{ 'chip-on': ttlSecs === daysToSecs(preset.days) }"
+            @click="form.ttlDays = preset.days ?? ''"
+          >
+            {{ preset.label }}
+          </button>
+        </div>
+      </Field>
       <label class="flex items-center gap-2 text-[13px]"><Toggle v-model="form.mcp" label="MCP tools" /> Allow MCP tools</label>
     </form>
     <template #footer>
       <button type="button" class="btn btn-ghost" @click="emit('close')">Cancel</button>
-      <button type="submit" form="policy-form" class="btn btn-primary" :disabled="busy || !form.name.trim()">
+      <button type="submit" form="policy-form" class="btn btn-primary" :disabled="busy || !form.name.trim() || ttlSecs === undefined">
         <LoaderCircle v-if="busy" :size="14" class="animate-spin" /> {{ policy ? 'Save changes' : 'Add policy' }}
       </button>
     </template>

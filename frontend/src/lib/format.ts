@@ -137,6 +137,22 @@ export function formatDuration(secs: number | null | undefined): string {
   return `${Math.round(secs / 60)} min`
 }
 
+/** API key lifetime limit presets in days, `null` for no limit. */
+export const LIFETIME_PRESETS: { days: number | null; label: string }[] = [
+  { days: 30, label: '30 days' },
+  { days: 90, label: '90 days' },
+  { days: 180, label: '6 months' },
+  { days: 365, label: '1 year' },
+  { days: null, label: 'No limit' },
+]
+
+/** Days input to seconds: `null` when empty, `undefined` unless whole days of at least 1. */
+export function daysToSecs(text: string | number | null | undefined): number | null | undefined {
+  if (text === null || text === undefined || text === '') return null
+  const days = Number(text)
+  return Number.isInteger(days) && days >= 1 ? days * 86400 : undefined
+}
+
 /** Splits a comma or newline separated list. */
 export function parseList(text: string): string[] {
   return text
