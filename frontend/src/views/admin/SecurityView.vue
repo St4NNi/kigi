@@ -79,7 +79,7 @@ onMounted(load)
     <PageHeader title="Security" description="How Kigi accepts connections, encrypts stored secrets and protects the audit log." />
 
     <div v-if="!status" class="flex justify-center py-12 text-faint"><LoaderCircle :size="18" class="animate-spin" /></div>
-    <div v-else class="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
+    <div v-else class="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
       <section class="card flex min-w-0 flex-col">
         <div class="card-head">
           <div class="flex min-w-0 items-center gap-2"><Network :size="15" class="shrink-0 text-muted" /><p class="card-title">Listener and TLS</p></div>

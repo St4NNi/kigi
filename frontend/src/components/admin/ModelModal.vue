@@ -187,7 +187,7 @@ function toggleCapability(capability: string): void {
     <Segmented v-if="tabs.length > 1" v-model="tab" class="mb-4" label="Model sections" :options="tabs" />
 
     <form v-if="tab === 'general'" id="model-form" class="space-y-4" @submit.prevent="saveGeneral">
-      <div class="grid gap-3 sm:grid-cols-2">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="Client-visible name" for="model-name" hint="What clients send as model.">
           <input id="model-name" v-model="general.name" class="input font-mono" required />
         </Field>
@@ -198,7 +198,7 @@ function toggleCapability(capability: string): void {
       <Field label="Description" for="model-description">
         <textarea id="model-description" v-model="general.description" class="input" rows="2" />
       </Field>
-      <div class="grid gap-3 sm:grid-cols-3">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Field label="Kind" for="model-kind">
           <select id="model-kind" v-model="general.kind" class="input">
             <option value="chat">Chat</option>
@@ -285,7 +285,7 @@ function toggleCapability(capability: string): void {
         </li>
       </ul>
       <p v-else class="rounded-lg border border-dashed border-line py-6 text-center text-xs text-faint">No routes. The model cannot be served.</p>
-      <form class="grid gap-3 rounded-lg border border-line p-3 sm:grid-cols-[1fr_1fr_90px_90px_auto] sm:items-end" @submit.prevent="addRoute">
+      <form class="grid grid-cols-1 gap-3 rounded-lg border border-line p-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_90px_90px_auto] sm:items-end" @submit.prevent="addRoute">
         <Field label="Backend" for="route-backend">
           <select id="route-backend" v-model="route.backendId" class="input" required>
             <option v-for="backend in backends" :key="backend.id" :value="backend.id">{{ backend.name }}</option>

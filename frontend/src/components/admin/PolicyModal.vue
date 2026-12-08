@@ -87,7 +87,7 @@ async function submit(): Promise<void> {
 <template>
   <Modal :open="open" :title="policy ? `Edit policy ${policy.name}` : 'Add policy'" size="lg" @close="emit('close')">
     <form id="policy-form" class="space-y-4" @submit.prevent="submit">
-      <div class="grid gap-3 sm:grid-cols-2">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="Name" for="policy-name">
           <input id="policy-name" v-model="form.name" class="input" required />
         </Field>
@@ -98,7 +98,7 @@ async function submit(): Promise<void> {
       <Field label="Allowed models" hint="Exact names or a trailing *. Use * for every model.">
         <ListInput v-model="form.patterns" placeholder="*" />
       </Field>
-      <div class="grid gap-3 sm:grid-cols-4">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-4">
         <Field label="Requests / min" for="policy-rpm"><input id="policy-rpm" v-model="form.rpm" class="input num" type="number" min="0" placeholder="No limit" /></Field>
         <Field label="Tokens / min" for="policy-tpm"><input id="policy-tpm" v-model="form.tpm" class="input num" type="number" min="0" placeholder="No limit" /></Field>
         <Field label="Concurrency" for="policy-concurrency"><input id="policy-concurrency" v-model="form.concurrency" class="input num" type="number" min="0" placeholder="No limit" /></Field>

@@ -137,8 +137,8 @@ onMounted(load)
           </div>
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-2">
-              <p class="text-[14px] font-semibold">{{ server.name }}</p>
-              <Badge mono>{{ server.slug }}</Badge>
+              <p class="min-w-0 text-[14px] font-semibold [overflow-wrap:anywhere]">{{ server.name }}</p>
+              <Badge mono class="max-w-full" :title="server.slug"><span class="min-w-0 truncate">{{ server.slug }}</span></Badge>
               <Badge :tone="server.transport === 'builtin' ? 'info' : 'neutral'">{{ server.transport }}</Badge>
               <ScopeBadge v-if="server.transport === 'http'" :scope="server.network_scope" />
               <Badge v-if="counts(server).changed" tone="danger">{{ counts(server).changed }} changed</Badge>

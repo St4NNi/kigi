@@ -112,7 +112,7 @@ onMounted(async () => {
       <Toggle v-model="form.enabled" label="Enable web search" :disabled="!loaded" />
     </div>
     <form class="space-y-4 p-4" @submit.prevent="save">
-      <div class="grid gap-3 sm:grid-cols-3">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Field label="Provider" for="search-provider">
           <select id="search-provider" v-model="form.provider" class="input" @change="onProvider">
             <option value="searxng">SearXNG (self-hosted)</option>
@@ -158,7 +158,7 @@ onMounted(async () => {
           <component :is="result.ok ? CircleCheck : CircleX" :size="14" />
           {{ result.ok ? `${result.results_count} results` : (result.error ?? 'The search failed') }}
         </p>
-        <ul v-if="result.sample_titles.length" class="mt-2 list-disc space-y-0.5 pl-5 text-muted">
+        <ul v-if="result.sample_titles.length" class="mt-2 list-disc space-y-0.5 pl-5 text-muted [overflow-wrap:anywhere]">
           <li v-for="(title, index) in result.sample_titles" :key="index">{{ title }}</li>
         </ul>
       </div>

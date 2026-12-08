@@ -88,7 +88,7 @@ async function submit(): Promise<void> {
     @close="emit('close')"
   >
     <form id="mcp-form" class="space-y-3.5" @submit.prevent="submit">
-      <div class="grid gap-3 sm:grid-cols-2">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="Name" for="mcp-name"><input id="mcp-name" v-model="form.name" class="input" required /></Field>
         <Field label="Slug" for="mcp-slug" :hint="slugError ?? 'Tool names become slug__tool.'">
           <input id="mcp-slug" v-model="form.slug" class="input font-mono" required :aria-invalid="slugError !== null" />
@@ -97,7 +97,7 @@ async function submit(): Promise<void> {
       <Field label="URL" for="mcp-url">
         <input id="mcp-url" v-model="form.url" class="input font-mono" type="url" placeholder="https://mcp.example.com/mcp" required @blur="form.scope = scopeForUrl(form.url)" />
       </Field>
-      <div class="grid gap-3 sm:grid-cols-2">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="Network scope" for="mcp-scope">
           <select id="mcp-scope" v-model="form.scope" class="input">
             <option value="loopback">Loopback</option>

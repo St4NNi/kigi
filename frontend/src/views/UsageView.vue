@@ -138,11 +138,11 @@ watch(
       />
     </PageHeader>
 
-    <div v-if="budgets" class="mb-3 grid gap-3 sm:grid-cols-2">
+    <div v-if="budgets" class="mb-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
       <BudgetGauge label="Daily budget" :window="budgets.daily" />
       <BudgetGauge label="Monthly budget" :window="budgets.monthly" />
     </div>
-    <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+    <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
       <StatTile label="Cost" :icon="Coins" :value="formatUsd(totals?.cost_nusd ?? 0)" :sub="`last ${days} days`" />
       <StatTile
         label="Requests"
@@ -206,7 +206,7 @@ watch(
       </div>
     </section>
 
-    <div class="mt-6 grid gap-6" :class="byUser.length ? 'xl:grid-cols-2' : ''">
+    <div class="mt-6 grid grid-cols-1 gap-6" :class="byUser.length ? 'xl:grid-cols-2' : ''">
       <section class="card overflow-hidden">
         <div class="card-head"><p class="card-title">By model</p></div>
         <p v-if="!models.length" class="px-4 py-8 text-center text-xs text-faint">No usage in this period.</p>
