@@ -64,7 +64,7 @@ async function submit(): Promise<void> {
 <template>
   <Modal :open="open" :title="user ? `Edit ${user.login}` : 'Add user'" @close="emit('close')">
     <form id="user-form" class="space-y-3.5" @submit.prevent="submit">
-      <div class="grid gap-3 sm:grid-cols-2">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="Username" for="user-login">
           <input id="user-login" v-model="form.login" class="input" :disabled="user !== null" required autocomplete="off" />
         </Field>
@@ -78,7 +78,7 @@ async function submit(): Promise<void> {
       <Field v-if="!user" label="Initial password" for="user-password" hint="Share it securely; the user can change it later.">
         <input id="user-password" v-model="form.password" class="input" type="password" autocomplete="new-password" required />
       </Field>
-      <div class="grid gap-3" :class="user ? 'sm:grid-cols-3' : 'sm:grid-cols-2'">
+      <div class="grid grid-cols-1 gap-3" :class="user ? 'sm:grid-cols-3' : 'sm:grid-cols-2'">
         <Field label="Role" for="user-role">
           <select id="user-role" v-model="form.role" class="input">
             <option value="user">User</option>

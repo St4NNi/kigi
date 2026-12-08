@@ -100,7 +100,7 @@ export const router = createRouter({
           path: 'admin/security',
           name: 'admin-security',
           component: () => import('../views/admin/SecurityView.vue'),
-          meta: { admin: true, title: 'Security and post-quantum' },
+          meta: { admin: true, title: 'Security' },
         },
         {
           path: 'admin/audit',

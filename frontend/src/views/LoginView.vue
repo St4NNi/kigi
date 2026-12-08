@@ -55,7 +55,7 @@ async function retry(): Promise<void> {
     </div>
 
     <div v-else class="card p-5">
-      <a v-if="auth.status?.oidc_enabled" :href="oidcHref" class="btn btn-primary h-9 w-full">
+      <a v-if="auth.status?.oidc_enabled" :href="oidcHref" class="btn btn-primary h-auto min-h-9 w-full py-2 text-center whitespace-normal">
         <KeyRound :size="15" /> Sign in with {{ auth.status.oidc_display_name }}
       </a>
 

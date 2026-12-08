@@ -41,7 +41,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
     >
       <div
         v-if="open"
-        class="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 px-4 py-[8vh] backdrop-blur-[2px]"
+        class="fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-3 backdrop-blur-[2px] sm:items-center sm:p-6"
         @mousedown.self="emit('close')"
       >
         <div
@@ -49,22 +49,22 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
           role="dialog"
           aria-modal="true"
           :aria-label="title"
-          class="card w-full shadow-2xl shadow-black/40"
+          class="card flex max-h-[calc(100dvh-1.5rem)] w-full min-w-0 flex-col shadow-(--shadow-lg) sm:max-h-[90dvh]"
           :class="widths[size]"
         >
-          <div class="flex items-start justify-between gap-4 border-b border-line px-5 py-4">
+          <div class="flex shrink-0 items-start justify-between gap-4 border-b border-line px-5 py-4">
             <div class="min-w-0">
-              <h2 class="text-[15px] font-semibold tracking-tight">{{ title }}</h2>
-              <p v-if="description" class="mt-0.5 text-[13px] text-muted">{{ description }}</p>
+              <h2 class="text-[15px] font-semibold tracking-tight [overflow-wrap:anywhere]">{{ title }}</h2>
+              <p v-if="description" class="mt-0.5 text-[13px] text-muted [overflow-wrap:anywhere]">{{ description }}</p>
             </div>
             <button type="button" class="btn btn-ghost btn-icon -mr-2 -mt-1" aria-label="Close" @click="emit('close')">
               <X :size="16" />
             </button>
           </div>
-          <div class="px-5 py-4">
+          <div class="min-h-0 flex-1 overflow-y-auto px-5 py-4">
             <slot />
           </div>
-          <div v-if="$slots.footer" class="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
+          <div v-if="$slots.footer" class="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line px-5 py-3">
             <slot name="footer" />
           </div>
         </div>

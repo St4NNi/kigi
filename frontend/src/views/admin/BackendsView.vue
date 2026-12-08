@@ -137,7 +137,7 @@ onMounted(load)
     <div v-else-if="!backends.length" class="card">
       <EmptyState :icon="Server" title="No backends yet" text="Probe for local AI servers above or add a cloud provider." />
     </div>
-    <div v-else class="grid gap-4 xl:grid-cols-2">
+    <div v-else class="grid grid-cols-1 gap-4 xl:grid-cols-2">
       <article v-for="backend in backends" :key="backend.id" class="card flex flex-col" :class="backend.enabled ? '' : 'opacity-70'">
         <div class="flex items-start gap-3 p-4">
           <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-line bg-raised text-muted">

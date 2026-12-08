@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { LoaderCircle, Lock, PanelLeft, Send, SlidersHorizontal, Square, TreePine } from 'lucide-vue-next'
+import { ArrowUp, LoaderCircle, Lock, PanelLeft, Plug, ScrollText, SlidersHorizontal, Square, SquarePen } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -17,7 +17,9 @@ import ChatMessageView from '../components/chat/ChatMessage.vue'
 import ChatSettings from '../components/chat/ChatSettings.vue'
 import ConversationList from '../components/chat/ConversationList.vue'
 import ModelPicker from '../components/chat/ModelPicker.vue'
+import SystemPromptPanel from '../components/chat/SystemPromptPanel.vue'
 import Badge from '../components/ui/Badge.vue'
+import KigiLogo from '../components/ui/KigiLogo.vue'
 import { type UiMessage, applyEvent, fromStored, newMessage } from '../lib/chat'
 import { useAuthStore } from '../stores/auth'
 import { useConfirmStore } from '../stores/confirm'
@@ -47,16 +49,28 @@ const temperature = ref<number | null>(null)
 const maxTokens = ref<number | null>(null)
 const effort = ref('')
 const mcpEnabled = ref(false)
-const settingsOpen = ref(false)
+const panel = ref<'system' | 'params' | null>(null)
 
 const draft = ref('')
 const streaming = ref(false)
+/** Epoch milliseconds when the running turn was sent. */
+const turnStart = ref(0)
+/** True from sending until the server starts the assistant message. */
+const awaitingStart = ref(false)
+const pending = ref<UiMessage>(newMessage('assistant'))
 let controller: AbortController | null = null
 const scroller = ref<HTMLElement | null>(null)
 const composer = ref<HTMLTextAreaElement | null>(null)
 
 const chatModels = computed(() => models.value.filter((model) => model.kind === 'chat'))
-const localModel = computed(() => chatModels.value.find((model) => model.name === modelName.value)?.is_local ?? false)
+const selectedModel = computed(() => chatModels.value.find((model) => model.name === modelName.value) ?? null)
+const localModel = computed(() => selectedModel.value?.is_local ?? false)
+const waitLabel = computed(() => (localModel.value && !selectedModel.value?.loaded ? 'Loading model' : 'Waiting for response'))
+const waitHint = computed(() => (localModel.value ? 'Local models may take a moment to load into memory.' : undefined))
+const systemPreview = computed(() => {
+  const text = systemPrompt.value.trim()
+  return text ? `System prompt: ${text.length > 160 ? `${text.slice(0, 160)}…` : text}` : 'Set a system prompt'
+})
 const mcpAllowed = computed(() => auth.policy?.mcp_enabled ?? false)
 const activeId = computed(() => (typeof route.params.id === 'string' && route.params.id ? route.params.id : null))
 
@@ -191,9 +205,14 @@ async function run(path: string, body: unknown): Promise<void> {
   const active = new AbortController()
   controller = active
   streaming.value = true
+  turnStart.value = Date.now()
+  pending.value = { ...newMessage('assistant'), model: modelName.value || null }
+  awaitingStart.value = true
+  void scrollToEnd(true)
   let live: UiMessage | null = null
   try {
     for await (const event of streamChat(path, body, active.signal)) {
+      if (event.event === 'message_start' || event.event === 'error') awaitingStart.value = false
       live = applyEvent(list, live, event)
       void scrollToEnd()
     }
@@ -204,6 +223,7 @@ async function run(path: string, body: unknown): Promise<void> {
   } finally {
     for (const message of list) if (message.status === 'streaming') message.status = 'complete'
     if (controller === active) controller = null
+    awaitingStart.value = false
     streaming.value = false
     void loadList()
   }
@@ -238,6 +258,7 @@ async function send(): Promise<void> {
   }
   draft.value = ''
   resize()
+  if (panel.value === 'system') panel.value = null
   messages.value.push(newMessage('user', content))
   await scrollToEnd(true)
   const body: SendMessageRequest = {
@@ -307,7 +328,7 @@ onBeforeUnmount(stop)
   <div class="flex h-[calc(100dvh-3.5rem)] md:h-dvh">
     <div v-if="listOpen" class="fixed inset-0 z-30 bg-black/50 lg:hidden" @click="listOpen = false" />
     <aside
-      class="fixed inset-y-0 left-0 z-40 w-72 border-r border-line bg-surface transition-transform md:left-60 lg:static lg:z-auto lg:w-64 lg:translate-x-0"
+      class="fixed inset-y-0 left-0 z-40 w-72 max-w-[85vw] border-r border-line bg-surface transition-transform md:left-60 lg:static lg:z-auto lg:w-64 lg:max-w-none lg:translate-x-0 xl:w-72"
       :class="listOpen ? 'translate-x-0' : '-translate-x-[calc(100%+15rem)]'"
     >
       <ConversationList
@@ -323,95 +344,156 @@ onBeforeUnmount(stop)
       />
     </aside>
 
-    <section class="flex min-w-0 flex-1 flex-col">
-      <header class="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 md:px-4">
+    <section class="flex min-w-0 flex-1 flex-col bg-canvas">
+      <header class="flex h-14 shrink-0 items-center gap-2 border-b border-line bg-surface/60 px-3 backdrop-blur md:px-4">
         <button type="button" class="btn btn-ghost btn-icon lg:hidden" aria-label="Conversations" @click="listOpen = true">
           <PanelLeft :size="16" />
         </button>
-        <ModelPicker v-model="modelName" :models="chatModels" />
-        <p class="hidden min-w-0 flex-1 truncate text-[13px] text-muted sm:block">{{ current?.title }}</p>
+        <p class="min-w-0 flex-1 truncate text-[13px] font-medium" :title="current?.title">{{ current ? current.title || 'Untitled' : 'New chat' }}</p>
         <Badge v-if="current?.local_only" tone="accent" title="Every turn uses local backends only">
           <Lock :size="11" />
           Local only
         </Badge>
-        <button
-          type="button"
-          class="btn btn-ghost btn-icon ml-auto"
-          :class="settingsOpen ? 'bg-raised text-fg' : ''"
-          aria-label="Chat settings"
-          title="Chat settings"
-          @click="settingsOpen = !settingsOpen"
-        >
-          <SlidersHorizontal :size="16" />
+        <button type="button" class="btn btn-ghost btn-icon" aria-label="New chat" title="New chat" @click="router.push({ name: 'chat' })">
+          <SquarePen :size="15" />
         </button>
       </header>
 
-      <div ref="scroller" class="flex-1 overflow-y-auto">
+      <div ref="scroller" class="min-h-0 flex-1 overflow-y-auto">
         <div v-if="opening" class="flex justify-center py-16 text-faint"><LoaderCircle :size="20" class="animate-spin" /></div>
-        <div v-else-if="!messages.length" class="flex h-full flex-col items-center justify-center px-6 text-center">
-          <div class="flex h-12 w-12 items-center justify-center rounded-2xl bg-accent/10 text-accent ring-1 ring-accent/25">
-            <TreePine :size="22" />
-          </div>
-          <p class="mt-4 text-base font-semibold tracking-tight">Start a conversation</p>
-          <p class="mt-1 max-w-sm text-[13px] text-muted">
-            Pick a local or cloud model and ask anything. Conversations are saved to your Kigi account.
+        <div
+          v-else-if="!messages.length"
+          class="flex min-h-full flex-col items-center justify-center bg-[radial-gradient(ellipse_60%_45%_at_50%_40%,color-mix(in_oklab,var(--accent)_8%,transparent),transparent)] px-6 py-10 text-center"
+        >
+          <KigiLogo :size="48" />
+          <p class="mt-5 text-lg font-semibold tracking-tight">Start a conversation</p>
+          <p class="mt-1.5 max-w-sm text-[13px] leading-relaxed text-muted">
+            Pick a local or cloud model below and ask anything. Conversations are saved to your Kigi account.
           </p>
+          <button type="button" class="chip mt-5" :class="systemPrompt.trim() ? 'chip-on' : ''" @click="panel = 'system'">
+            <ScrollText :size="13" /> {{ systemPrompt.trim() ? 'Edit the system prompt' : 'Add a system prompt' }}
+          </button>
           <p v-if="!chatModels.length" class="mt-4 text-xs text-warn">No chat models are available to you yet.</p>
         </div>
-        <div v-else class="mx-auto max-w-3xl space-y-6 px-4 py-6">
+        <div v-else class="mx-auto max-w-3xl space-y-8 px-4 py-8 md:px-6">
           <ChatMessageView
             v-for="message in messages"
             :key="message.key"
             :message="message"
             :busy="streaming"
+            :started-at="turnStart"
+            :wait-label="waitLabel"
+            :wait-hint="waitHint"
             @decide="decide"
+          />
+          <ChatMessageView
+            v-if="awaitingStart"
+            :message="pending"
+            busy
+            :started-at="turnStart"
+            :wait-label="waitLabel"
+            :wait-hint="waitHint"
           />
         </div>
       </div>
 
-      <footer class="shrink-0 border-t border-line p-3 md:p-4">
-        <form class="mx-auto max-w-3xl" @submit.prevent="send">
-          <div class="rounded-xl border border-line bg-surface transition-colors focus-within:border-accent/50 focus-within:ring-2 focus-within:ring-accent/10">
+      <footer class="shrink-0 px-3 pb-3 md:px-6 md:pb-5">
+        <div class="mx-auto max-w-3xl">
+          <SystemPromptPanel
+            v-if="panel === 'system'"
+            v-model="systemPrompt"
+            :saved="current !== null"
+            @commit="commitSystem"
+            @close="panel = null"
+          />
+          <ChatSettings
+            v-else-if="panel === 'params'"
+            v-model:temperature="temperature"
+            v-model:max-tokens="maxTokens"
+            v-model:effort="effort"
+            v-model:mcp-enabled="mcpEnabled"
+            :tools="tools"
+            :mcp-allowed="mcpAllowed"
+            @close="panel = null"
+          />
+          <form
+            class="@container rounded-2xl border border-line bg-surface shadow-(--shadow-lg) transition-colors focus-within:border-accent/50 focus-within:ring-4 focus-within:ring-accent/10"
+            @submit.prevent="send"
+          >
             <textarea
               ref="composer"
               v-model="draft"
               rows="1"
-              class="block max-h-56 w-full resize-none bg-transparent px-3.5 pt-3 pb-1 text-[14px] leading-relaxed outline-none placeholder:text-faint"
+              class="block max-h-56 w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14.5px] leading-relaxed outline-none placeholder:text-faint"
               placeholder="Message the model"
               aria-label="Message"
               @input="resize"
               @keydown="onKey"
             />
-            <div class="flex items-center gap-2 px-2.5 pb-2.5">
-              <p class="min-w-0 flex-1 truncate text-[11px] text-faint">
-                <span class="kbd">Enter</span> to send, <span class="kbd">Shift</span>+<span class="kbd">Enter</span> for a new line
-                <template v-if="mcpEnabled"> · MCP tools on</template>
-              </p>
-              <button v-if="streaming" type="button" class="btn btn-sm" @click="stop"><Square :size="12" /> Stop</button>
-              <button v-else type="submit" class="btn btn-sm btn-primary" :disabled="!draft.trim() || !modelName">
-                <Send :size="12" /> Send
+            <div class="flex min-w-0 items-center gap-1.5 px-2.5 pb-2.5">
+              <ModelPicker v-model="modelName" :models="chatModels" />
+              <button
+                type="button"
+                class="chip"
+                :class="[systemPrompt.trim() ? 'chip-on' : '', panel === 'system' ? 'bg-raised' : '']"
+                :title="systemPreview"
+                aria-label="System prompt"
+                :aria-expanded="panel === 'system'"
+                @click="panel = panel === 'system' ? null : 'system'"
+              >
+                <ScrollText :size="13" class="shrink-0" /><span class="hidden @sm:inline">System prompt</span>
+              </button>
+              <button
+                v-if="mcpAllowed"
+                type="button"
+                class="chip"
+                :class="mcpEnabled ? 'chip-on' : ''"
+                :title="mcpEnabled ? 'MCP tools are on' : 'MCP tools are off'"
+                aria-label="MCP tools"
+                :aria-pressed="mcpEnabled"
+                @click="mcpEnabled = !mcpEnabled"
+              >
+                <Plug :size="13" class="shrink-0" /><span class="hidden @lg:inline">Tools</span>
+              </button>
+              <button
+                type="button"
+                class="chip"
+                :class="panel === 'params' ? 'bg-raised text-fg' : ''"
+                title="Parameters and tools"
+                aria-label="Parameters"
+                :aria-expanded="panel === 'params'"
+                @click="panel = panel === 'params' ? null : 'params'"
+              >
+                <SlidersHorizontal :size="13" class="shrink-0" /><span class="hidden @xl:inline">Parameters</span>
+              </button>
+              <span class="min-w-0 flex-1" />
+              <button
+                v-if="streaming"
+                type="button"
+                class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-fg text-canvas transition-opacity hover:opacity-85"
+                aria-label="Stop"
+                title="Stop"
+                @click="stop"
+              >
+                <Square :size="12" fill="currentColor" />
+              </button>
+              <button
+                v-else
+                type="submit"
+                class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-accent text-accent-fg transition-colors hover:bg-accent-strong disabled:cursor-not-allowed disabled:bg-raised disabled:text-faint"
+                aria-label="Send"
+                title="Send"
+                :disabled="!draft.trim() || !modelName"
+              >
+                <ArrowUp :size="16" />
               </button>
             </div>
-          </div>
-        </form>
+          </form>
+          <p class="mt-2 hidden text-center text-[11px] text-faint sm:block">
+            <span class="kbd">Enter</span> to send, <span class="kbd">Shift</span>+<span class="kbd">Enter</span> for a new line
+          </p>
+        </div>
       </footer>
     </section>
-
-    <aside
-      v-if="settingsOpen"
-      class="fixed inset-y-0 right-0 z-40 w-80 max-w-full border-l border-line bg-surface shadow-2xl shadow-black/30 xl:static xl:z-auto xl:shadow-none"
-    >
-      <ChatSettings
-        v-model:system-prompt="systemPrompt"
-        v-model:temperature="temperature"
-        v-model:max-tokens="maxTokens"
-        v-model:effort="effort"
-        v-model:mcp-enabled="mcpEnabled"
-        :tools="tools"
-        :mcp-allowed="mcpAllowed"
-        @close="settingsOpen = false"
-        @commit-system="commitSystem"
-      />
-    </aside>
   </div>
 </template>

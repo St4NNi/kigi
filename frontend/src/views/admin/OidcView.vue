@@ -121,7 +121,7 @@ onMounted(async () => {
         <component :is="result.ok ? CircleCheck : CircleX" :size="15" />
         {{ result.ok ? 'Discovery document loaded' : 'Discovery failed' }}
       </p>
-      <dl v-if="result.ok" class="mt-2 grid gap-x-4 gap-y-1 font-mono sm:grid-cols-[auto_1fr]">
+      <dl v-if="result.ok" class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1 font-mono sm:grid-cols-[auto_minmax(0,1fr)]">
         <dt class="text-faint">issuer</dt><dd class="break-all">{{ result.issuer }}</dd>
         <dt class="text-faint">authorization</dt><dd class="break-all">{{ result.authorization_endpoint }}</dd>
         <dt class="text-faint">jwks_uri</dt><dd class="break-all">{{ result.jwks_uri }}</dd>
@@ -129,13 +129,13 @@ onMounted(async () => {
       <p v-else class="mt-1 break-words text-danger">{{ result.error }}</p>
     </div>
 
-    <form class="grid gap-6 lg:grid-cols-3" @submit.prevent="save">
+    <form class="grid grid-cols-1 gap-6 lg:grid-cols-3" @submit.prevent="save">
       <section class="card lg:col-span-2">
         <div class="card-head">
           <p class="card-title">Identity provider</p>
           <label class="flex items-center gap-2 text-xs text-muted">Enabled <Toggle v-model="form.enabled" label="Enable OIDC" /></label>
         </div>
-        <div class="grid gap-3 p-4 sm:grid-cols-2">
+        <div class="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2">
           <Field label="Button label" for="oidc-name" hint="Shown as Sign in with ...">
             <input id="oidc-name" v-model="form.displayName" class="input" />
           </Field>

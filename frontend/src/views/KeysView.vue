@@ -135,7 +135,7 @@ onMounted(async () => {
       <EmptyState v-else-if="!keys.length" :icon="KeyRound" title="No API keys yet" text="Create a key to call Kigi from code, Claude Code or an MCP client.">
         <button type="button" class="btn btn-primary" @click="creating = true"><Plus :size="14" /> Create key</button>
       </EmptyState>
-      <div v-else class="overflow-x-auto">
+      <div v-else class="relative overflow-x-auto">
         <table class="table">
           <thead>
             <tr>

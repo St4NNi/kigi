@@ -95,7 +95,7 @@ onMounted(() => load())
               <tr v-if="open.has(item.id)">
                 <td />
                 <td colspan="8" class="bg-raised/30">
-                  <div class="grid gap-3 py-1 text-xs lg:grid-cols-[1fr_auto]">
+                  <div class="grid grid-cols-1 gap-3 py-1 text-xs lg:grid-cols-[minmax(0,1fr)_auto]">
                     <pre class="max-h-64 overflow-auto rounded-lg border border-line bg-canvas p-2.5 font-mono text-[11px]">{{ JSON.stringify(item.details, null, 2) }}</pre>
                     <dl class="grid grid-cols-[auto_1fr] content-start gap-x-3 gap-y-1 font-mono text-[11px]">
                       <dt class="text-faint">entry hash</dt><dd :title="item.entry_hash ?? undefined">{{ shortHash(item.entry_hash, 24) }}</dd>

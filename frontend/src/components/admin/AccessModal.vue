@@ -68,7 +68,7 @@ async function save(): Promise<void> {
             <label class="flex items-center gap-1.5"><input v-model="rows[policy.id]!.all" type="radio" :value="true" class="accent-accent" /> All tools</label>
             <label class="flex items-center gap-1.5"><input v-model="rows[policy.id]!.all" type="radio" :value="false" class="accent-accent" /> Selected tools</label>
           </div>
-          <div v-if="!rows[policy.id]!.all" class="grid gap-1 sm:grid-cols-2">
+          <div v-if="!rows[policy.id]!.all" class="grid grid-cols-1 gap-1 sm:grid-cols-2">
             <label v-for="tool in server?.tools ?? []" :key="tool.name" class="flex items-center gap-2 text-xs">
               <input type="checkbox" class="accent-accent" :checked="rows[policy.id]!.tools.includes(tool.name)" @change="toggleTool(rows[policy.id]!, tool.name)" />
               <span class="truncate font-mono">{{ tool.name }}</span>

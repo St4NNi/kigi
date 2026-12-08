@@ -131,7 +131,7 @@ function openReview(tool: McpTool): void {
               <pre class="max-h-64 overflow-auto rounded-lg border border-line bg-canvas p-2.5 font-mono text-xs">{{ JSON.stringify(reviewing.input_schema, null, 2) }}</pre>
             </dd>
           </div>
-          <div class="grid gap-2 font-mono text-[11px] sm:grid-cols-2">
+          <div class="grid grid-cols-1 gap-2 font-mono text-[11px] sm:grid-cols-2">
             <div><dt class="label">Current hash</dt><dd class="break-all">{{ reviewing.definition_hash }}</dd></div>
             <div><dt class="label">Approved hash</dt><dd class="break-all text-muted">{{ reviewing.approved_hash ?? 'None' }}</dd></div>
           </div>

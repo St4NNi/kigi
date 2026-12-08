@@ -518,7 +518,7 @@ export interface SearchTestResult {
   error: string | null
 }
 
-// Admin: post-quantum security and audit
+// Admin: security and audit
 
 export interface PqTlsPosture {
   mode: 'prefer' | 'strict_tls13' | 'classical'

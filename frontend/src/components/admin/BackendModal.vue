@@ -148,7 +148,7 @@ async function submit(): Promise<void> {
           <option v-for="preset in PRESETS" :key="preset.id" :value="preset.id">{{ preset.label }}</option>
         </select>
       </Field>
-      <div class="grid gap-3 sm:grid-cols-2">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="Name" for="backend-name">
           <input id="backend-name" v-model="form.name" class="input" required maxlength="80" />
         </Field>
@@ -171,7 +171,7 @@ async function submit(): Promise<void> {
             <option v-for="scope in SCOPES" :key="scope.value" :value="scope.value">{{ scope.label }}</option>
           </select>
         </Field>
-        <Field label="API key" for="backend-key" :hint="backend?.has_api_key ? 'A key is stored. Leave empty to keep it.' : 'Stored encrypted under the PQ envelope.'">
+        <Field label="API key" for="backend-key" :hint="backend?.has_api_key ? 'A key is stored. Leave empty to keep it.' : 'Stored encrypted.'">
           <input
             id="backend-key"
             v-model="form.apiKey"
@@ -196,7 +196,7 @@ async function submit(): Promise<void> {
         <ChevronRight :size="14" class="transition-transform" :class="advanced ? 'rotate-90' : ''" /> Routing, timeouts and parameters
       </button>
       <div v-if="advanced" class="space-y-4">
-        <div class="grid gap-3 sm:grid-cols-4">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-4">
           <Field label="Priority" for="backend-priority" hint="Lower wins.">
             <input id="backend-priority" v-model="form.priority" class="input num" type="number" />
           </Field>

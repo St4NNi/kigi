@@ -63,7 +63,7 @@ onMounted(async () => {
       <RouterLink :to="{ name: 'chat' }" class="btn btn-primary"><MessagesSquare :size="14" /> New chat</RouterLink>
     </PageHeader>
 
-    <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+    <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
       <BudgetGauge label="Today" :window="usage?.budgets.daily ?? null" />
       <BudgetGauge label="This month" :window="usage?.budgets.monthly ?? null" />
       <StatTile
@@ -80,14 +80,14 @@ onMounted(async () => {
       />
     </div>
 
-    <div class="mt-6 grid gap-6 lg:grid-cols-3">
+    <div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3">
       <section class="card lg:col-span-2">
         <div class="card-head">
           <p class="card-title">Available models</p>
           <RouterLink :to="{ name: 'chat' }" class="btn btn-ghost btn-sm">Open Lite Chat <ArrowRight :size="13" /></RouterLink>
         </div>
         <div v-if="loading" class="flex justify-center py-10 text-faint"><LoaderCircle :size="18" class="animate-spin" /></div>
-        <div v-else class="grid divide-line md:grid-cols-2 md:divide-x">
+        <div v-else class="grid grid-cols-1 divide-line md:grid-cols-2 md:divide-x">
           <div v-for="group in groups" :key="group.title" class="p-4">
             <div class="mb-3 flex items-center justify-between">
               <p class="text-xs font-medium text-muted">{{ group.title }}</p>
@@ -127,8 +127,10 @@ onMounted(async () => {
         </section>
         <section class="card">
           <div class="card-head">
-            <p class="card-title">Your policy</p>
-            <Badge mono>{{ auth.policy?.name }}</Badge>
+            <p class="card-title shrink-0">Your policy</p>
+            <div class="flex min-w-0 justify-end">
+              <Badge mono class="max-w-full" :title="auth.policy?.name"><span class="min-w-0 truncate">{{ auth.policy?.name }}</span></Badge>
+            </div>
           </div>
           <dl class="divide-y divide-line text-[13px]">
             <div v-for="[label, value] in limits" :key="label" class="flex justify-between gap-3 px-4 py-2">

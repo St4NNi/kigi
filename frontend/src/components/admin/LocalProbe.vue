@@ -80,7 +80,7 @@ async function add(candidate: ProbeCandidate): Promise<void> {
         <div class="flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-raised text-muted">
           <Cpu :size="15" />
         </div>
-        <div class="min-w-0 flex-1">
+        <div class="min-w-0 flex-1 basis-40">
           <p class="text-[13px] font-medium">{{ presetLabel(candidate.preset, candidate.kind) }}</p>
           <p class="truncate font-mono text-xs text-faint">{{ candidate.base_url }}</p>
         </div>
